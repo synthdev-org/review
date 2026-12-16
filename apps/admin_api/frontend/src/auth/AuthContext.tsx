@@ -3,6 +3,7 @@
 // reads the current role from here (never re-derives it) to decide
 // whether to disable/hide a mutating control (US-A5's "Viewer never sees a
 // clickable-but-failing control" UX rule).
+import type { JSX } from "react";
 import type { ReactNode } from "react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 

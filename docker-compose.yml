@@ -392,7 +392,7 @@ services:
   # Compose profiles gate *services*, not env var values, so that one step
   # can't be made profile-conditional inside this same file).
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.116.1
+    image: otel/opentelemetry-collector-contrib:0.167.0
     profiles: ["observability"]
     command: ["--config=/etc/otel-collector-config.yaml"]
     volumes:
@@ -407,7 +407,7 @@ services:
       - "${OTEL_COLLECTOR_PROMETHEUS_PORT:-8889}:8889"
 
   prometheus:
-    image: prom/prometheus:v2.55.1
+    image: prom/prometheus:v3.17.0
     profiles: ["observability"]
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -417,7 +417,7 @@ services:
       - otel-collector
 
   grafana:
-    image: grafana/grafana:11.3.1
+    image: grafana/grafana:13.4.0
     profiles: ["observability"]
     environment:
       # Local demo only (see this block's own header comment) — never the

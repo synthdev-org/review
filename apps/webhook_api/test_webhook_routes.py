@@ -1956,7 +1956,8 @@ async def test_reply_with_redaction_enabled_redacts_secret_before_persisting(
     fixture's own docstring) and so only proves pass-through behavior; this
     is the one test that exercises the real redaction wiring end to end.
     """
-    planted_secret = 'github_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz12"'
+    fake_token = "ghp_" + "lCJCRYXFRHh1kd5OTGdMjVc6k1iVXhGKnKvT"
+    planted_secret = f'github_token = "{fake_token}"'
     with _build_client(
         dsn=str(migrated_engine.url.render_as_string(hide_password=False)),
         secret_redaction_enabled=True,
@@ -1983,7 +1984,7 @@ async def test_reply_with_redaction_enabled_redacts_secret_before_persisting(
     assert len(entries) == 1
     redacted_body = entries[0].raw_signal_detail["body"]
     assert isinstance(redacted_body, str)
-    assert "ghp_1234567890abcdefghijklmnopqrstuvwxyz12" not in redacted_body
+    assert fake_token not in redacted_body
     assert redacted_body != planted_secret
 
 

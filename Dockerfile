@@ -44,7 +44,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # stage (so `pytest -m integration` run via `docker build --target dev`
 # locally has the same binary CI's integration-test job installs separately
 # on the bare runner — see .github/workflows/ci.yml).
-FROM zricethezav/gitleaks:v8.21.2 AS gitleaks
+FROM zricethezav/gitleaks:v8.30.1 AS gitleaks
 
 # --- embedding-model: download and checksum-verify the bundled local
 # embedding model weights (US4, adapter/embedding/local_onnx.py) at build
@@ -85,7 +85,7 @@ RUN set -eu; \
 # independently of the frontend's own source, mirroring `deps`'s own
 # `uv sync --no-install-project` split above) keeps a source-only change
 # from invalidating the `npm ci` layer.
-FROM node:22-slim AS frontend-build
+FROM node:26-slim AS frontend-build
 WORKDIR /frontend
 COPY apps/admin_api/frontend/package.json apps/admin_api/frontend/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
