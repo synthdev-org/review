@@ -332,7 +332,7 @@ describe("ProductKnowledgePanel", () => {
     }));
     const select = screen.getByLabelText("Credential");
     await waitFor(() => expect(select).toHaveAttribute("aria-invalid", "true"));
-    expect(select).toHaveFocus();
+    await waitFor(() => expect(select).toHaveFocus());
     const describedBy = select.getAttribute("aria-describedby");
     expect(describedBy).not.toBeNull();
     expect(document.getElementById(describedBy!)).toHaveTextContent("credential_host_not_bound");
@@ -344,7 +344,7 @@ describe("ProductKnowledgePanel", () => {
     setConfig.mockRejectedValueOnce(new ApiError(422, "unauthenticated_host_not_allowed"));
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     await waitFor(() => expect(endpointField()).toHaveAttribute("aria-invalid", "true"));
-    expect(endpointField()).toHaveFocus();
+    await waitFor(() => expect(endpointField()).toHaveFocus());
     const describedBy = endpointField().getAttribute("aria-describedby");
     expect(describedBy).not.toBeNull();
     const errorEl = document.getElementById(describedBy!.split(" ").pop()!);
@@ -359,7 +359,7 @@ describe("ProductKnowledgePanel", () => {
     await renderPanel();
     fireEvent.click(testButton());
     await waitFor(() => expect(endpointField()).toHaveAttribute("aria-invalid", "true"));
-    expect(endpointField()).toHaveFocus();
+    await waitFor(() => expect(endpointField()).toHaveFocus());
     expect(endpointField().getAttribute("aria-describedby")).toMatch(/endpoint_url-error/);
     expect(screen.getByText(/isn't allowed without a credential/i)).toBeInTheDocument();
   });
@@ -373,7 +373,7 @@ describe("ProductKnowledgePanel", () => {
     expect(screen.getByLabelText("Display name")).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByLabelText("Display name")).toHaveAttribute("aria-describedby");
     // focus lands on the first invalid field in form order
-    expect(screen.getByLabelText("Display name")).toHaveFocus();
+    await waitFor(() => expect(screen.getByLabelText("Display name")).toHaveFocus());
   });
 
   it("reports a successful save through the shared notice", async () => {
@@ -438,7 +438,7 @@ describe("ProductKnowledgePanel", () => {
     fireEvent.click(testButton());
     await waitFor(() => expect(endpointField()).toHaveAttribute("aria-invalid", "true"));
     expect(screen.getByLabelText(/issue key prefixes/i)).toHaveAttribute("aria-invalid", "true");
-    expect(endpointField()).toHaveFocus();
+    await waitFor(() => expect(endpointField()).toHaveFocus());
   });
 
   it("clears the test result and aborts the probe when the scope changes under the panel", async () => {
