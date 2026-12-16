@@ -4,6 +4,8 @@
 // success (polite, non-interrupting) vs. `role="alert"` for error
 // (assertive — a screen-reader user should hear about a failed mutation
 // immediately), matching StateViews.tsx's own role convention.
+import type { JSX } from "react";
+
 export interface NoticeValue {
   kind: "success" | "error";
   message: string;

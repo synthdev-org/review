@@ -93,7 +93,7 @@ _WEBHOOK_URL_PATH = "/webhooks/github"
 _WEBHOOK_SECRET = "e2e-test-webhook-secret"
 _WAIT_TIMEOUT_SECONDS = 60.0
 
-_SECRET_FILE_CONTENT = b'github_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz12"\n'
+_SECRET_FILE_CONTENT = b'github_token = "ghp_' + b'lCJCRYXFRHh1kd5OTGdMjVc6k1iVXhGKnKvT"\n'
 
 
 # ---------------------------------------------------------------------------

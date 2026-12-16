@@ -1,3 +1,4 @@
+import type { JSX } from "react";
 import type { FormEvent } from "react";
 import { useEffect, useState } from "react";
 import { Navigate, useLocation, useSearchParams } from "react-router-dom";

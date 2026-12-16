@@ -14,7 +14,8 @@ pytestmark = pytest.mark.integration
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "scan-fixtures.sh"
 # Same fake token adapter/analyzers/test_gitleaks.py plants.
-_PLANTED_SECRET = 'github_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz12"\n'
+_FAKE_TOKEN = "ghp_" + "lCJCRYXFRHh1kd5OTGdMjVc6k1iVXhGKnKvT"
+_PLANTED_SECRET = f'github_token = "{_FAKE_TOKEN}"\n'
 
 
 def _scan(*dirs: Path) -> subprocess.CompletedProcess[str]:
@@ -31,7 +32,7 @@ def test_a_planted_secret_in_a_fixture_directory_fails_the_step(tmp_path: Path) 
     assert result.returncode != 0
     # a missing binary also exits non-zero; require a real detection
     assert "leaks found" in result.stdout + result.stderr
-    assert "ghp_1234567890abcdefghijklmnopqrstuvwxyz12" not in result.stdout + result.stderr
+    assert _FAKE_TOKEN not in result.stdout + result.stderr
 
 
 def test_a_planted_secret_in_a_root_file_of_review_testdata_fails_the_step(

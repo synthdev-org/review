@@ -357,7 +357,7 @@ async def run_dispatch_loop(
     worker_id: str,
     poll_interval_seconds: float,
     stuck_job_warning_threshold_seconds: float,
-    flags: DispatchFlags = DispatchFlags(),  # noqa: B008  # frozen, safe as a default
+    flags: DispatchFlags = DispatchFlags(),  # frozen, safe as a default
 ) -> None:
     while True:
         try:

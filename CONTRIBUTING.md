@@ -17,7 +17,7 @@ The two rule files are mandatory. A pull request that breaks them cannot be merg
 
 ## Set up your machine
 
-You need Python 3.12 (exactly 3.12), [uv](https://docs.astral.sh/uv/), Docker, and Node.js 22. Docker runs the Postgres database for the integration tests. Node.js builds the Admin UI.
+You need Python 3.12 (exactly 3.12), [uv](https://docs.astral.sh/uv/), Docker, and Node.js 26. Docker runs the Postgres database for the integration tests. Node.js builds the Admin UI.
 
 1. Install the Python dependencies:
 

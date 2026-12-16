@@ -96,14 +96,15 @@ To run in production, you also need:
 - Postgres with the pgvector extension. The Helm chart can install a bundled Postgres for trials.
 - A TLS-terminating Ingress. The Admin UI session cookie is secure by default.
 
-To develop review, you also need Python 3.12 (exactly 3.12), [uv](https://docs.astral.sh/uv/), and Node.js 22 for the Admin UI.
+To develop review, you also need Python 3.12 (exactly 3.12), [uv](https://docs.astral.sh/uv/), and Node.js 26 for the Admin UI.
 
 ## Quick start
 
 1. Copy `.env.example` to `.env`.
-2. Replace every placeholder in `.env`. These values have no safe default. Each program does not start without its values:
+2. Replace the placeholders in `.env` for these values. They have no safe default. Each program does not start without its values:
    - Admin API: `REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_USERNAME`, `REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_PASSWORD`, and `REVIEW_ADMIN_API_ADMIN_CSRF_SECRET`. The password must have at least 12 characters.
    - Webhook API: `REVIEW_WEBHOOK_API_GITHUB_WEBHOOK_SECRET`.
+   Leave the two `GITHUB_APP_ID` and two `GITHUB_APP_PRIVATE_KEY` stand-in values for now. [Connect a GitHub App](#connect-a-github-app) replaces them.
 3. Start your LLM server, or set `REVIEW_WORKER_LLM_ENDPOINT`, `REVIEW_WORKER_LLM_API_KEY`, and `REVIEW_WORKER_LLM_MODEL` in `.env`.
 4. Start the stack:
 
@@ -111,7 +112,7 @@ To develop review, you also need Python 3.12 (exactly 3.12), [uv](https://docs.a
    docker compose up
    ```
 
-   Compose starts Postgres and applies the database migrations. Then it starts the Webhook API, the Admin API, and the Worker. The command stays in the foreground until you stop it.
+   Compose starts Postgres and applies the database migrations. Then it starts the Webhook API, the Admin API, and the Worker. The command stays in the foreground until you stop it. Until you connect a GitHub App, the Worker stops with a private key error and restarts. This is expected.
 
 5. Make sure that the Webhook API is healthy:
 

@@ -11,7 +11,8 @@ from adapter.analyzers.gitleaks import GitleaksAnalyzer, GitleaksTextRedactor
 from adapter.analyzers.subprocess_runner import run_analyzer_subprocess
 from ingestion.diff import Diff
 
-_PLANTED_SECRET = 'github_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz12"'
+_FAKE_TOKEN = "ghp_" + "lCJCRYXFRHh1kd5OTGdMjVc6k1iVXhGKnKvT"
+_PLANTED_SECRET = f'github_token = "{_FAKE_TOKEN}"'
 
 
 @pytest.mark.asyncio
@@ -21,7 +22,7 @@ async def test_redact_masks_a_known_fake_secret_via_a_real_subprocess_call() -> 
 
     redacted = await redactor.redact(_PLANTED_SECRET)
 
-    assert "ghp_1234567890abcdefghijklmnopqrstuvwxyz12" not in redacted
+    assert _FAKE_TOKEN not in redacted
     assert redacted != _PLANTED_SECRET
 
 

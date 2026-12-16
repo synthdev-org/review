@@ -3,6 +3,8 @@
 // `role`/`aria-live` on each keeps a screen-reader user informed of the
 // same state a sighted user sees, per the PRD's WCAG 2.1 AA baseline.
 
+import type { JSX } from "react";
+
 export function LoadingState({ label = "Loading…" }: { label?: string }): JSX.Element {
   return (
     <div className="state-view state-view--loading" role="status" aria-live="polite">
