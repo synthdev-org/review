@@ -417,7 +417,7 @@ services:
       - otel-collector
 
   grafana:
-    image: grafana/grafana:11.3.1
+    image: grafana/grafana:13.4.0
     profiles: ["observability"]
     environment:
       # Local demo only (see this block's own header comment) — never the
