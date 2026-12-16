@@ -48,3 +48,15 @@ Before writing or modifying any code in this repository, read [`docs/rules/archi
 Each of those documents ends with a **verification tag**. Before starting any implementation, PRD, or spec work, state the tag(s) verbatim for whichever document(s) apply. If you cannot produce a tag, you have not actually read that file — go read it now, then state the tag.
 
 Do not proceed with code changes or PRD/spec work until the applicable tag(s) have been stated.
+
+## Admin UI styling
+
+`apps/admin_api/frontend` uses Tailwind 4 with the `knowhow-2` design system.
+
+- Theme values are in `src/index.css`; shared component styles (`ds-button`,
+  `ds-input`, `ds-select`, `ds-card`, `ds-badge`) are in `src/ds.css`.
+- Reuse those in new UI. Don't hardcode colours or other design values.
+- [SynthesisUI](https://www.synthesisui.com) is optional local tooling and its
+  files are not committed. To set it up, run in that directory:
+  `npx synthesisui@0.16.525 init --styles tailwind --target general --ds knowhow-2`,
+  then `npx synthesisui@0.16.525 connect`.
