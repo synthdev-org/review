@@ -392,7 +392,7 @@ services:
   # Compose profiles gate *services*, not env var values, so that one step
   # can't be made profile-conditional inside this same file).
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.116.1
+    image: otel/opentelemetry-collector-contrib:0.167.0
     profiles: ["observability"]
     command: ["--config=/etc/otel-collector-config.yaml"]
     volumes:
