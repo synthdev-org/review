@@ -136,13 +136,13 @@ export function MemoryQueueScreen(): JSX.Element {
   }
 
   return (
-    <div className="screen">
+    <div>
       <h1>Memory review queue</h1>
       <Notice notice={notice} onDismiss={dismiss} />
 
-      <div className="filter-bar">
+      <div className="mb-4 flex flex-wrap items-center gap-2">
         <label htmlFor="status-filter">Status</label>
-        <select
+        <select className="ds-select"
           id="status-filter"
           value={statusFilter}
           onChange={(event) => { setStatusFilter(event.target.value as MemoryStatus | ""); }}
@@ -156,12 +156,12 @@ export function MemoryQueueScreen(): JSX.Element {
       </div>
 
       {isAdmin && selectedIds.size > 0 && (
-        <div className="bulk-action-bar" role="region" aria-label="Bulk actions">
+        <div className="mb-4 flex flex-wrap items-center gap-2" role="region" aria-label="Bulk actions">
           <span>{selectedIds.size} selected</span>
           <label className="sr-only" htmlFor="bulk-entry-type">
             Classification for selected entries
           </label>
-          <select
+          <select className="ds-select"
             id="bulk-entry-type"
             value={bulkEntryType}
             onChange={(event) => { setBulkEntryType(event.target.value); }}
@@ -173,7 +173,7 @@ export function MemoryQueueScreen(): JSX.Element {
               </option>
             ))}
           </select>
-          <button
+          <button className="ds-button" data-intent="secondary"
             type="button"
             disabled={bulkInFlight}
             onClick={() =>
@@ -189,7 +189,7 @@ export function MemoryQueueScreen(): JSX.Element {
           >
             Approve selected
           </button>
-          <button
+          <button className="ds-button" data-intent="secondary"
             type="button"
             disabled={bulkInFlight}
             onClick={() =>
@@ -201,7 +201,7 @@ export function MemoryQueueScreen(): JSX.Element {
           >
             Reject selected
           </button>
-          <button
+          <button className="ds-button" data-intent="secondary"
             type="button"
             disabled={bulkInFlight}
             onClick={() => { setSelectedIds(new Set()); }}
@@ -220,149 +220,155 @@ export function MemoryQueueScreen(): JSX.Element {
             description="No Memory entries match the current filter."
           />
         ) : (
-          <table>
-            <caption className="sr-only">Memory entries pending or already reviewed</caption>
-            <thead>
-              <tr>
-                {isAdmin && (
-                  <th scope="col">
-                    <input
-                      type="checkbox"
-                      aria-label="Select all pending entries"
-                      checked={allPendingSelected}
-                      onChange={toggleSelectAllPending}
-                      disabled={pendingEntryIds.length === 0 || bulkInFlight}
-                    />
-                  </th>
-                )}
-                <th scope="col">Status</th>
-                <th scope="col">Type</th>
-                <th scope="col">Repo</th>
-                <th scope="col">Created</th>
-                {isAdmin && <th scope="col">Actions</th>}
-              </tr>
-            </thead>
-            <tbody>
-              {state.data.entries.map((entry) => {
-                const busy = actionInFlightId === entry.id;
-                return (
-                  <tr key={entry.id}>
-                    {isAdmin && (
-                      <td>
-                        {entry.status === "pending" && (
-                          <input
-                            type="checkbox"
-                            aria-label={`Select entry ${entry.id}`}
-                            checked={selectedIds.has(entry.id)}
-                            onChange={() => { toggleSelected(entry.id); }}
-                            disabled={busy || bulkInFlight}
-                          />
-                        )}
-                      </td>
-                    )}
-                    <td>{entry.status}</td>
-                    <td>{entry.entry_type ?? "—"}</td>
-                    <td>{entry.repo_id}</td>
-                    <td>{new Date(entry.created_at).toLocaleString()}</td>
-                    {isAdmin && (
-                      <td>
-                        {entry.status === "pending" && (
-                          <div className="row-actions">
-                            <label className="sr-only" htmlFor={`entry-type-${entry.id}`}>
-                              Classification for entry {entry.id}
+          <div className="relative overflow-x-auto" tabIndex={0}>
+            <table>
+              <caption className="sr-only">Memory entries pending or already reviewed</caption>
+              <thead>
+                <tr>
+                  {isAdmin && (
+                    <th scope="col">
+                      <label className="inline-flex min-h-11 min-w-11 items-center justify-center align-middle">
+                        <input
+                        type="checkbox"
+                        aria-label="Select all pending entries"
+                        checked={allPendingSelected}
+                        onChange={toggleSelectAllPending}
+                        disabled={pendingEntryIds.length === 0 || bulkInFlight}
+                      />
+                      </label>
+                    </th>
+                  )}
+                  <th scope="col">Status</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Repo</th>
+                  <th scope="col">Created</th>
+                  {isAdmin && <th scope="col">Actions</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {state.data.entries.map((entry) => {
+                  const busy = actionInFlightId === entry.id;
+                  return (
+                    <tr key={entry.id}>
+                      {isAdmin && (
+                        <td>
+                          {entry.status === "pending" && (
+                            <label className="inline-flex min-h-11 min-w-11 items-center justify-center align-middle">
+                              <input
+                              type="checkbox"
+                              aria-label={`Select entry ${entry.id}`}
+                              checked={selectedIds.has(entry.id)}
+                              onChange={() => { toggleSelected(entry.id); }}
+                              disabled={busy || bulkInFlight}
+                            />
                             </label>
-                            <select
-                              id={`entry-type-${entry.id}`}
-                              value={pendingEntryType[entry.id] ?? ENTRY_TYPES[0].value}
-                              onChange={(event) => {
-                                setPendingEntryType((prev) => ({
-                                  ...prev,
-                                  [entry.id]: event.target.value,
-                                }));
-                              }}
-                              disabled={busy || bulkInFlight}
-                            >
-                              {ENTRY_TYPES.map((option) => (
-                                <option key={option.value} value={option.value}>
-                                  {option.label}
-                                </option>
-                              ))}
-                            </select>
-                            <button
+                          )}
+                        </td>
+                      )}
+                      <td><span className="ds-badge" data-intent={entry.status === "approved" ? "success" : entry.status === "pending" ? "warning" : "neutral"}>{entry.status}</span></td>
+                      <td>{entry.entry_type ?? "—"}</td>
+                      <td>{entry.repo_id}</td>
+                      <td>{new Date(entry.created_at).toLocaleString()}</td>
+                      {isAdmin && (
+                        <td>
+                          {entry.status === "pending" && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <label className="sr-only" htmlFor={`entry-type-${entry.id}`}>
+                                Classification for entry {entry.id}
+                              </label>
+                              <select className="ds-select"
+                                id={`entry-type-${entry.id}`}
+                                value={pendingEntryType[entry.id] ?? ENTRY_TYPES[0].value}
+                                onChange={(event) => {
+                                  setPendingEntryType((prev) => ({
+                                    ...prev,
+                                    [entry.id]: event.target.value,
+                                  }));
+                                }}
+                                disabled={busy || bulkInFlight}
+                              >
+                                {ENTRY_TYPES.map((option) => (
+                                  <option key={option.value} value={option.value}>
+                                    {option.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <button className="ds-button" data-intent="secondary"
+                                type="button"
+                                disabled={busy || bulkInFlight}
+                                onClick={() =>
+                                  void runAction(
+                                    entry.id,
+                                    () =>
+                                      api.approveMemoryEntry(
+                                        entry.id,
+                                        (pendingEntryType[entry.id] ?? ENTRY_TYPES[0].value) as
+                                          | "dismissed_finding"
+                                          | "accepted_fix"
+                                          | "correction"
+                                      ),
+                                    "Entry approved."
+                                  )
+                                }
+                              >
+                                Approve
+                              </button>
+                              <button className="ds-button" data-intent="secondary"
+                                type="button"
+                                disabled={busy || bulkInFlight}
+                                onClick={() =>
+                                  void runAction(
+                                    entry.id,
+                                    () => api.rejectMemoryEntry(entry.id),
+                                    "Entry rejected."
+                                  )
+                                }
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          )}
+                          {confirmingDeleteId === entry.id ? (
+                            <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                              <span>Delete this entry?</span>
+                              <button className="ds-button text-danger" data-intent="secondary"
+                                type="button"
+                                disabled={busy || bulkInFlight}
+                                onClick={() =>
+                                  void runAction(
+                                    entry.id,
+                                    () => api.deleteMemoryEntry(entry.id),
+                                    "Entry deleted."
+                                  )
+                                }
+                              >
+                                Confirm delete
+                              </button>
+                              <button className="ds-button" data-intent="secondary"
+                                type="button"
+                                disabled={busy || bulkInFlight}
+                                onClick={() => { setConfirmingDeleteId(null); }}
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button className="ds-button mt-1.5 text-danger" data-intent="secondary"
                               type="button"
                               disabled={busy || bulkInFlight}
-                              onClick={() =>
-                                void runAction(
-                                  entry.id,
-                                  () =>
-                                    api.approveMemoryEntry(
-                                      entry.id,
-                                      (pendingEntryType[entry.id] ?? ENTRY_TYPES[0].value) as
-                                        | "dismissed_finding"
-                                        | "accepted_fix"
-                                        | "correction"
-                                    ),
-                                  "Entry approved."
-                                )
-                              }
+                              onClick={() => { setConfirmingDeleteId(entry.id); }}
                             >
-                              Approve
+                              Delete
                             </button>
-                            <button
-                              type="button"
-                              disabled={busy || bulkInFlight}
-                              onClick={() =>
-                                void runAction(
-                                  entry.id,
-                                  () => api.rejectMemoryEntry(entry.id),
-                                  "Entry rejected."
-                                )
-                              }
-                            >
-                              Reject
-                            </button>
-                          </div>
-                        )}
-                        {confirmingDeleteId === entry.id ? (
-                          <span className="row-actions">
-                            <span>Delete this entry?</span>
-                            <button
-                              type="button"
-                              disabled={busy || bulkInFlight}
-                              onClick={() =>
-                                void runAction(
-                                  entry.id,
-                                  () => api.deleteMemoryEntry(entry.id),
-                                  "Entry deleted."
-                                )
-                              }
-                            >
-                              Confirm delete
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy || bulkInFlight}
-                              onClick={() => { setConfirmingDeleteId(null); }}
-                            >
-                              Cancel
-                            </button>
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busy || bulkInFlight}
-                            onClick={() => { setConfirmingDeleteId(entry.id); }}
-                          >
-                            Delete
-                          </button>
-                        )}
-                      </td>
-                    )}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         ))}
     </div>
   );

@@ -32,7 +32,7 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
   const [error, setError] = useState<string | null>(null);
 
   if (!isAdmin) {
-    return <p className="hint">Viewers can see configuration but not change it.</p>;
+    return <p className="text-muted">Viewers can see configuration but not change it.</p>;
   }
 
   async function handleSubmit(): Promise<void> {
@@ -54,9 +54,9 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
   }
 
   return (
-    <div className="setting-form">
+    <div className="mb-4 flex max-w-sm flex-col gap-2 ds-card p-4">
       <label htmlFor={`setting-key-${scope}`}>Setting</label>
-      <select
+      <select className="ds-select"
         id={`setting-key-${scope}`}
         value={key}
         onChange={(event) => { setKey(event.target.value as SettingKey); }}
@@ -67,7 +67,7 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
       </select>
 
       {key === "memory_suppression_enabled" ? (
-        <label>
+        <label className="flex min-h-11 items-center">
           <input
             type="checkbox"
             checked={enabled}
@@ -79,7 +79,7 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
       ) : (
         <label>
           Threshold
-          <select
+          <select className="ds-select"
             value={threshold}
             onChange={(event) => { setThreshold(event.target.value as (typeof SEVERITY_OPTIONS)[number]); }}
             disabled={saving}
@@ -93,11 +93,11 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
         </label>
       )}
 
-      <button type="button" onClick={() => void handleSubmit()} disabled={saving}>
+      <button className="ds-button" data-intent="secondary" type="button" onClick={() => void handleSubmit()} disabled={saving}>
         {saving ? "Saving…" : "Save setting"}
       </button>
       {error && (
-        <p role="alert" className="form-error">
+        <p role="alert" className="font-semibold text-danger">
           {error}
         </p>
       )}
@@ -118,7 +118,7 @@ function ScopeCard({
 }): JSX.Element {
   const entries = Object.entries(node.settings);
   return (
-    <div className="scope-card">
+    <div className="mb-4 ds-card p-4">
       <h3>{title}</h3>
       {node.using_platform_defaults ? (
         <EmptyState title="Using platform defaults." />
@@ -134,6 +134,7 @@ function ScopeCard({
           ))}
         </dl>
       )}
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(20rem,100%),24rem))] items-start gap-3">
       <SettingForm scope={node.scope} onSaved={onSaved} />
       {/* Provider settings are team-scope-unsupported (tenancy.settings). */}
       {!node.scope.startsWith("team:") && (
@@ -143,6 +144,7 @@ function ScopeCard({
       {node.scope.startsWith("org:") && (
         <ClassifierPanel node={node} support={support} onSaved={onSaved} />
       )}
+      </div>
     </div>
   );
 }
@@ -180,7 +182,7 @@ export function ConfigScreen(): JSX.Element {
   }
 
   return (
-    <div className="screen">
+    <div>
       <h1>Org / repo / team configuration</h1>
       <Notice notice={notice} onDismiss={dismiss} />
 
@@ -214,7 +216,7 @@ export function ConfigScreen(): JSX.Element {
               />
             ) : (
               state.data.orgs.map((org) => (
-                <div key={org.id} className="org-block">
+                <div key={org.id} className="mb-6 border-l-3 border-primary pl-4">
                   <ScopeCard title={`Org: ${org.name}`} node={org} onSaved={handleSaved} support={support} />
                   {org.repos.map((repo) => (
                     <ScopeCard key={repo.id} title={`Repo: ${repo.name}`} node={repo} onSaved={handleSaved} support={support} />

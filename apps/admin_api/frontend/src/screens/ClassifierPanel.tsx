@@ -134,14 +134,14 @@ export function ClassifierPanel({
   const testDisabled = readOnly || dirty || form.endpoint_url.trim() === "" || probe === "pending";
 
   return (
-    <div className="setting-form classifier-panel" role="group" aria-labelledby={`${id}-heading`}>
+    <div className="mb-4 flex max-w-sm flex-col gap-2 ds-card p-4" role="group" aria-labelledby={`${id}-heading`}>
       <h4 id={`${id}-heading`}>Classifier</h4>
-      {readOnly && <p className="hint">Viewers can see configuration but not change it.</p>}
+      {readOnly && <p className="text-muted">Viewers can see configuration but not change it.</p>}
 
-      <p id={`${id}-disclosure`} className="hint">
+      <p id={`${id}-disclosure`} className="text-muted">
         {CLASSIFIER_EGRESS_DISCLOSURE}
       </p>
-      <label>
+      <label className="flex min-h-11 items-center">
         <input
           type="checkbox"
           checked={form.disclosure_acknowledged}
@@ -154,7 +154,7 @@ export function ClassifierPanel({
         I have read and accept this disclosure
       </label>
 
-      <label>
+      <label className="flex min-h-11 items-center">
         <input
           type="checkbox"
           checked={form.enabled}
@@ -166,11 +166,11 @@ export function ClassifierPanel({
         Enabled
       </label>
       {form.enabled && !form.disclosure_acknowledged && (
-        <p className="hint">Accept the disclosure to enable the classifier.</p>
+        <p className="text-muted">Accept the disclosure to enable the classifier.</p>
       )}
 
       <label htmlFor={`${id}-endpoint_url`}>Endpoint URL (https)</label>
-      <input
+      <input className="ds-input"
         id={`${id}-endpoint_url`}
         type="url"
         value={form.endpoint_url}
@@ -182,7 +182,7 @@ export function ClassifierPanel({
       />
 
       <label htmlFor={`${id}-credential_ref`}>Credential</label>
-      <select
+      <select className="ds-select"
         id={`${id}-credential_ref`}
         value={form.credential_ref}
         onChange={(e) => {
@@ -202,7 +202,7 @@ export function ClassifierPanel({
       </select>
 
       <label htmlFor={`${id}-model`}>Model</label>
-      <input
+      <input className="ds-input"
         id={`${id}-model`}
         type="text"
         value={form.model}
@@ -214,7 +214,7 @@ export function ClassifierPanel({
       />
 
       <label htmlFor={`${id}-mode`}>Mode</label>
-      <select
+      <select className="ds-select"
         id={`${id}-mode`}
         value={form.mode}
         onChange={(e) => {
@@ -226,7 +226,7 @@ export function ClassifierPanel({
         <option value="active">Active (the classifier decides clear cases)</option>
       </select>
 
-      <button
+      <button className="ds-button" data-intent="secondary"
         type="button"
         onClick={() => {
           void handleSave();
@@ -236,12 +236,12 @@ export function ClassifierPanel({
         {saving ? "Saving…" : "Save classifier"}
       </button>
       {error && (
-        <p role="alert" className="form-error">
+        <p role="alert" className="font-semibold text-danger">
           {error}
         </p>
       )}
 
-      <button
+      <button className="ds-button" data-intent="secondary"
         type="button"
         onClick={() => {
           void handleTest();
@@ -250,7 +250,7 @@ export function ClassifierPanel({
       >
         {probe === "pending" ? "Testing…" : dirty ? "Save changes to test connection" : "Test connection"}
       </button>
-      <div role="status" aria-live="polite" style={{ minHeight: "2rem" }}>
+      <div role="status" aria-live="polite" className="min-h-8">
         {probe !== null && probe !== "pending" && (
           <span>
             {probe.status === "ok" ? "✓" : "⚠"} {probe.status}: {probe.message}
