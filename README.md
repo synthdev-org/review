@@ -96,7 +96,7 @@ To run in production, you also need:
 - Postgres with the pgvector extension. The Helm chart can install a bundled Postgres for trials.
 - A TLS-terminating Ingress. The Admin UI session cookie is secure by default.
 
-To develop review, you also need Python 3.12 (exactly 3.12), [uv](https://docs.astral.sh/uv/), and Node.js 20 for the Admin UI.
+To develop review, you also need Python 3.12 (exactly 3.12), [uv](https://docs.astral.sh/uv/), and Node.js 22 for the Admin UI.
 
 ## Quick start
 
