@@ -1704,7 +1704,7 @@ dev = [
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "respx", specifier = ">=0.21,<1" },
     { name = "ruff", specifier = ">=0.7,<1" },
-    { name = "testcontainers", extras = ["postgres"], specifier = ">=4.8,<5" },
+    { name = "testcontainers", extras = ["postgres"], specifier = ">=4.15.0,<5" },
     { name = "types-jsonschema", specifier = ">=4.20,<5" },
     { name = "types-pyyaml", specifier = ">=6.0,<7" },
 ]
