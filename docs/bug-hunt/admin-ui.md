@@ -29,6 +29,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 17: PATCH /users/{id}/deactivate with non-UUID, all-zero UUID, blank, 300-char and encoded-slash ids from a signed-in Firefox page: clean 404/405 JSON, no 500. No new bug. Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 18: Memory queue API with bad query params and ids (limit 0/201/abc, negative offset, bad ids, bulk bodies) from a signed-in Firefox page: clean 422/400 except a huge offset (bug 18). Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 19: Model routing PUT/GET with NUL byte, 100000-char model name, 5000-char stage, NUL and 100000-char org_id, from a signed-in Firefox page. Only new detail is the NUL variant of bug 5 (added there); a 100000-char `org_id` query gets a bare 400 "Invalid HTTP request received." from the server (not recorded). Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
+- Iteration 20: Config PUT with bad scopes (bogus, `org:`, non-UUID, NUL, wrong case, extra segment), bad keys (5000 chars, NUL) and bad values (null, list, string, empty, wrong types), plus GET /api/v1/stats, from a signed-in Firefox page. All clean 400/422 except an unknown org UUID (bug 19) and lax value coercion (bug 20). Not yet: Memory queue actions on real entries, real Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -172,6 +173,20 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Actual: 400 with `invalid list request: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.DataError'>: invalid input for query argument $2: 99999999999999999999 (value out of int64 range) [SQL: SELECT memory_entry.id, ...`. Reproduced twice. `limit` is bounded (1..200) and returns clean 422s; `offset` has only `ge=0`.
 - Evidence: Playwright (Firefox) response body above; same family as bug 5 (raw SQL error shown).
 - Suspected source: `apps/admin_api/memory_routes.py` (`offset: Query(ge=0)` has no `le`; the exception text is echoed in the 400 detail).
+
+### 19. Config save to an unknown org scope leaks a raw SQL/driver error
+
+- Steps: sign in as admin, then from the page run `PUT /api/v1/config/org%3A00000000-0000-0000-0000-000000000000/memory_suppression_enabled` with body `{"value":{"enabled":false}}` and the CSRF header (the Config screen's org scope form sends the same request when the org id is not connected).
+- Expected: a short 404/422 such as "unknown org".
+- Actual: 400 with `{"detail":"(sqlalchemy.dialects.postgresql.asyncpg.IntegrityError) <class 'asyncpg.exceptions.ForeignKeyViolationError'>: insert or update on table \"org_repo_team_setting\" violates foreign key constraint \"org_repo_team_setting_org_id_fkey\"\nDETAI...`. Same pattern as bugs 5 and 18. Reproduced (seen twice). Leaks table and constraint names.
+- Suspected source: `apps/admin_api/config_routes.py` (`SettingStoreError` handler, about line 168-170, returns `exc.detail` verbatim); no check that the org exists before the write.
+
+### 20. Config platform setting silently coerces `"yes"` to `true` and drops unknown fields
+
+- Steps: `PUT /api/v1/config/platform/memory_suppression_enabled` with `{"value":{"enabled":"yes"}}`, then with `{"value":{"enabled":true,"x":1}}`.
+- Expected: 422 for a non-boolean, as the route docstring promises ("never silently coerced").
+- Actual: both return 200 and store `{"enabled":true}`; the string `"yes"` became `true` and the extra field was dropped without notice. The UI only sends booleans, so this affects API clients only (low severity).
+- Suspected source: the pydantic model for the setting value in `tenancy/settings.py` runs in lax mode (no `strict=True`, no `extra="forbid"`).
 
 ### Observation (maybe by design)
 
