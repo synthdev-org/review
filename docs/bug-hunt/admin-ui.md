@@ -33,6 +33,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 21: Users create API with bad role (superuser, null), non-string username, NUL in username/password, extra fields, list with negative limit and huge offset. Found bug 21 (NUL in username gives 500). Extra fields are ignored, NUL in password accepted. Throwaway users bh21d, bh21e deactivated. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 22: lone-surrogate JSON strings in login and user create (username and password): 500 (bug 22). No users were created. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 23: unauthenticated URL probing (encoded traversal, NUL, bad UTF-8, missing assets, /docs, /openapi.json, /healthz) via curl and Firefox. Found bugs 23 and 24; traversal is safely blocked. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
+- Iteration 24: oversize (100 KB, 1 MB, 20 MB) and deeply nested JSON bodies on unauthenticated login from Firefox. Found bug 25 (no body size limit); nesting is rejected cleanly.
 
 ## Confirmed bugs
 
@@ -218,6 +219,14 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Expected: 404.
 - Actual: 200 `text/html` with the SPA index page. A stale or mistyped asset URL (for example after a redeploy) loads as HTML, so the browser reports a MIME/syntax error instead of a clear 404, and crawlers see a valid page for every path.
 - Suspected source: the SPA fallback in `apps/admin_api/frontend_routes.py` (line ~90) serves `index.html` for every non-API path, including paths under `/assets/` and paths with a file extension.
+
+### 25. No request body size limit on unauthenticated login
+
+- Steps: in Firefox on /login, `fetch('/api/v1/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'a',password:'x'.repeat(2e7)})})`.
+- Expected: 413 (or 422) for a body far larger than any real credential.
+- Actual: the 20 MB body is read and parsed in full and answered 401 "invalid username or password" in about 200 ms. 1 MB and 100 KB behave the same.
+- Evidence: Playwright Firefox script /tmp/bh/t24.mjs output `205ms 20000000 401`. A deeply nested body (`[` x 100000) is handled cleanly (400).
+- Suspected source: apps/admin_api (no body-size cap on the app or the login model; see bug 15 for the same missing length limits).
 
 ### Observation (maybe by design)
 
