@@ -363,7 +363,7 @@ def test_user_creation_and_deactivation_are_recorded_in_the_audit_log(
     asyncio.run(_assert_actions_logged())
 
 
-@pytest.mark.parametrize("username", ["   ", "a" * 300, "bh\u0000c", "bh‮txt", "bh​"])
+@pytest.mark.parametrize("username", ["   ", "a" * 300, "bh\u0000c", "bh\u202etxt", "bh\u200b"])
 def test_create_user_rejects_bad_usernames_with_422(
     migrated_engine: AsyncEngine, username: str
 ) -> None:
