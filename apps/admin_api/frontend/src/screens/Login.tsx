@@ -61,7 +61,7 @@ export function LoginScreen(): JSX.Element {
         onSubmit={(event) => void handleSubmit(event)}
         aria-describedby="login-error"
       >
-        <h1>review Admin</h1>
+        <h1 className="text-center">review</h1>
         <div className="mb-3 flex max-w-sm flex-col gap-1">
           <label htmlFor="username">Username</label>
           <input className="ds-input"
