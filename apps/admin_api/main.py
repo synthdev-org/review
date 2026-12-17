@@ -551,8 +551,9 @@ def _build_app_shell(
         lifespan=_build_lifespan(telemetry_enabled=telemetry_enabled, run_bootstrap=run_bootstrap),
     )
 
-    app.add_middleware(SecurityHeadersMiddleware)
+    # Last added is outermost: headers must wrap the early 413 response too.
     app.add_middleware(BodySizeLimitMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     @app.get("/healthz")

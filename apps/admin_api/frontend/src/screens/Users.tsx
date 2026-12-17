@@ -169,7 +169,7 @@ export function UsersScreen(): JSX.Element {
               <tbody>
                 {state.data.map((user) => (
                   <tr key={user.id}>
-                    <td data-label="Username" className="[overflow-wrap:anywhere]">{user.username}</td>
+                    <td data-label="Username" className="max-w-xs whitespace-normal [overflow-wrap:anywhere]">{user.username}</td>
                     <td data-label="Role"><span className="ds-badge" data-intent="neutral">{user.role}</span></td>
                     <td data-label="Status"><span className="ds-badge" data-intent={user.is_active ? "success" : "neutral"}>{user.is_active ? "Active" : "Deactivated"}</span></td>
                     <td data-label="Actions">

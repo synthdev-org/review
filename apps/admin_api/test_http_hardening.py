@@ -30,8 +30,8 @@ class _Body(BaseModel):
 
 def _client() -> TestClient:
     app = FastAPI()
-    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(BodySizeLimitMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     @app.post("/echo")
@@ -85,6 +85,16 @@ def test_security_headers_present() -> None:
     assert headers["content-security-policy"] == "frame-ancestors 'none'"
     assert headers["x-content-type-options"] == "nosniff"
     assert headers["referrer-policy"] == "no-referrer"
+
+
+def test_oversize_response_still_carries_security_headers() -> None:
+    response = _client().post(
+        "/echo",
+        content=b"x" * (MAX_BODY_BYTES + 1),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 413
+    assert response.headers["x-frame-options"] == "DENY"
 
 
 def test_oversize_body_with_content_length_is_413() -> None:
