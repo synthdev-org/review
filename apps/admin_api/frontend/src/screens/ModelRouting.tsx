@@ -63,27 +63,25 @@ export function ModelRoutingScreen(): JSX.Element {
       {state.status === "loading" && <LoadingState label="Loading model routing…" />}
       {state.status === "error" && <ErrorState message={state.message} onRetry={reload} />}
       {state.status === "success" && (
-        <div className="relative overflow-x-auto" tabIndex={0}>
-          <table>
-            <caption className="sr-only">Effective model per review stage</caption>
-            <thead>
-              <tr>
-                <th scope="col">Stage</th>
-                <th scope="col">Effective model</th>
-                <th scope="col">Source</th>
+        <table>
+          <caption className="sr-only">Effective model per review stage</caption>
+          <thead>
+            <tr>
+              <th scope="col">Stage</th>
+              <th scope="col">Effective model</th>
+              <th scope="col">Source</th>
+            </tr>
+          </thead>
+          <tbody>
+            {state.data.stages.map((stage) => (
+              <tr key={stage.stage}>
+                <td data-label="Stage">{stage.stage}</td>
+                <td data-label="Effective model">{stage.model_name}</td>
+                <td data-label="Source">{stage.source}</td>
               </tr>
-            </thead>
-            <tbody>
-              {state.data.stages.map((stage) => (
-                <tr key={stage.stage}>
-                  <td>{stage.stage}</td>
-                  <td>{stage.model_name}</td>
-                  <td>{stage.source}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+            ))}
+          </tbody>
+        </table>
       )}
 
       {isAdmin && (

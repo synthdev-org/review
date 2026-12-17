@@ -43,29 +43,27 @@ export function DashboardScreen(): JSX.Element {
               {stats.state.data.llm_token_usage.entries.length === 0 ? (
                 <EmptyState title="No LLM token usage recorded yet." />
               ) : (
-                <div className="relative overflow-x-auto" tabIndex={0}>
-                  <table>
-                    <caption className="sr-only">LLM token usage by stage, model, and type</caption>
-                    <thead>
-                      <tr>
-                        <th scope="col">Stage</th>
-                        <th scope="col">Model</th>
-                        <th scope="col">Token type</th>
-                        <th scope="col">Tokens</th>
+                <table>
+                  <caption className="sr-only">LLM token usage by stage, model, and type</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Stage</th>
+                      <th scope="col">Model</th>
+                      <th scope="col">Token type</th>
+                      <th scope="col">Tokens</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {stats.state.data.llm_token_usage.entries.map((entry) => (
+                      <tr key={`${entry.stage}-${entry.model}-${entry.token_type}`}>
+                        <td data-label="Stage">{entry.stage}</td>
+                        <td data-label="Model">{entry.model}</td>
+                        <td data-label="Token type">{entry.token_type}</td>
+                        <td data-label="Tokens">{entry.tokens}</td>
                       </tr>
-                    </thead>
-                    <tbody>
-                      {stats.state.data.llm_token_usage.entries.map((entry) => (
-                        <tr key={`${entry.stage}-${entry.model}-${entry.token_type}`}>
-                          <td>{entry.stage}</td>
-                          <td>{entry.model}</td>
-                          <td>{entry.token_type}</td>
-                          <td>{entry.tokens}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                    ))}
+                  </tbody>
+                </table>
               )}
             </div>
             <div className="col-span-full ds-card p-4">
@@ -73,27 +71,25 @@ export function DashboardScreen(): JSX.Element {
               {stats.state.data.findings_by_severity.entries.length === 0 ? (
                 <EmptyState title="No findings recorded yet." />
               ) : (
-                <div className="relative overflow-x-auto" tabIndex={0}>
-                  <table>
-                    <caption className="sr-only">Findings grouped by severity and source</caption>
-                    <thead>
-                      <tr>
-                        <th scope="col">Severity</th>
-                        <th scope="col">Source</th>
-                        <th scope="col">Count</th>
+                <table>
+                  <caption className="sr-only">Findings grouped by severity and source</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Severity</th>
+                      <th scope="col">Source</th>
+                      <th scope="col">Count</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {stats.state.data.findings_by_severity.entries.map((entry) => (
+                      <tr key={`${entry.severity}-${entry.source}`}>
+                        <td data-label="Severity">{entry.severity}</td>
+                        <td data-label="Source">{entry.source}</td>
+                        <td data-label="Count">{entry.count}</td>
                       </tr>
-                    </thead>
-                    <tbody>
-                      {stats.state.data.findings_by_severity.entries.map((entry) => (
-                        <tr key={`${entry.severity}-${entry.source}`}>
-                          <td>{entry.severity}</td>
-                          <td>{entry.source}</td>
-                          <td>{entry.count}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                    ))}
+                  </tbody>
+                </table>
               )}
             </div>
           </div>

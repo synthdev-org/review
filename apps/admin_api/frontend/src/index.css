@@ -140,6 +140,33 @@
     @apply text-muted font-medium;
   }
 
+  /* Narrow screens: each table row becomes a labelled card (no sideways scroll). */
+  @media (width <= 768px) {
+    thead {
+      @apply sr-only;
+    }
+
+    table,
+    tbody,
+    tr,
+    td {
+      @apply block;
+    }
+
+    tr {
+      @apply border-border border-b py-2;
+    }
+
+    td {
+      @apply flex items-center justify-between gap-3 border-b-0 px-0 whitespace-normal;
+    }
+
+    td[data-label]::before {
+      content: attr(data-label);
+      @apply text-muted shrink-0 font-medium;
+    }
+  }
+
   :focus-visible {
     @apply outline-primary outline-2 outline-offset-2 outline-solid;
   }

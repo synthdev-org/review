@@ -150,39 +150,37 @@ export function UsersScreen(): JSX.Element {
           (state.data.length === 0 ? (
             <EmptyState title="No users yet." />
           ) : (
-            <div className="relative overflow-x-auto" tabIndex={0}>
-              <table>
-                <caption className="sr-only">Admin UI user accounts</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Username</th>
-                    <th scope="col">Role</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">Actions</th>
+            <table>
+              <caption className="sr-only">Admin UI user accounts</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Username</th>
+                  <th scope="col">Role</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {state.data.map((user) => (
+                  <tr key={user.id}>
+                    <td data-label="Username">{user.username}</td>
+                    <td data-label="Role"><span className="ds-badge" data-intent="neutral">{user.role}</span></td>
+                    <td data-label="Status"><span className="ds-badge" data-intent={user.is_active ? "success" : "neutral"}>{user.is_active ? "Active" : "Deactivated"}</span></td>
+                    <td data-label="Actions">
+                      {user.is_active && (
+                        <button className="ds-button" data-intent="secondary"
+                          type="button"
+                          disabled={deactivatingId === user.id}
+                          onClick={() => void handleDeactivate(user.id, user.username)}
+                        >
+                          Deactivate
+                        </button>
+                      )}
+                    </td>
                   </tr>
-                </thead>
-                <tbody>
-                  {state.data.map((user) => (
-                    <tr key={user.id}>
-                      <td>{user.username}</td>
-                      <td><span className="ds-badge" data-intent="neutral">{user.role}</span></td>
-                      <td><span className="ds-badge" data-intent={user.is_active ? "success" : "neutral"}>{user.is_active ? "Active" : "Deactivated"}</span></td>
-                      <td>
-                        {user.is_active && (
-                          <button className="ds-button" data-intent="secondary"
-                            type="button"
-                            disabled={deactivatingId === user.id}
-                            onClick={() => void handleDeactivate(user.id, user.username)}
-                          >
-                            Deactivate
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                ))}
+              </tbody>
+            </table>
           ))}
       </section>
     </div>
