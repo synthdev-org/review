@@ -14,6 +14,8 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 
 - Iteration 5: Dashboard (empty states render, no console errors; only the expected 401 on /auth/session before login) and Config platform setting save for both keys (`memory_suppression_enabled`, `findings_severity_threshold`): PUT returns 200, a success notice shows and the saved value is listed. No new bug found. Note: saving wrote the platform defaults (`{"enabled":true}`, `{"threshold":"medium"}`). Not yet: session expiry by timeout, Memory queue actions (no entries), Config org/repo/team scopes (no orgs connected).
 
+- Iteration 6: session expiry (cookie removed, then nav click) recorded as bug 9. Cookies: session is HttpOnly, SameSite=Lax, not Secure (expected over http localhost). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
+
 ## Confirmed bugs
 
 ### 1. Keyboard focus is lost after a failed login
@@ -74,6 +76,14 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Expected: a confirm step, or the button hidden/disabled on your own account (the bootstrap `admin` row also offers Deactivate).
 - Actual: one click, `PATCH /api/v1/users/<id>/deactivate` -> 200, the session is dropped and the page jumps to `/login` with no message. Any other row deactivates on one click as well. Reproduced with `bhadm4`; I did not try it on `admin`.
 - Suspected source: `Users.tsx` `handleDeactivate` (no confirm, no self check).
+
+### 9. Expired session sends the user to /login with no explanation
+
+- Steps: sign in, open /config, delete the `review_admin_session` cookie (same as an expired or revoked session), click the "Users" nav link.
+- Expected: login page says the session expired (the code comment in `api/client.ts` calls this the "session expired" path), and ideally returns to /users after sign-in.
+- Actual: the page silently switches to /login with only the empty form. No notice. Same silent result as bug 8.
+- Evidence: network `GET /api/v1/users` 401 then redirect; screenshot `docs/bug-hunt/session-expired-silent.png`; no notice element on the page.
+- Suspected source: `hooks/useAsyncData.ts` / `auth/AuthProvider` redirect on `isSessionExpiredError`, `screens/LoginScreen.tsx` has no expired message.
 
 ### Observation (maybe by design)
 
