@@ -22,7 +22,7 @@ vi.mock("../api/endpoints", () => ({
 let mockIsAdmin = true;
 const handleSessionExpired = vi.fn();
 vi.mock("../auth/AuthContext", () => ({
-  useAuth: () => ({ isAdmin: mockIsAdmin, handleSessionExpired: (...args: unknown[]) => handleSessionExpired(...args) }),
+  useAuth: () => ({ isAdmin: mockIsAdmin, username: "root", handleSessionExpired: (...args: unknown[]) => handleSessionExpired(...args) }),
 }));
 
 const activeUser: AdminUser = {
@@ -115,7 +115,8 @@ describe("UsersScreen", () => {
     render(<UsersScreen />);
 
     await screen.findByText("alice");
-    fireEvent.click(screen.getByRole("button", { name: /deactivate/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm deactivate/i }));
 
     await waitFor(() => expect(deactivateUser).toHaveBeenCalledWith("user-1"));
     expect(await screen.findByTestId("notice")).toHaveTextContent(/user alice deactivated/i);
@@ -145,7 +146,8 @@ describe("UsersScreen", () => {
     render(<UsersScreen />);
 
     await screen.findByText("alice");
-    fireEvent.click(screen.getByRole("button", { name: /deactivate/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm deactivate/i }));
 
     await waitFor(() => expect(handleSessionExpired).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId("notice")).not.toBeInTheDocument();
@@ -156,5 +158,24 @@ describe("UsersScreen", () => {
     const { container } = render(<UsersScreen />);
     await screen.findByText("alice");
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it("Admin: Deactivate needs a confirm step, and is not offered on the signed-in user's own row", async () => {
+    listUsers.mockResolvedValue([activeUser, { ...activeUser, id: "me", username: "root" }]);
+    render(<UsersScreen />);
+    await screen.findByText("alice");
+    expect(screen.getAllByRole("button", { name: /^deactivate$/i })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate$/i }));
+    expect(deactivateUser).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
+    expect(screen.getByRole("button", { name: /^deactivate$/i })).toBeInTheDocument();
+  });
+
+  it("Admin: sets new-password / new-username autocomplete hints", async () => {
+    listUsers.mockResolvedValue([]);
+    render(<UsersScreen />);
+    await screen.findByText(/no users yet/i);
+    expect(screen.getByLabelText(/initial password/i)).toHaveAttribute("autocomplete", "new-password");
+    expect(screen.getByLabelText(/^username/i)).toHaveAttribute("autocomplete", "off");
   });
 });

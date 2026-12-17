@@ -7,10 +7,11 @@ import type { JSX } from "react";
 import type { ReactNode } from "react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 
+import { isSessionExpiredError } from "../api/client";
 import * as api from "../api/endpoints";
 import type { Role } from "../api/types";
 
-export type AuthStatus = "checking" | "authenticated" | "unauthenticated";
+export type AuthStatus = "checking" | "authenticated" | "unauthenticated" | "error";
 
 export interface AuthState {
   status: AuthStatus;
@@ -24,6 +25,10 @@ export interface AuthState {
    * "unauthenticated" without a full page reload, preserving whatever the
    * router itself can preserve. */
   handleSessionExpired: () => void;
+  /** True after a mid-session 401, so /login can say why the user is back. */
+  sessionExpired: boolean;
+  /** Re-run the session check after a non-401 failure (status "error"). */
+  retry: () => void;
 }
 
 const AuthContext = createContext<AuthState | null>(null);
@@ -33,8 +38,12 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   const [username, setUsername] = useState<string | null>(null);
   const [role, setRole] = useState<Role | null>(null);
 
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
   useEffect(() => {
     let cancelled = false;
+    setStatus("checking");
     api
       .getSession()
       .then((session) => {
@@ -43,19 +52,23 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         setRole(session.role);
         setStatus("authenticated");
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
-        setStatus("unauthenticated");
+        // Only a 401 means signed out; 5xx/network failures keep the session and offer a retry.
+        setStatus(isSessionExpiredError(error) ? "unauthenticated" : "error");
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
+
+  const retry = useCallback(() => { setAttempt((n) => n + 1); }, []);
 
   const login = useCallback(async (loginUsername: string, password: string) => {
     const session = await api.login(loginUsername, password);
     setUsername(session.username);
     setRole(session.role);
+    setSessionExpired(false);
     setStatus("authenticated");
   }, []);
 
@@ -70,6 +83,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   }, []);
 
   const handleSessionExpired = useCallback(() => {
+    setSessionExpired(true);
     setUsername(null);
     setRole(null);
     setStatus("unauthenticated");
@@ -84,8 +98,10 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       login,
       logout,
       handleSessionExpired,
+      sessionExpired,
+      retry,
     }),
-    [status, username, role, login, logout, handleSessionExpired]
+    [status, username, role, login, logout, handleSessionExpired, sessionExpired, retry]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

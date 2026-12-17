@@ -231,6 +231,10 @@ export function ProductKnowledgePanel({
   }
 
   async function handleSave(): Promise<void> {
+    if (form.display_name.trim() === "") {
+      showFieldErrors(new Map([["display_name", "Display name is required."]]));
+      return;
+    }
     setSaving(true);
     setGeneralError(null);
     setFieldErrors(new Map());
@@ -359,6 +363,7 @@ export function ProductKnowledgePanel({
         type="text"
         value={form.display_name}
         maxLength={40}
+        required
         onChange={(event) => {
           update("display_name", event.target.value);
         }}

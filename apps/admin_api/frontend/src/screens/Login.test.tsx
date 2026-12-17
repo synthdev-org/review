@@ -73,8 +73,29 @@ describe("LoginScreen", () => {
     fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "hunter2hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
 
-    expect(await screen.findByRole("button", { name: /signing in/i })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: /signing in/i })).toHaveAttribute("aria-disabled", "true");
     resolveLogin();
+  });
+
+  it("keeps focus on the form and moves it to the error after a failed login", async () => {
+    mockUseAuth.mockReturnValue({
+      status: "unauthenticated",
+      login: vi.fn().mockRejectedValue(new ApiError(401, "invalid username or password")),
+    });
+    renderLogin();
+    const password = screen.getByLabelText(/password/i);
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
+    fireEvent.change(password, { target: { value: "wrong-password" } });
+    password.focus();
+    fireEvent.submit(password.closest("form")!);
+    const alert = await screen.findByRole("alert");
+    await waitFor(() => expect(alert).toHaveFocus());
+  });
+
+  it("explains an expired session", () => {
+    mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn(), sessionExpired: true });
+    renderLogin();
+    expect(screen.getByText(/your session expired/i)).toBeInTheDocument();
   });
 
   it("shows a distinct error state on invalid credentials, with no username-existence detail", async () => {

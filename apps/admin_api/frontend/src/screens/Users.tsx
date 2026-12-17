@@ -21,7 +21,8 @@ import type { Role } from "../api/types";
 // trip, matching the PRD's "never clickable-but-failing" rule one step
 // further upstream.
 export function UsersScreen(): JSX.Element {
-  const { isAdmin, handleSessionExpired } = useAuth();
+  const { isAdmin, handleSessionExpired, username: currentUsername } = useAuth();
+  const [confirmId, setConfirmId] = useState<string | null>(null);
   const [newUsername, setNewUsername] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [newRole, setNewRole] = useState<Role>("viewer");
@@ -53,6 +54,7 @@ export function UsersScreen(): JSX.Element {
     event.preventDefault();
     setCreating(true);
     setCreateError(null);
+    dismiss();
     try {
       await api.createUser(newUsername, newPassword, newRole);
       showSuccess(`User ${newUsername} created.`);
@@ -72,6 +74,8 @@ export function UsersScreen(): JSX.Element {
   }
 
   async function handleDeactivate(userId: string, username: string): Promise<void> {
+    setConfirmId(null);
+    dismiss();
     setDeactivatingId(userId);
     try {
       await api.deactivateUser(userId);
@@ -101,6 +105,7 @@ export function UsersScreen(): JSX.Element {
             <input className="ds-input"
               id="new-username"
               type="text"
+              autoComplete="off"
               required
               value={newUsername}
               onChange={(event) => { setNewUsername(event.target.value); }}
@@ -112,6 +117,7 @@ export function UsersScreen(): JSX.Element {
             <input className="ds-input"
               id="new-password"
               type="password"
+              autoComplete="new-password"
               required
               minLength={12}
               value={newPassword}
@@ -163,19 +169,38 @@ export function UsersScreen(): JSX.Element {
               <tbody>
                 {state.data.map((user) => (
                   <tr key={user.id}>
-                    <td data-label="Username">{user.username}</td>
+                    <td data-label="Username" className="[overflow-wrap:anywhere]">{user.username}</td>
                     <td data-label="Role"><span className="ds-badge" data-intent="neutral">{user.role}</span></td>
                     <td data-label="Status"><span className="ds-badge" data-intent={user.is_active ? "success" : "neutral"}>{user.is_active ? "Active" : "Deactivated"}</span></td>
                     <td data-label="Actions">
-                      {user.is_active && (
+                      {user.is_active && user.username === currentUsername && (
+                        <span className="text-muted">You (cannot deactivate yourself)</span>
+                      )}
+                      {user.is_active && user.username !== currentUsername && (confirmId === user.id ? (
+                        <span className="flex flex-wrap gap-2">
+                          <button className="ds-button" data-intent="primary"
+                            type="button"
+                            disabled={deactivatingId === user.id}
+                            onClick={() => void handleDeactivate(user.id, user.username)}
+                          >
+                            Confirm deactivate
+                          </button>
+                          <button className="ds-button" data-intent="secondary"
+                            type="button"
+                            onClick={() => { setConfirmId(null); }}
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
                         <button className="ds-button" data-intent="secondary"
                           type="button"
                           disabled={deactivatingId === user.id}
-                          onClick={() => void handleDeactivate(user.id, user.username)}
+                          onClick={() => { setConfirmId(user.id); }}
                         >
                           Deactivate
                         </button>
-                      )}
+                      ))}
                     </td>
                   </tr>
                 ))}

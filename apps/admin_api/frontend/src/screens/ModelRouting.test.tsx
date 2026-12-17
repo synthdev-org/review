@@ -105,4 +105,15 @@ describe("ModelRoutingScreen", () => {
     await screen.findByText("review_generation");
     expect(await axe(container)).toHaveNoViolations();
   });
+
+  it("invalid Org id filter shows an inline error and does not query", async () => {
+    getModelRouting.mockResolvedValue(view);
+    render(<ModelRoutingScreen />);
+    await screen.findByText("review_generation");
+    getModelRouting.mockClear();
+    fireEvent.change(screen.getByLabelText(/org id \(optional\)/i), { target: { value: "not-a-uuid" } });
+    expect(await screen.findByText(/must be a UUID/i)).toBeInTheDocument();
+    expect(getModelRouting).not.toHaveBeenCalled();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
 });

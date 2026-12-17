@@ -1,5 +1,6 @@
 import type { JSX } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { useEffect } from "react";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
 import { AuthProvider } from "./auth/AuthContext";
 import { ProtectedRoute } from "./components/ProtectedRoute";
@@ -14,7 +15,22 @@ import { UsersScreen } from "./screens/Users";
 // (stats + usage) → org/repo/team config → Memory review queue → model
 // routing," each reachable from Layout.tsx's persistent nav, no forced
 // linear wizard — every route below is independently reachable.
+const TITLES: Readonly<Record<string, string>> = {
+  "/login": "Sign in",
+  "/dashboard": "Dashboard",
+  "/memory": "Memory queue",
+  "/config": "Config",
+  "/model-routing": "Model routing",
+  "/users": "Users",
+};
+
 export function App(): JSX.Element {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    const screen = new Map(Object.entries(TITLES)).get(pathname);
+    document.title = screen ? `${screen} - review Admin` : "review Admin";
+  }, [pathname]);
+
   return (
     <AuthProvider>
       <Routes>

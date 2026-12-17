@@ -338,9 +338,18 @@ describe("ProductKnowledgePanel", () => {
     expect(document.getElementById(describedBy!)).toHaveTextContent("credential_host_not_bound");
   });
 
+  it("blocks save with an empty Display name and shows a clear message", async () => {
+    await renderPanel(platformTree(null));
+    fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
+    expect(await screen.findByText("Display name is required.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Display name")).toHaveAttribute("aria-invalid", "true");
+    expect(setConfig).not.toHaveBeenCalled();
+  });
+
   it("maps unauthenticated_host_not_allowed to the endpoint field on save, with friendly copy", async () => {
     const { ApiError } = await import("../api/client");
     await renderPanel(platformTree(null));
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Wiki" } });
     setConfig.mockRejectedValueOnce(new ApiError(422, "unauthenticated_host_not_allowed"));
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     await waitFor(() => expect(endpointField()).toHaveAttribute("aria-invalid", "true"));
@@ -367,6 +376,7 @@ describe("ProductKnowledgePanel", () => {
   it("maps registry '<field>: <message>' details to their fields", async () => {
     const { ApiError } = await import("../api/client");
     await renderPanel(platformTree(null));
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Wiki" } });
     setConfig.mockRejectedValueOnce(new ApiError(422, "endpoint_url: Value error, bad; display_name: too short"));
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     await waitFor(() => expect(endpointField()).toHaveAttribute("aria-invalid", "true"));
@@ -378,6 +388,7 @@ describe("ProductKnowledgePanel", () => {
 
   it("reports a successful save through the shared notice", async () => {
     await renderPanel(platformTree(null));
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Wiki" } });
     setConfig.mockResolvedValue({});
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     expect(await screen.findByTestId("notice")).toHaveTextContent(`Saved ${PK}.`);
