@@ -18,6 +18,9 @@ export interface AuthState {
   username: string | null;
   role: Role | null;
   isAdmin: boolean;
+  /** True while the bootstrap admin still has to choose their own password. */
+  mustChangePassword: boolean;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   login: (username: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   /** Called by any screen's data hook when a request comes back 401 mid-session
@@ -37,6 +40,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   const [status, setStatus] = useState<AuthStatus>("checking");
   const [username, setUsername] = useState<string | null>(null);
   const [role, setRole] = useState<Role | null>(null);
+  const [mustChangePassword, setMustChangePassword] = useState(false);
 
   const [sessionExpired, setSessionExpired] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -50,6 +54,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         if (cancelled) return;
         setUsername(session.username);
         setRole(session.role);
+        setMustChangePassword(session.must_change_password);
         setStatus("authenticated");
       })
       .catch((error: unknown) => {
@@ -68,8 +73,14 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     const session = await api.login(loginUsername, password);
     setUsername(session.username);
     setRole(session.role);
+    setMustChangePassword(session.must_change_password);
     setSessionExpired(false);
     setStatus("authenticated");
+  }, []);
+
+  const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
+    const session = await api.changePassword(currentPassword, newPassword);
+    setMustChangePassword(session.must_change_password);
   }, []);
 
   const logout = useCallback(async () => {
@@ -95,13 +106,15 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       username,
       role,
       isAdmin: role === "admin",
+      mustChangePassword,
+      changePassword,
       login,
       logout,
       handleSessionExpired,
       sessionExpired,
       retry,
     }),
-    [status, username, role, login, logout, handleSessionExpired, sessionExpired, retry]
+    [status, username, role, mustChangePassword, changePassword, login, logout, handleSessionExpired, sessionExpired, retry]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -33,6 +33,12 @@ describe("LoginScreen", () => {
     vi.mocked(endpoints.getOidcConfig).mockResolvedValue({ enabled: false });
   });
 
+  it("tells a first-time user where the bootstrap credentials are", () => {
+    mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
+    renderLogin();
+    expect(screen.getByText(/bootstrap username and password/i)).toBeInTheDocument();
+  });
+
   it("shows the SSO link only when the server reports OIDC enabled", async () => {
     mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
     vi.mocked(endpoints.getOidcConfig).mockResolvedValue({ enabled: true });
@@ -55,7 +61,14 @@ describe("LoginScreen", () => {
     mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
     renderLogin("/login?error=sso_failed");
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/single sign-on failed/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/sign-in didn.t complete/i);
+  });
+
+  it("tells an uninvited person to ask an admin", async () => {
+    mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
+    renderLogin("/login?error=not_invited");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/not invited yet/i);
   });
 
   it("shows a submitting (loading) state while the login request is in flight", async () => {

@@ -2,12 +2,13 @@
 // loading/empty/error/success states, Viewer-role write-form hiding, and
 // US-A13's scoped setting form.
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
 
 import { ErrorState } from "../components/StateViews";
 import type { ConfigTree, ProductKnowledgeCredential, TestConnectionStatus } from "../api/types";
-import { ConfigScreen } from "./Config";
+import { OrganizationsScreen, PlatformConfigScreen } from "./Config";
 import { ProductKnowledgePanel } from "./ProductKnowledgePanel";
 import { SETTING_KEYS } from "../api/types";
 import { PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE } from "./productKnowledgeCopy";
@@ -37,7 +38,18 @@ function never(): void {
 
 const emptyTree: ConfigTree = { platform_settings: {}, orgs: [] };
 
-describe("ConfigScreen", () => {
+function renderOrgs(path: string) {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <Routes>
+        <Route path="/config/organizations" element={<OrganizationsScreen />} />
+        <Route path="/config/organizations/:orgId" element={<OrganizationsScreen />} />
+      </Routes>
+    </MemoryRouter>
+  );
+}
+
+describe("PlatformConfigScreen", () => {
   beforeEach(() => {
     getConfig.mockReset();
     setConfig.mockReset();
@@ -50,20 +62,21 @@ describe("ConfigScreen", () => {
 
   it("shows a loading state while the config tree is being fetched", () => {
     getConfig.mockReturnValue(new Promise(never));
-    render(<ConfigScreen />);
+    render(<PlatformConfigScreen />);
     expect(screen.getByText(/loading configuration/i)).toBeInTheDocument();
   });
 
   it("shows an empty state when no orgs are connected", async () => {
     getConfig.mockResolvedValue(emptyTree);
-    render(<ConfigScreen />);
+    renderOrgs("/config/organizations");
     expect(await screen.findByText(/no organizations connected yet/i)).toBeInTheDocument();
+    expect(screen.getByText(/Connect a GitHub App in the README/)).toBeInTheDocument();
   });
 
   it("shows an error state on failure", async () => {
     const { ApiError } = await import("../api/client");
     getConfig.mockRejectedValue(new ApiError(500, "db unreachable"));
-    render(<ConfigScreen />);
+    render(<PlatformConfigScreen />);
     expect(await screen.findByText("db unreachable")).toBeInTheDocument();
   });
 
@@ -76,9 +89,9 @@ describe("ConfigScreen", () => {
       key: "memory_suppression_enabled",
       value: { enabled: true },
     });
-    render(<ConfigScreen />);
+    render(<PlatformConfigScreen />);
 
-    await screen.findByText("Platform-wide");
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
     fireEvent.click(screen.getAllByRole("button", { name: /save setting/i })[0]);
 
     await waitFor(() =>
@@ -93,9 +106,9 @@ describe("ConfigScreen", () => {
     const { ApiError } = await import("../api/client");
     getConfig.mockResolvedValue(emptyTree);
     setConfig.mockRejectedValue(new ApiError(401, "session expired"));
-    render(<ConfigScreen />);
+    render(<PlatformConfigScreen />);
 
-    await screen.findByText("Platform-wide");
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
     fireEvent.click(screen.getAllByRole("button", { name: /save setting/i })[0]);
 
     await waitFor(() => expect(handleSessionExpired).toHaveBeenCalledTimes(1));
@@ -106,17 +119,79 @@ describe("ConfigScreen", () => {
   it("Viewer: sees configuration read-only, no save control", async () => {
     mockIsAdmin = false;
     getConfig.mockResolvedValue(emptyTree);
-    render(<ConfigScreen />);
+    render(<PlatformConfigScreen />);
 
-    await screen.findByText("Platform-wide");
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
     expect(screen.queryByRole("button", { name: /save setting/i })).not.toBeInTheDocument();
     expect(screen.getAllByText(/viewers can see configuration but not change it/i).length).toBeGreaterThan(0);
   });
 
+  it("shows h1 Platform settings and a single card without a duplicate heading", async () => {
+    getConfig.mockResolvedValue(emptyTree);
+    render(<PlatformConfigScreen />);
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
+    expect(screen.queryByText("Platform-wide")).not.toBeInTheDocument();
+    expect(screen.queryByText(/no organizations connected yet/i)).not.toBeInTheDocument();
+  });
+
+  it("lists orgs as links to their own page, and the org page shows its repos and teams", async () => {
+    getConfig.mockResolvedValue(orgTree());
+    const list = renderOrgs("/config/organizations");
+    const link = await screen.findByRole("link", { name: "payments" });
+    expect(link).toHaveAttribute("href", "/config/organizations/o1");
+    expect(screen.getByText(/1 repository, 1 team/)).toBeInTheDocument();
+    list.unmount();
+
+    renderOrgs("/config/organizations/o1");
+    await screen.findByRole("heading", { level: 1, name: "payments" });
+    expect(screen.getByRole("heading", { level: 2, name: "Repositories" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 3, name: "ledger" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 3, name: "core" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /all organizations/i })).toHaveAttribute("href", "/config/organizations");
+  });
+
+  it("an unknown org id shows a not-found state with a way back", async () => {
+    getConfig.mockResolvedValue(orgTree());
+    renderOrgs("/config/organizations/nope");
+    expect(await screen.findByText("Organization not found.")).toBeInTheDocument();
+  });
+
+  it("formats known settings (On/Off badge, severity label) and falls back to raw key + JSON", async () => {
+    getConfig.mockResolvedValue({
+      platform_settings: {
+        memory_suppression_enabled: { enabled: false },
+        findings_severity_threshold: { threshold: "medium" },
+        mystery_key: { a: 1 },
+      },
+      platform_effective: {
+        memory_suppression_enabled: { value: { enabled: false }, source: "platform default" },
+      },
+      orgs: [],
+    });
+    render(<PlatformConfigScreen />);
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
+    expect(screen.getByText("Memory suppression")).toBeInTheDocument();
+    expect(screen.getByText("Off")).toBeInTheDocument();
+    expect(screen.getByText("Severity threshold")).toBeInTheDocument();
+    expect(screen.getByText("Medium")).toBeInTheDocument();
+    expect(screen.getByText(/from platform default/)).toBeInTheDocument();
+    expect(screen.getByText("mystery_key")).toBeInTheDocument();
+    expect(screen.getByText('{"a":1}')).toBeInTheDocument();
+  });
+
+  it("shows On for an enabled memory suppression setting", async () => {
+    getConfig.mockResolvedValue({
+      platform_settings: { memory_suppression_enabled: { enabled: true } },
+      orgs: [],
+    });
+    render(<PlatformConfigScreen />);
+    expect(await screen.findByText("On")).toBeInTheDocument();
+  });
+
   it("has no detectable accessibility violations", async () => {
     getConfig.mockResolvedValue(emptyTree);
-    const { container } = render(<ConfigScreen />);
-    await screen.findByText("Platform-wide");
+    const { container } = render(<PlatformConfigScreen />);
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
     expect(await axe(container)).toHaveNoViolations();
   });
 });
@@ -177,11 +252,12 @@ function orgTree(): ConfigTree {
   };
 }
 
-async function renderPanel(tree: ConfigTree = platformTree()): Promise<HTMLElement> {
+// With `orgId` the panels render on that org's page (org, repo and team scopes); otherwise on the platform page.
+async function renderPanel(tree: ConfigTree = platformTree(), orgId?: string): Promise<HTMLElement> {
   getConfig.mockResolvedValue(tree);
   getCredentials.mockResolvedValue(credentials);
-  const view = render(<ConfigScreen />);
-  await screen.findByText("Platform-wide");
+  const view = orgId ? renderOrgs(`/config/organizations/${orgId}`) : render(<PlatformConfigScreen />);
+  await screen.findByRole("heading", { level: 1, name: orgId ? "payments" : "Platform settings" });
   await screen.findAllByRole("option", { name: /wiki-prod/ });
   return view.container;
 }
@@ -245,8 +321,8 @@ describe("ProductKnowledgePanel", () => {
   it("the credential select stays enabled and None selectable while credentials load", async () => {
     getConfig.mockResolvedValue(platformTree(null));
     getCredentials.mockReturnValue(new Promise(never));
-    render(<ConfigScreen />);
-    await screen.findByText("Platform-wide");
+    render(<PlatformConfigScreen />);
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
     expect(await screen.findByText(/loading credentials/i)).toBeInTheDocument();
     const select = screen.getByLabelText("Credential");
     expect(select).toBeEnabled();
@@ -263,7 +339,7 @@ describe("ProductKnowledgePanel", () => {
   it("a stored credential_ref missing from the operator map is a disabled 'removed' option", async () => {
     getConfig.mockResolvedValue(platformTree({ ...savedProvider, credential_ref: "gone" }));
     getCredentials.mockResolvedValue(credentials);
-    render(<ConfigScreen />);
+    render(<PlatformConfigScreen />);
     const option = await screen.findByRole("option", { name: /unknown credential `gone` \(removed by operator\)/i });
     expect(option).toBeDisabled();
     expect(screen.getByLabelText("Credential")).toHaveValue("gone");
@@ -273,7 +349,7 @@ describe("ProductKnowledgePanel", () => {
     mockIsAdmin = false;
     getConfig.mockResolvedValue(platformTree());
     getCredentials.mockResolvedValue([{ ref: "wiki-prod", allowed_hosts: null }]);
-    render(<ConfigScreen />);
+    render(<PlatformConfigScreen />);
     expect(await screen.findByRole("option", { name: "wiki-prod" })).toBeInTheDocument();
     expect(screen.queryByText(/bound to/)).not.toBeInTheDocument();
   });
@@ -282,7 +358,7 @@ describe("ProductKnowledgePanel", () => {
     const { ApiError } = await import("../api/client");
     getConfig.mockResolvedValue(platformTree());
     getCredentials.mockRejectedValueOnce(new ApiError(500, "creds down"));
-    render(<ConfigScreen />);
+    render(<PlatformConfigScreen />);
     expect(await screen.findByText("Couldn\u2019t load credentials")).toBeInTheDocument();
     expect(screen.getByText("creds down")).toBeInTheDocument();
     expect(endpointField()).toHaveValue("https://wiki.example.com/mcp");
@@ -296,7 +372,7 @@ describe("ProductKnowledgePanel", () => {
   });
 
   it("effective preview names the inheriting source and 'Not configured'", async () => {
-    await renderPanel(orgTree());
+    await renderPanel(orgTree(), "o1");
     const previews = screen.getAllByTestId("pk-effective-preview").map((n) => n.textContent);
     expect(previews).toContain("Using: Acme Wiki (inherited from platform)");
     expect(previews).toContain("Using: Org Wiki (inherited from org payments)");
@@ -305,17 +381,20 @@ describe("ProductKnowledgePanel", () => {
   it("shows 'Not configured' with no provider, and no panel at team scope", async () => {
     await renderPanel(platformTree(null));
     expect(screen.getByTestId("pk-effective-preview")).toHaveTextContent(
-      "Not configured \u2014 reviews use the codebase only."
+      "Not configured yet \u2014 reviews use the codebase only until you save a provider."
     );
     cleanup();
-    await renderPanel(orgTree());
-    // platform + org + repo panels only: team scope has none.
-    expect(screen.getAllByTestId("pk-effective-preview")).toHaveLength(3);
+    await renderPanel(orgTree(), "o1");
+    // org + repo panels only: team scope has none.
+    expect(screen.getAllByTestId("pk-effective-preview")).toHaveLength(2);
   });
 
   it("saves the form value and maps a 422 to the field with focus + aria", async () => {
     const { ApiError } = await import("../api/client");
     await renderPanel(platformTree(null));
+    const enabled = within(screen.getAllByRole("group", { name: "Product knowledge" })[0]).getByRole("checkbox", { name: "Enabled" });
+    expect(enabled).not.toBeChecked(); // unsaved provider starts off
+    fireEvent.click(enabled);
     fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Wiki" } });
     fireEvent.change(endpointField(), { target: { value: "https://wiki.example.com/mcp" } });
     fireEvent.change(screen.getByLabelText("Credential"), { target: { value: "other" } });
@@ -392,6 +471,21 @@ describe("ProductKnowledgePanel", () => {
     setConfig.mockResolvedValue({});
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     expect(await screen.findByTestId("notice")).toHaveTextContent(`Saved ${PK}.`);
+  });
+
+  it("test-connection disabled reasons are tied to the button via aria-describedby", async () => {
+    await renderPanel(platformTree());
+    expect(screen.getByRole("button", { name: "Save provider" })).toHaveAttribute("data-intent", "primary");
+    expect(testButton()).not.toHaveAttribute("aria-describedby");
+    fireEvent.change(endpointField(), { target: { value: "https://changed.example.com/mcp" } });
+    const reason = screen.getByText("Save the provider first to test it.");
+    expect(testButton()).toHaveAttribute("aria-describedby", reason.id);
+    cleanup();
+    mockIsAdmin = false;
+    await renderPanel(platformTree());
+    const viewerReason = screen.getAllByText("Viewers can't test the connection.")[0];
+    expect(testButton()).toHaveAttribute("aria-describedby", viewerReason.id);
+    mockIsAdmin = true;
   });
 
   it("test-connection is disabled and relabelled while the form is dirty", async () => {
@@ -546,8 +640,8 @@ describe("ProductKnowledgePanel", () => {
     const hostile = { ...savedProvider, display_name: markupName };
     getConfig.mockResolvedValue(platformTree(hostile));
     getCredentials.mockResolvedValue(credentials);
-    const { container } = render(<ConfigScreen />);
-    await screen.findByText("Platform-wide");
+    const { container } = render(<PlatformConfigScreen />);
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
     expect(container.querySelector("script")).toBeNull();
     expect(screen.getByTestId("pk-effective-preview")).toHaveTextContent(markupName);
     expect(screen.getByLabelText("Display name")).toHaveValue(markupName);
@@ -564,7 +658,7 @@ describe("ProductKnowledgePanel", () => {
   });
 
   it("has no detectable accessibility violations with a populated panel", async () => {
-    const container = await renderPanel(orgTree());
+    const container = await renderPanel(orgTree(), "o1");
     expect(await axe(container)).toHaveNoViolations();
   });
 });

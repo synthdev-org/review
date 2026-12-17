@@ -42,6 +42,10 @@ export function LoginScreen(): JSX.Element {
     return <Navigate to={from?.pathname ?? "/dashboard"} replace />;
   }
 
+  const ssoErrorMessage = new Map([
+    ["sso_failed", "Sign-in didn\u2019t complete. Try again or contact an admin."],
+    ["not_invited", "You are not invited yet. Ask an admin to invite your email address."],
+  ]).get(searchParams.get("error") ?? "");
   const submitting = submitState.kind === "submitting";
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -95,9 +99,12 @@ export function LoginScreen(): JSX.Element {
             readOnly={submitting}
           />
         </div>
-        {searchParams.get("error") === "sso_failed" && submitState.kind !== "error" && (
+        <p className="text-sm text-muted">
+          First time here? Use the bootstrap username and password from your <code>.env</code> file.
+        </p>
+        {ssoErrorMessage && submitState.kind !== "error" && (
           <p id="login-error" role="alert" className="font-semibold text-danger">
-            Single sign-on failed. Contact an administrator if you should have access.
+            {ssoErrorMessage}
           </p>
         )}
         {sessionExpired && submitState.kind !== "error" && (

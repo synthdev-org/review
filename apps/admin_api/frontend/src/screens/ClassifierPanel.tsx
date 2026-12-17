@@ -132,9 +132,16 @@ export function ClassifierPanel({
     (form.enabled && !form.disclosure_acknowledged) ||
     (!form.enabled && saved === undefined);
   const testDisabled = readOnly || dirty || form.endpoint_url.trim() === "" || probe === "pending";
+  const testReason = readOnly
+    ? "Viewers can't test the connection."
+    : dirty
+      ? "Save the classifier first to test it."
+      : form.endpoint_url.trim() === ""
+        ? "Enter an endpoint URL and save to test it."
+        : null;
 
   return (
-    <div className="mb-4 flex max-w-sm flex-col gap-2 ds-card p-4" role="group" aria-labelledby={`${id}-heading`}>
+    <div className="mb-4 flex flex-col gap-2 ds-card p-4" role="group" aria-labelledby={`${id}-heading`}>
       <h4 id={`${id}-heading`}>Classifier</h4>
       {readOnly && <p className="text-muted">Viewers can see configuration but not change it.</p>}
 
@@ -173,6 +180,7 @@ export function ClassifierPanel({
       <input className="ds-input"
         id={`${id}-endpoint_url`}
         type="url"
+        placeholder="https://llm.example.com/v1"
         value={form.endpoint_url}
         maxLength={512}
         onChange={(e) => {
@@ -205,6 +213,7 @@ export function ClassifierPanel({
       <input className="ds-input"
         id={`${id}-model`}
         type="text"
+        placeholder="my-classifier-model"
         value={form.model}
         maxLength={64}
         onChange={(e) => {
@@ -226,30 +235,37 @@ export function ClassifierPanel({
         <option value="active">Active (the classifier decides clear cases)</option>
       </select>
 
-      <button className="ds-button" data-intent="secondary"
-        type="button"
-        onClick={() => {
-          void handleSave();
-        }}
-        disabled={saveBlocked}
-      >
-        {saving ? "Saving…" : "Save classifier"}
-      </button>
+      <div className="flex flex-wrap gap-2">
+        <button className="ds-button" data-intent="primary"
+          type="button"
+          onClick={() => {
+            void handleSave();
+          }}
+          disabled={saveBlocked}
+        >
+          {saving ? "Saving…" : "Save classifier"}
+        </button>
+        <button className="ds-button" data-intent="secondary"
+          type="button"
+          onClick={() => {
+            void handleTest();
+          }}
+          disabled={testDisabled}
+          aria-describedby={testReason ? `${id}-test-reason` : undefined}
+        >
+          {probe === "pending" ? "Testing…" : dirty ? "Save changes to test connection" : "Test connection"}
+        </button>
+      </div>
+      {testReason && (
+        <p id={`${id}-test-reason`} className="text-muted">
+          {testReason}
+        </p>
+      )}
       {error && (
         <p role="alert" className="font-semibold text-danger">
           {error}
         </p>
       )}
-
-      <button className="ds-button" data-intent="secondary"
-        type="button"
-        onClick={() => {
-          void handleTest();
-        }}
-        disabled={testDisabled}
-      >
-        {probe === "pending" ? "Testing…" : dirty ? "Save changes to test connection" : "Test connection"}
-      </button>
       <div role="status" aria-live="polite" className="min-h-8">
         {probe !== null && probe !== "pending" && (
           <span>

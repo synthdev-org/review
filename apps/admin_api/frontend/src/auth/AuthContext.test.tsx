@@ -37,7 +37,7 @@ describe("AuthProvider session check", () => {
     renderApp();
     expect(await screen.findByText(/could not check your session/i)).toBeInTheDocument();
     expect(screen.queryByText("login page")).not.toBeInTheDocument();
-    vi.mocked(endpoints.getSession).mockResolvedValue({ username: "a", role: "admin" });
+    vi.mocked(endpoints.getSession).mockResolvedValue({ username: "a", role: "admin", must_change_password: false });
     fireEvent.click(screen.getByRole("button", { name: /retry/i }));
     await waitFor(() => expect(screen.getByText("users page")).toBeInTheDocument());
   });

@@ -9,6 +9,8 @@ export type Role = "admin" | "viewer";
 export interface SessionInfo {
   username: string;
   role: Role;
+  // True for the bootstrap admin until they choose their own password.
+  must_change_password: boolean;
 }
 
 // --- Users ---
@@ -17,9 +19,21 @@ export interface AdminUser {
   id: string;
   username: string;
   role: Role;
+  email?: string | null;
   is_active: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export type InvitationStatus = "pending" | "accepted" | "revoked" | "expired";
+
+export interface Invitation {
+  id: string;
+  email: string;
+  role: Role;
+  invited_by: string;
+  expires_at: string;
+  status: InvitationStatus;
 }
 
 export interface ListUsersResponse {
@@ -221,4 +235,36 @@ export interface ClassifierProbeResult {
   message: string;
   latency_ms?: number | null;
   model?: string | null;
+}
+
+// --- Single sign-on ---
+
+export interface SsoConfigView {
+  configured: boolean;
+  key_available: boolean;
+  issuer: string;
+  client_id: string;
+  secret_set: boolean;
+  scopes: string;
+  allowed_email_domain: string | null;
+  enabled: boolean;
+  redirect_uri: string;
+  updated_at: string | null;
+}
+
+export interface SsoConfigInput {
+  issuer: string;
+  client_id: string;
+  client_secret?: string;
+  clear_secret?: boolean;
+  scopes: string;
+  allowed_email_domain: string | null;
+  enabled: boolean;
+}
+
+export interface SsoTestResult {
+  ok: boolean;
+  step: "discovery" | "jwks" | null;
+  reason: "unreachable" | "blocked" | "malformed" | "issuer_mismatch" | "timeout" | null;
+  message: string;
 }

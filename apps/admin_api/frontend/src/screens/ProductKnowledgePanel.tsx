@@ -42,8 +42,9 @@ interface FormState {
   issue_key_prefixes: string; // comma-separated
 }
 
+// Off until a provider is saved: an unsaved panel must not read as half-configured.
 const DEFAULT_FORM: FormState = {
-  enabled: true,
+  enabled: false,
   display_name: "",
   endpoint_url: "",
   credential_ref: "",
@@ -291,7 +292,7 @@ export function ProductKnowledgePanel({
   const effective = node.effective && lookup(node.effective, PRODUCT_KNOWLEDGE_PROVIDER_KEY);
   let preview: string;
   if (!effective) {
-    preview = "Not configured — reviews use the codebase only.";
+    preview = "Not configured yet — reviews use the codebase only until you save a provider.";
   } else {
     const where =
       effective.source === node.scope
@@ -326,11 +327,18 @@ export function ProductKnowledgePanel({
     ) : null;
 
   const testDisabled = readOnly || dirty || form.endpoint_url.trim() === "" || testState.kind === "pending";
+  const testReason = readOnly
+    ? "Viewers can't test the connection."
+    : dirty
+      ? "Save the provider first to test it."
+      : form.endpoint_url.trim() === ""
+        ? "Enter an endpoint URL and save to test it."
+        : null;
   const testFailed =
     testState.kind === "result" && !OK_STATUSES.has(testState.result.status);
 
   return (
-    <div className="mb-4 flex max-w-sm flex-col gap-2 ds-card p-4" aria-labelledby={`${id}-heading`} role="group">
+    <div className="mb-4 flex flex-col gap-2 ds-card p-4" aria-labelledby={`${id}-heading`} role="group">
       <h4 id={`${id}-heading`}>Product knowledge</h4>
       <p data-testid="pk-effective-preview" className="text-muted">
         {preview}
@@ -361,6 +369,7 @@ export function ProductKnowledgePanel({
           fieldRefs.current.set("display_name", el);
         }}
         type="text"
+        placeholder="Acme Confluence"
         value={form.display_name}
         maxLength={40}
         required
@@ -382,6 +391,7 @@ export function ProductKnowledgePanel({
           fieldRefs.current.set("endpoint_url", el);
         }}
         type="url"
+        placeholder="https://knowledge.example.com/mcp"
         value={form.endpoint_url}
         maxLength={512}
         onChange={(event) => {
@@ -479,34 +489,41 @@ export function ProductKnowledgePanel({
       />
       {fieldError("issue_key_prefixes")}
 
-      <button className="ds-button" data-intent="secondary" type="button" onClick={() => {
-          void handleSave();
-        }} disabled={disabled}>
-        {saving ? "Saving…" : "Save provider"}
-      </button>
+      <div className="flex flex-wrap gap-2">
+        <button className="ds-button" data-intent="primary" type="button" onClick={() => {
+            void handleSave();
+          }} disabled={disabled}>
+          {saving ? "Saving…" : "Save provider"}
+        </button>
+        <button className="ds-button" data-intent="secondary"
+          type="button"
+          onClick={() => {
+            void handleTest();
+          }}
+          disabled={testDisabled}
+          aria-disabled={testDisabled}
+          aria-describedby={testReason ? `${id}-test-reason` : undefined}
+        >
+          {testState.kind === "pending"
+            ? "Testing…"
+            : dirty
+              ? "Save changes to test connection"
+              : "Test connection"}
+        </button>
+      </div>
+      {testReason && (
+        <p id={`${id}-test-reason`} className="text-muted">
+          {testReason}
+        </p>
+      )}
       {generalError && (
         <p role="alert" className="font-semibold text-danger">
           {generalError}
         </p>
       )}
-
-      <button className="ds-button" data-intent="secondary"
-        type="button"
-        onClick={() => {
-          void handleTest();
-        }}
-        disabled={testDisabled}
-        aria-disabled={testDisabled}
-      >
-        {testState.kind === "pending"
-          ? "Testing…"
-          : dirty
-            ? "Save changes to test connection"
-            : "Test connection"}
-      </button>
       <p className="text-muted">A test can take up to 10 s.</p>
       {/* Mounted before any result arrives so a screen reader announces it. */}
-      <div role="status" aria-live="polite" className="pk-test-result min-h-12">
+      <div role="status" aria-live="polite" className="pk-test-result">
         {testState.kind === "pending" && <span>Testing connection&hellip;</span>}
         {testState.kind === "disabled" && (
           <span>
