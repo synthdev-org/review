@@ -27,6 +27,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 15: dark colour scheme + reduced motion on all five screens (no console errors; only /users overflows, bug 13), response headers, framing from another origin. Found bug 16. Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 16: form control attributes (autocomplete, labels, maxlength) on all five screens via DOM dump in Firefox. Found bug 17. All controls have labels. Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 17: PATCH /users/{id}/deactivate with non-UUID, all-zero UUID, blank, 300-char and encoded-slash ids from a signed-in Firefox page: clean 404/405 JSON, no 500. No new bug. Not yet: Memory queue actions, Config org scopes (need seeded data).
+- Iteration 18: Memory queue API with bad query params and ids (limit 0/201/abc, negative offset, bad ids, bulk bodies) from a signed-in Firefox page: clean 422/400 except a huge offset (bug 18). Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -161,6 +162,14 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Actual: both attributes are null. The login form does set `username` / `current-password`, so only the create form is missing them.
 - Evidence: DOM dump `INPUT|password||new-password|||1|true|-1|12` (autocomplete empty). No console output.
 - Suspected source: apps/admin_api/frontend/src/screens/UsersScreen.tsx (create-user form inputs).
+
+### 18. Memory queue list with a huge `offset` leaks a SQL/driver error
+
+- Steps: signed in, from a Firefox page `fetch('/api/v1/memory-entries?offset=99999999999999999999')`.
+- Expected: 422 (offset capped) or an empty list, with no internals shown.
+- Actual: 400 with `invalid list request: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.DataError'>: invalid input for query argument $2: 99999999999999999999 (value out of int64 range) [SQL: SELECT memory_entry.id, ...`. Reproduced twice. `limit` is bounded (1..200) and returns clean 422s; `offset` has only `ge=0`.
+- Evidence: Playwright (Firefox) response body above; same family as bug 5 (raw SQL error shown).
+- Suspected source: `apps/admin_api/memory_routes.py` (`offset: Query(ge=0)` has no `le`; the exception text is echoed in the 400 detail).
 
 ### Observation (maybe by design)
 
