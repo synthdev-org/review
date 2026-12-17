@@ -316,7 +316,7 @@ export function ProductKnowledgePanel({
   });
   const fieldError = (f: FieldName): JSX.Element | null =>
     fieldErrors.has(f) ? (
-      <p id={errorId(f)} className="form-error">
+      <p id={errorId(f)} className="font-semibold text-danger">
         {fieldErrors.get(f)}
       </p>
     ) : null;
@@ -326,14 +326,14 @@ export function ProductKnowledgePanel({
     testState.kind === "result" && !OK_STATUSES.has(testState.result.status);
 
   return (
-    <div className="setting-form product-knowledge-panel" aria-labelledby={`${id}-heading`} role="group">
+    <div className="mb-4 flex max-w-sm flex-col gap-2 ds-card p-4" aria-labelledby={`${id}-heading`} role="group">
       <h4 id={`${id}-heading`}>Product knowledge</h4>
-      <p data-testid="pk-effective-preview" className="hint">
+      <p data-testid="pk-effective-preview" className="text-muted">
         {preview}
       </p>
-      {readOnly && <p className="hint">Viewers can see configuration but not change it.</p>}
+      {readOnly && <p className="text-muted">Viewers can see configuration but not change it.</p>}
 
-      <label>
+      <label className="flex min-h-11 items-center">
         <input
           type="checkbox"
           ref={(el) => {
@@ -351,7 +351,7 @@ export function ProductKnowledgePanel({
       {fieldError("enabled")}
 
       <label htmlFor={`${id}-display_name`}>Display name</label>
-      <input
+      <input className="ds-input"
         id={`${id}-display_name`}
         ref={(el) => {
           fieldRefs.current.set("display_name", el);
@@ -367,11 +367,11 @@ export function ProductKnowledgePanel({
       />
       {fieldError("display_name")}
 
-      <p id={`${id}-disclosure`} className="hint">
+      <p id={`${id}-disclosure`} className="text-muted">
         {PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE}
       </p>
       <label htmlFor={`${id}-endpoint_url`}>Endpoint URL</label>
-      <input
+      <input className="ds-input"
         id={`${id}-endpoint_url`}
         ref={(el) => {
           fieldRefs.current.set("endpoint_url", el);
@@ -393,7 +393,7 @@ export function ProductKnowledgePanel({
       {fieldError("endpoint_url")}
 
       <label htmlFor={`${id}-credential_ref`}>Credential</label>
-      <select
+      <select className="ds-select"
         id={`${id}-credential_ref`}
         ref={(el) => {
           fieldRefs.current.set("credential_ref", el);
@@ -423,7 +423,7 @@ export function ProductKnowledgePanel({
         )}
       </select>
       {creds.status === "loading" && (
-        <p className="hint" role="status">
+        <p className="text-muted" role="status">
           Loading credentials&hellip;
         </p>
       )}
@@ -436,7 +436,7 @@ export function ProductKnowledgePanel({
       )}
       {fieldError("credential_ref")}
 
-      <label>
+      <label className="flex min-h-11 items-center">
         <input
           type="checkbox"
           ref={(el) => {
@@ -452,13 +452,13 @@ export function ProductKnowledgePanel({
         />
         Also consult for public repositories and fork pull requests
       </label>
-      <p id={`${id}-public-hint`} className="hint">
+      <p id={`${id}-public-hint`} className="text-muted">
         Off by default: provider content could be paraphrased into a comment anyone can read.
       </p>
       {fieldError("allow_public_repos")}
 
       <label htmlFor={`${id}-issue_key_prefixes`}>Issue key prefixes (optional, comma-separated)</label>
-      <input
+      <input className="ds-input"
         id={`${id}-issue_key_prefixes`}
         ref={(el) => {
           fieldRefs.current.set("issue_key_prefixes", el);
@@ -474,18 +474,18 @@ export function ProductKnowledgePanel({
       />
       {fieldError("issue_key_prefixes")}
 
-      <button type="button" onClick={() => {
+      <button className="ds-button" data-intent="secondary" type="button" onClick={() => {
           void handleSave();
         }} disabled={disabled}>
         {saving ? "Saving…" : "Save provider"}
       </button>
       {generalError && (
-        <p role="alert" className="form-error">
+        <p role="alert" className="font-semibold text-danger">
           {generalError}
         </p>
       )}
 
-      <button
+      <button className="ds-button" data-intent="secondary"
         type="button"
         onClick={() => {
           void handleTest();
@@ -499,18 +499,18 @@ export function ProductKnowledgePanel({
             ? "Save changes to test connection"
             : "Test connection"}
       </button>
-      <p className="hint">A test can take up to 10 s.</p>
+      <p className="text-muted">A test can take up to 10 s.</p>
       {/* Mounted before any result arrives so a screen reader announces it. */}
-      <div role="status" aria-live="polite" className="pk-test-result" style={{ minHeight: "3rem" }}>
+      <div role="status" aria-live="polite" className="pk-test-result min-h-12">
         {testState.kind === "pending" && <span>Testing connection&hellip;</span>}
         {testState.kind === "disabled" && (
           <span>
-            <span className="badge badge--warning">&#9888; disabled</span> {testState.message}
+            <span className="ds-badge" data-intent="warning">&#9888; disabled</span> {testState.message}
           </span>
         )}
         {testState.kind === "result" && !testFailed && (
           <span>
-            <span className="badge">&#10003; {testState.result.status}</span> {testState.result.message}
+            <span className="ds-badge" data-intent="success">&#10003; {testState.result.status}</span> {testState.result.message}
             {testState.result.negotiated_version ? ` (contract v${testState.result.negotiated_version}` : ""}
             {testState.result.negotiated_version && testState.result.latency_ms != null
               ? `, ${testState.result.latency_ms} ms)`
@@ -521,19 +521,19 @@ export function ProductKnowledgePanel({
         )}
       </div>
       {testFailed && (
-        <p role="alert" className="form-error">
-          <span className="badge badge--warning">&#10007; {testState.result.status}</span>{" "}
+        <p role="alert" className="font-semibold text-danger">
+          <span className="ds-badge" data-intent="warning">&#10007; {testState.result.status}</span>{" "}
           {testState.result.message}
         </p>
       )}
       {testState.kind === "rate_limited" && (
-        <p role="alert" className="form-error">
-          <span className="badge badge--warning">&#10007; rate limited</span> Too many connection tests
+        <p role="alert" className="font-semibold text-danger">
+          <span className="ds-badge" data-intent="warning">&#10007; rate limited</span> Too many connection tests
           &mdash; wait a minute and try again.
         </p>
       )}
       {testState.kind === "error" && (
-        <p role="alert" className="form-error">
+        <p role="alert" className="font-semibold text-danger">
           {testState.message}
         </p>
       )}

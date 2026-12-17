@@ -42,7 +42,7 @@ export function UsersScreen(): JSX.Element {
 
   if (!isAdmin) {
     return (
-      <div className="screen">
+      <div>
         <h1>Users</h1>
         <EmptyState title="Not available for your role." description="User management requires the Admin role." />
       </div>
@@ -89,16 +89,16 @@ export function UsersScreen(): JSX.Element {
   }
 
   return (
-    <div className="screen">
+    <div>
       <h1>Users</h1>
       <Notice notice={notice} onDismiss={dismiss} />
 
       <section aria-labelledby="create-user-heading">
         <h2 id="create-user-heading">Create user</h2>
         <form onSubmit={(event) => void handleCreate(event)}>
-          <div className="form-field">
+          <div className="mb-3 flex max-w-sm flex-col gap-1">
             <label htmlFor="new-username">Username</label>
-            <input
+            <input className="ds-input"
               id="new-username"
               type="text"
               required
@@ -107,9 +107,9 @@ export function UsersScreen(): JSX.Element {
               disabled={creating}
             />
           </div>
-          <div className="form-field">
+          <div className="mb-3 flex max-w-sm flex-col gap-1">
             <label htmlFor="new-password">Initial password</label>
-            <input
+            <input className="ds-input"
               id="new-password"
               type="password"
               required
@@ -119,9 +119,9 @@ export function UsersScreen(): JSX.Element {
               disabled={creating}
             />
           </div>
-          <div className="form-field">
+          <div className="mb-3 flex max-w-sm flex-col gap-1">
             <label htmlFor="new-role">Role</label>
-            <select
+            <select className="ds-select"
               id="new-role"
               value={newRole}
               onChange={(event) => { setNewRole(event.target.value as Role); }}
@@ -132,11 +132,11 @@ export function UsersScreen(): JSX.Element {
             </select>
           </div>
           {createError && (
-            <p role="alert" className="form-error">
+            <p role="alert" className="font-semibold text-danger">
               {createError}
             </p>
           )}
-          <button type="submit" disabled={creating}>
+          <button className="ds-button" data-intent="primary" type="submit" disabled={creating}>
             {creating ? "Creating…" : "Create user"}
           </button>
         </form>
@@ -163,12 +163,12 @@ export function UsersScreen(): JSX.Element {
               <tbody>
                 {state.data.map((user) => (
                   <tr key={user.id}>
-                    <td>{user.username}</td>
-                    <td>{user.role}</td>
-                    <td>{user.is_active ? "Active" : "Deactivated"}</td>
-                    <td>
+                    <td data-label="Username">{user.username}</td>
+                    <td data-label="Role"><span className="ds-badge" data-intent="neutral">{user.role}</span></td>
+                    <td data-label="Status"><span className="ds-badge" data-intent={user.is_active ? "success" : "neutral"}>{user.is_active ? "Active" : "Deactivated"}</span></td>
+                    <td data-label="Actions">
                       {user.is_active && (
-                        <button
+                        <button className="ds-button" data-intent="secondary"
                           type="button"
                           disabled={deactivatingId === user.id}
                           onClick={() => void handleDeactivate(user.id, user.username)}

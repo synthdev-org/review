@@ -45,13 +45,13 @@ export function ModelRoutingScreen(): JSX.Element {
   }
 
   return (
-    <div className="screen">
+    <div>
       <h1>Model routing</h1>
       <Notice notice={notice} onDismiss={dismiss} />
 
-      <div className="filter-bar">
+      <div className="mb-4 flex flex-wrap items-center gap-2">
         <label htmlFor="routing-org-filter">Org id (optional)</label>
-        <input
+        <input className="ds-input min-w-64"
           id="routing-org-filter"
           type="text"
           value={orgId}
@@ -75,9 +75,9 @@ export function ModelRoutingScreen(): JSX.Element {
           <tbody>
             {state.data.stages.map((stage) => (
               <tr key={stage.stage}>
-                <td>{stage.stage}</td>
-                <td>{stage.model_name}</td>
-                <td>{stage.source}</td>
+                <td data-label="Stage">{stage.stage}</td>
+                <td data-label="Effective model">{stage.model_name}</td>
+                <td data-label="Source">{stage.source}</td>
               </tr>
             ))}
           </tbody>
@@ -85,10 +85,10 @@ export function ModelRoutingScreen(): JSX.Element {
       )}
 
       {isAdmin && (
-        <div className="setting-form">
+        <div className="mb-4 flex max-w-sm flex-col gap-2 ds-card p-4">
           <h2>Set model routing</h2>
           <label htmlFor="form-stage">Stage</label>
-          <select
+          <select className="ds-select"
             id="form-stage"
             value={formStage}
             onChange={(event) => { setFormStage(event.target.value); }}
@@ -102,7 +102,7 @@ export function ModelRoutingScreen(): JSX.Element {
           </select>
 
           <label htmlFor="form-org-id">Org id (blank = platform-wide)</label>
-          <input
+          <input className="ds-input"
             id="form-org-id"
             type="text"
             value={formOrgId}
@@ -111,7 +111,7 @@ export function ModelRoutingScreen(): JSX.Element {
           />
 
           <label htmlFor="form-model-name">Model name</label>
-          <input
+          <input className="ds-input"
             id="form-model-name"
             type="text"
             required
@@ -120,7 +120,7 @@ export function ModelRoutingScreen(): JSX.Element {
             disabled={saving}
           />
 
-          <button
+          <button className="ds-button" data-intent="primary"
             type="button"
             onClick={() => void handleSubmit()}
             disabled={saving || formModelName.trim() === ""}

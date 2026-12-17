@@ -11,7 +11,7 @@ export function DashboardScreen(): JSX.Element {
   const stats = useAsyncData(statsFetch);
 
   return (
-    <div className="screen">
+    <div>
       <h1>Dashboard</h1>
 
       <section aria-labelledby="stats-heading">
@@ -21,13 +21,13 @@ export function DashboardScreen(): JSX.Element {
           <ErrorState message={stats.state.message} onRetry={stats.reload} />
         )}
         {stats.state.status === "success" && (
-          <div className="stats-grid">
-            <div className="stat-card">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(16rem,1fr))] gap-4">
+            <div className="ds-card p-4">
               <h3>Queue depth</h3>
-              <p className="stat-card-value">{stats.state.data.queue_depth.depth}</p>
-              <p className="stat-card-window">{stats.state.data.queue_depth.window}</p>
+              <p className="my-1 text-2xl font-bold">{stats.state.data.queue_depth.depth}</p>
+              <p className="text-muted">{stats.state.data.queue_depth.window}</p>
             </div>
-            <div className="stat-card">
+            <div className="ds-card p-4">
               <h3>Verification funnel</h3>
               <dl>
                 <dt>Judged</dt>
@@ -38,7 +38,7 @@ export function DashboardScreen(): JSX.Element {
                 <dd>{stats.state.data.verification_funnel.unmatched}</dd>
               </dl>
             </div>
-            <div className="stat-card stat-card--wide">
+            <div className="col-span-full ds-card p-4">
               <h3>LLM token usage</h3>
               {stats.state.data.llm_token_usage.entries.length === 0 ? (
                 <EmptyState title="No LLM token usage recorded yet." />
@@ -56,17 +56,17 @@ export function DashboardScreen(): JSX.Element {
                   <tbody>
                     {stats.state.data.llm_token_usage.entries.map((entry) => (
                       <tr key={`${entry.stage}-${entry.model}-${entry.token_type}`}>
-                        <td>{entry.stage}</td>
-                        <td>{entry.model}</td>
-                        <td>{entry.token_type}</td>
-                        <td>{entry.tokens}</td>
+                        <td data-label="Stage">{entry.stage}</td>
+                        <td data-label="Model">{entry.model}</td>
+                        <td data-label="Token type">{entry.token_type}</td>
+                        <td data-label="Tokens">{entry.tokens}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               )}
             </div>
-            <div className="stat-card stat-card--wide">
+            <div className="col-span-full ds-card p-4">
               <h3>Findings by severity</h3>
               {stats.state.data.findings_by_severity.entries.length === 0 ? (
                 <EmptyState title="No findings recorded yet." />
@@ -83,9 +83,9 @@ export function DashboardScreen(): JSX.Element {
                   <tbody>
                     {stats.state.data.findings_by_severity.entries.map((entry) => (
                       <tr key={`${entry.severity}-${entry.source}`}>
-                        <td>{entry.severity}</td>
-                        <td>{entry.source}</td>
-                        <td>{entry.count}</td>
+                        <td data-label="Severity">{entry.severity}</td>
+                        <td data-label="Source">{entry.source}</td>
+                        <td data-label="Count">{entry.count}</td>
                       </tr>
                     ))}
                   </tbody>

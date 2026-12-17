@@ -1,0 +1,58 @@
+/* knowhow-2 recipes (button, input, select, card, badge), ported from
+   _synthesisui/ds/knowhow-2/components/*.css onto our theme names so they flip
+   with the colour scheme. Deliberate differences: inputs use the `control`
+   border (the recipe's ring is under 3:1) and controls are >= 44px tall
+   (doctrine rule). Re-port after `synthesisui upgrade`. */
+@layer components {
+  .ds-button {
+    @apply ease-swift inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium no-underline transition-all;
+  }
+  .ds-button[data-intent="primary"] {
+    @apply bg-primary text-canvas shadow-glow;
+  }
+  .ds-button[data-intent="secondary"] {
+    @apply bg-raised text-foreground inset-ring-border inset-ring;
+  }
+  .ds-button[data-intent="ghost"] {
+    @apply text-muted;
+  }
+  .ds-button:hover:not(:disabled) {
+    @apply brightness-110;
+  }
+  .ds-button:active:not(:disabled) {
+    @apply translate-y-px;
+  }
+  .ds-input,
+  .ds-select {
+    @apply border-control text-foreground ease-swift min-h-11 max-w-full rounded-md border px-3 py-2 text-sm transition-shadow;
+  }
+  .ds-input {
+    @apply bg-canvas;
+  }
+  .ds-input:focus-visible {
+    @apply shadow-glow;
+  }
+  .ds-select {
+    @apply bg-surface;
+  }
+  .ds-button:disabled,
+  .ds-input:disabled,
+  .ds-select:disabled {
+    @apply cursor-not-allowed opacity-50;
+  }
+  .ds-card {
+    @apply bg-surface inset-ring-border ease-swift rounded-sm p-3 inset-ring transition-shadow;
+  }
+  .ds-badge {
+    @apply bg-raised inset-ring-border inline-flex items-center gap-1 rounded-sm px-2 py-1 font-mono text-xs tracking-[0.08em] uppercase inset-ring;
+  }
+  .ds-badge[data-intent="neutral"] {
+    @apply text-muted;
+  }
+  .ds-badge[data-intent="success"] {
+    @apply text-success;
+  }
+  .ds-badge[data-intent="warning"] {
+    @apply text-warning;
+  }
+}

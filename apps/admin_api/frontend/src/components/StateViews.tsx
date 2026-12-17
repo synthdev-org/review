@@ -7,9 +7,13 @@ import type { JSX } from "react";
 
 export function LoadingState({ label = "Loading…" }: { label?: string }): JSX.Element {
   return (
-    <div className="state-view state-view--loading" role="status" aria-live="polite">
-      <span className="spinner" aria-hidden="true" />
-      <span>{label}</span>
+    <div className="ds-card mb-4 p-4" role="status" aria-live="polite">
+      <span className="text-muted">{label}</span>
+      <div className="mt-3 flex animate-pulse flex-col gap-2" aria-hidden="true">
+        <span className="bg-raised inset-ring-border h-4 w-1/3 rounded-sm inset-ring" />
+        <span className="bg-raised inset-ring-border h-4 w-full rounded-sm inset-ring" />
+        <span className="bg-raised inset-ring-border h-4 w-2/3 rounded-sm inset-ring" />
+      </div>
     </div>
   );
 }
@@ -22,9 +26,9 @@ export function EmptyState({
   description?: string;
 }): JSX.Element {
   return (
-    <div className="state-view state-view--empty" role="status">
-      <p className="state-view-title">{title}</p>
-      {description && <p className="state-view-description">{description}</p>}
+    <div className="mb-4 ds-card p-4" role="status">
+      <p>{title}</p>
+      {description && <p>{description}</p>}
     </div>
   );
 }
@@ -39,11 +43,11 @@ export function ErrorState({
   title?: string;
 }): JSX.Element {
   return (
-    <div className="state-view state-view--error" role="alert">
-      <p className="state-view-title">{title}</p>
-      <p className="state-view-description">{message}</p>
+    <div className="mb-4 rounded-md bg-danger/10 p-4 text-danger" role="alert">
+      <p>{title}</p>
+      <p>{message}</p>
       {onRetry && (
-        <button type="button" onClick={onRetry}>
+        <button className="ds-button" data-intent="secondary" type="button" onClick={onRetry}>
           Retry
         </button>
       )}

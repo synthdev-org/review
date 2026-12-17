@@ -55,12 +55,16 @@ export function LoginScreen(): JSX.Element {
   const submitting = submitState.kind === "submitting";
 
   return (
-    <div className="login-screen">
-      <form onSubmit={(event) => void handleSubmit(event)} aria-describedby="login-error">
+    <div className="flex min-h-screen items-center justify-center p-4">
+      <form
+        className="flex w-80 max-w-full flex-col gap-3 ds-card p-8"
+        onSubmit={(event) => void handleSubmit(event)}
+        aria-describedby="login-error"
+      >
         <h1>review Admin</h1>
-        <div className="form-field">
+        <div className="mb-3 flex max-w-sm flex-col gap-1">
           <label htmlFor="username">Username</label>
-          <input
+          <input className="ds-input"
             id="username"
             name="username"
             type="text"
@@ -71,9 +75,9 @@ export function LoginScreen(): JSX.Element {
             disabled={submitting}
           />
         </div>
-        <div className="form-field">
+        <div className="mb-3 flex max-w-sm flex-col gap-1">
           <label htmlFor="password">Password</label>
-          <input
+          <input className="ds-input"
             id="password"
             name="password"
             type="password"
@@ -85,21 +89,21 @@ export function LoginScreen(): JSX.Element {
           />
         </div>
         {searchParams.get("error") === "sso_failed" && submitState.kind !== "error" && (
-          <p id="login-error" role="alert" className="form-error">
+          <p id="login-error" role="alert" className="font-semibold text-danger">
             Single sign-on failed. Contact an administrator if you should have access.
           </p>
         )}
         {submitState.kind === "error" && (
-          <p id="login-error" role="alert" className="form-error">
+          <p id="login-error" role="alert" className="font-semibold text-danger">
             {submitState.message}
           </p>
         )}
-        <button type="submit" disabled={submitting}>
+        <button className="ds-button" data-intent="primary" type="submit" disabled={submitting}>
           {submitting ? "Signing in…" : "Sign in"}
         </button>
         {ssoEnabled && (
           // A plain link: the server answers with a redirect to the provider.
-          <a className="sso-link" href="/api/v1/auth/oidc/login">
+          <a className="ds-button" data-intent="secondary" href="/api/v1/auth/oidc/login">
             Sign in with SSO
           </a>
         )}

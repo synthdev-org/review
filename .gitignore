@@ -67,3 +67,9 @@ charts/**/Chart.lock
 
 # Local agent run logs
 .gnhf/
+
+# SynthesisUI local tooling
+apps/admin_api/frontend/_synthesisui/
+apps/admin_api/frontend/.claude/
+apps/admin_api/frontend/.mcp.json
+apps/admin_api/frontend/CLAUDE.md

@@ -22,12 +22,19 @@ export function Notice({
 
   return (
     <div
-      className={`notice notice--${notice.kind}`}
+      className={`mb-4 flex items-center justify-between rounded-md px-4 py-2.5 ${
+        notice.kind === "error" ? "bg-danger/10 text-danger" : "bg-success/10 text-success"
+      }`}
       role={notice.kind === "error" ? "alert" : "status"}
       data-testid="notice"
     >
       <span>{notice.message}</span>
-      <button type="button" onClick={onDismiss} aria-label="Dismiss notification">
+      <button
+        type="button"
+        className="ds-button text-lg text-inherit"
+        onClick={onDismiss}
+        aria-label="Dismiss notification"
+      >
         ×
       </button>
     </div>
