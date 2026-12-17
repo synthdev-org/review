@@ -31,6 +31,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 19: Model routing PUT/GET with NUL byte, 100000-char model name, 5000-char stage, NUL and 100000-char org_id, from a signed-in Firefox page. Only new detail is the NUL variant of bug 5 (added there); a 100000-char `org_id` query gets a bare 400 "Invalid HTTP request received." from the server (not recorded). Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 20: Config PUT with bad scopes (bogus, `org:`, non-UUID, NUL, wrong case, extra segment), bad keys (5000 chars, NUL) and bad values (null, list, string, empty, wrong types), plus GET /api/v1/stats, from a signed-in Firefox page. All clean 400/422 except an unknown org UUID (bug 19) and lax value coercion (bug 20). Not yet: Memory queue actions on real entries, real Config org scopes (need seeded data).
 - Iteration 21: Users create API with bad role (superuser, null), non-string username, NUL in username/password, extra fields, list with negative limit and huge offset. Found bug 21 (NUL in username gives 500). Extra fields are ignored, NUL in password accepted. Throwaway users bh21d, bh21e deactivated. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
+- Iteration 22: lone-surrogate JSON strings in login and user create (username and password): 500 (bug 22). No users were created. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -195,6 +196,13 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Expected: 422 validation error (the same input is a clean 401 at login).
 - Actual: 500 "Internal Server Error" (plain text). Reproduced once. A NUL in the password is accepted (201).
 - Suspected source: `_CreateUserRequest.username` is not checked for NUL; Postgres rejects it and the driver error is unhandled in `apps/admin_api` user router (same family as bug 3).
+
+### 22. A lone surrogate (`\ud800`) in a JSON string returns HTTP 500 on login and user create
+
+- Steps: from the `/login` page in Firefox, `fetch('/api/v1/auth/login', {method:'POST', headers:{'content-type':'application/json'}, body:'{"username":"a\\ud800","password":"x"}'})`. Signed in, `POST /api/v1/users` with the same `\ud800` in `username` or in `password` (with the CSRF header).
+- Expected: 401 for login, 422 for user create.
+- Actual: 500 "Internal Server Error" (plain text), reproduced twice on login. Login needs no session, so any anonymous client can trigger it.
+- Suspected source: the JSON body decodes to a str with a lone surrogate that cannot be encoded to UTF-8 (Argon2 hashing / asyncpg); no validation or handler in `apps/admin_api` auth and user routers (same family as bugs 3, 15, 21).
 
 ### Observation (maybe by design)
 
