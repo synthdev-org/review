@@ -30,6 +30,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 18: Memory queue API with bad query params and ids (limit 0/201/abc, negative offset, bad ids, bulk bodies) from a signed-in Firefox page: clean 422/400 except a huge offset (bug 18). Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 19: Model routing PUT/GET with NUL byte, 100000-char model name, 5000-char stage, NUL and 100000-char org_id, from a signed-in Firefox page. Only new detail is the NUL variant of bug 5 (added there); a 100000-char `org_id` query gets a bare 400 "Invalid HTTP request received." from the server (not recorded). Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 20: Config PUT with bad scopes (bogus, `org:`, non-UUID, NUL, wrong case, extra segment), bad keys (5000 chars, NUL) and bad values (null, list, string, empty, wrong types), plus GET /api/v1/stats, from a signed-in Firefox page. All clean 400/422 except an unknown org UUID (bug 19) and lax value coercion (bug 20). Not yet: Memory queue actions on real entries, real Config org scopes (need seeded data).
+- Iteration 21: Users create API with bad role (superuser, null), non-string username, NUL in username/password, extra fields, list with negative limit and huge offset. Found bug 21 (NUL in username gives 500). Extra fields are ignored, NUL in password accepted. Throwaway users bh21d, bh21e deactivated. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -187,6 +188,13 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Expected: 422 for a non-boolean, as the route docstring promises ("never silently coerced").
 - Actual: both return 200 and store `{"enabled":true}`; the string `"yes"` became `true` and the extra field was dropped without notice. The UI only sends booleans, so this affects API clients only (low severity).
 - Suspected source: the pydantic model for the setting value in `tenancy/settings.py` runs in lax mode (no `strict=True`, no `extra="forbid"`).
+
+### 21. Username containing a NUL byte returns HTTP 500 on user create
+
+- Steps: from a signed-in Firefox page, `POST /api/v1/users` with `{"username":"bh\u0000c","password":"<14 chars>","role":"viewer"}` and the CSRF header.
+- Expected: 422 validation error (the same input is a clean 401 at login).
+- Actual: 500 "Internal Server Error" (plain text). Reproduced once. A NUL in the password is accepted (201).
+- Suspected source: `_CreateUserRequest.username` is not checked for NUL; Postgres rejects it and the driver error is unhandled in `apps/admin_api` user router (same family as bug 3).
 
 ### Observation (maybe by design)
 
