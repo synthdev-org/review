@@ -10,6 +10,8 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 
 - Iteration 3: logout (redirects to /login, back button and direct /dashboard stay on /login), back/forward between screens, 320px viewport on all five screens (no horizontal overflow), skip link and Tab order on Config, Model routing writes (whitespace name keeps Save disabled; long name; bad org UUID). No console errors. Not yet: session expiry, Config writes, Memory queue actions, Users role change/deactivate edge cases.
 
+- Iteration 4: Config provider form validation, Memory queue (empty, nothing to act on), Users deactivate (self, other, live session of a deactivated user), viewer role on all screens and direct API writes (all 403). Throwaway users deactivated: bhadm3, bhadm4, bhview5. Not yet: session expiry by timeout, Memory queue actions (no entries exist), Config save of the platform setting.
+
 ## Confirmed bugs
 
 ### 1. Keyboard focus is lost after a failed login
@@ -56,6 +58,20 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Expected: an inline validation error, or no query.
 - Actual: the table re-renders with every Source changed from `static_default` to `fallback_on_error`, as if the data were valid. Reproduced. Also the earlier "badly formed hexadecimal UUID string" error from a failed Save (bad Org id in the form, 400) stays on the page above this table (same stale-notice pattern as bug 4).
 - Suspected source: `ModelRoutingScreen` filter handler (`ModelRouting.tsx`) and the GET route, which swallow the UUID parse error into a fallback.
+
+### 7. Config "Save provider" with an empty Display name shows a raw regex error
+
+- Steps: `/config`, Product knowledge panel, leave Display name empty, click Save provider.
+- Expected: "Display name is required" (or the field flagged `required`).
+- Actual: `PUT /api/v1/config/platform/product_knowledge_provider` -> 422 and the page shows `String should match pattern '^[A-Za-z0-9 ._()-]{1,40}$'` under the field. Also an empty submit is not stopped by the browser. Reproduced.
+- Suspected source: `ProductKnowledgePanel.tsx` (no `required`/client check; shows the raw pydantic message from the API).
+
+### 8. Deactivate has no confirmation and lets an admin lock themselves out
+
+- Steps: as an admin (throwaway `bhadm4`), `/users`, click Deactivate on your own row.
+- Expected: a confirm step, or the button hidden/disabled on your own account (the bootstrap `admin` row also offers Deactivate).
+- Actual: one click, `PATCH /api/v1/users/<id>/deactivate` -> 200, the session is dropped and the page jumps to `/login` with no message. Any other row deactivates on one click as well. Reproduced with `bhadm4`; I did not try it on `admin`.
+- Suspected source: `Users.tsx` `handleDeactivate` (no confirm, no self check).
 
 ### Observation (maybe by design)
 
