@@ -28,6 +28,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 16: form control attributes (autocomplete, labels, maxlength) on all five screens via DOM dump in Firefox. Found bug 17. All controls have labels. Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 17: PATCH /users/{id}/deactivate with non-UUID, all-zero UUID, blank, 300-char and encoded-slash ids from a signed-in Firefox page: clean 404/405 JSON, no 500. No new bug. Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 18: Memory queue API with bad query params and ids (limit 0/201/abc, negative offset, bad ids, bulk bodies) from a signed-in Firefox page: clean 422/400 except a huge offset (bug 18). Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
+- Iteration 19: Model routing PUT/GET with NUL byte, 100000-char model name, 5000-char stage, NUL and 100000-char org_id, from a signed-in Firefox page. Only new detail is the NUL variant of bug 5 (added there); a 100000-char `org_id` query gets a bare 400 "Invalid HTTP request received." from the server (not recorded). Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -68,6 +69,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Expected: a short validation message (name too long).
 - Actual: `PUT /api/v1/model-routing/intent_summary` -> 400 with `{"detail":"(sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.StringDataRightTruncationError'>: value too long for type character varying(255) [SQL: INSERT INTO model_routing_config (id, org_id, stage, model_name) VALUES ($1 ...` and the page prints it in full. Reproduced. Leaks table and column names.
 - Suspected source: `apps/admin_api/model_routing_routes.py` PUT handler passes the exception text to `detail`; no `max_length` on the model name request field.
+- Also (iteration 19): a model name containing a NUL byte (`"a\u0000b"`) returns 400 with `asyncpg CharacterNotInRepertoireError ... [SQL: INSERT INTO model_routing_config ...]`; same cause (exception text echoed, no input validation).
 
 ### 6. Invalid Org id in the filter shows "fallback_on_error" rows with no error
 
