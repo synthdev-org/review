@@ -21,6 +21,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 9: Users create password edge cases: 1-char password (blocked by native minLength 12, no request), 1000-char password (201), duplicate username (409 with clear message), double-click submit (one POST only). No new bug (the stale success notice above the 409 error is bug 4). Throwaway users bhpw2, bhpw3 deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 10: signed-in visit to /login (redirects to /dashboard), `?next=`/`redirect=` open-redirect params (ignored, lands on /dashboard), trailing-slash routes (bug 12), query string with markup (harmless), unknown /api path (JSON 404). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 11: two tabs on one session (log out in tab A, submit Users create in tab B: POST 401 then silent redirect to /login, same as bug 9), long usernames (120 chars). Found bug 13. Throwaway users bhlongw..., bhtab (not created) - bhlong user deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
+- Iteration 12: usernames with surrounding spaces, U+202E bidi override and U+200B zero-width space (bug 14). Throwaway users bhws1-3 deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 
 ## Confirmed bugs
 
@@ -122,6 +123,15 @@ Expected: the success notice and the users table wrap or truncate the long name;
 Actual: the "User ... created." notice text runs past its box and off the screen; `document.documentElement.scrollWidth` is 1566 with a 1000px viewport, so the whole page scrolls sideways.
 Evidence: POST /api/v1/users 201; screenshot docs/bug-hunt/long-username.png.
 Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the Users table cell (needs `break-words` / `overflow-wrap:anywhere`).
+
+### 14. Usernames keep surrounding spaces, bidi-override and zero-width characters
+
+- Steps: sign in as admin, open Users, create users named `  bhws1  `, `bhws2` + U+202E + `txt.exe`, and `bhws3` + U+200B (password `correct-horse-battery-1`).
+- Expected: the name is trimmed and control/invisible characters are rejected (as with bug 2, which covers whitespace-only names).
+- Actual: all three return 201 and are stored verbatim. The table shows `bhws2txt.exe` with the text after U+202E reversed in the stored value, and `bhws3` looks identical to a real `bhws3` user. Look-alike or spoofed accounts are possible and an admin cannot tell them apart in the list.
+- Evidence: POST /v1/users 201 responses echo `"username":"  bhws1  "`; screenshot docs/bug-hunt/ws.png. No console errors.
+- Suspected source: username validation in the admin API user create route (apps/admin_api, create_user_router) and the Users screen form, which do not trim or filter.
+- Cleanup: all three throwaway users were deactivated.
 
 ### Observation (maybe by design)
 
