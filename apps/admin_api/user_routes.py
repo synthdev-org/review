@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 from adapter.auth.argon2_hasher import Argon2PasswordHasher
 from adapter.storage.iam import PostgresAuditLogRepository
 from apps.admin_api.dependencies import AuthenticatedSession, RequireAdminRoleDependency
+from apps.admin_api.input_types import Password, Username
 from iam.auth import SessionStore, UsernameAlreadyExistsError, UserRepository
 from iam.models import Role, User
 
@@ -60,8 +61,8 @@ class _CreateUserRequest(BaseModel):
     Given/When/Then: "a username, initial password, and a role".
     """
 
-    username: str
-    password: str = Field(repr=False)
+    username: Username
+    password: Password = Field(repr=False)
     role: Role
 
 

@@ -321,3 +321,20 @@ def test_setting_model_routing_writes_audit_log(
     rows = asyncio.run(_read_audit_rows())
     assert len(rows) == 1
     assert rows[0].resource_type == "model_routing_config"
+
+
+@pytest.mark.parametrize("model_name", ["m" * 1000, "a\u0000b", ""])
+def test_bad_model_name_is_422_and_never_leaks_sql(
+    migrated_engine: AsyncEngine, model_name: str
+) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf_token = _login_as_bootstrap_admin(client)
+
+        response = client.put(
+            "/api/v1/model-routing/intent_summary",
+            json={"org_id": None, "model_name": model_name},
+            headers={CSRF_HEADER_NAME: csrf_token},
+        )
+
+    assert response.status_code == 422
+    assert "SQL" not in response.text and "asyncpg" not in response.text

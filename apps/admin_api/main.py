@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from adapter.auth.argon2_hasher import Argon2PasswordHasher
@@ -84,6 +85,11 @@ from apps.admin_api.classifier_routes import (
 from apps.admin_api.config_routes import create_config_router
 from apps.admin_api.dependencies import build_require_admin_role, build_require_session
 from apps.admin_api.frontend_routes import create_frontend_router
+from apps.admin_api.http_hardening import (
+    BodySizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+    validation_error_handler,
+)
 from apps.admin_api.logging_config import configure_logging
 from apps.admin_api.memory_routes import create_memory_router
 from apps.admin_api.model_routing_routes import create_model_routing_router
@@ -544,6 +550,10 @@ def _build_app_shell(
         title="review admin_api",
         lifespan=_build_lifespan(telemetry_enabled=telemetry_enabled, run_bootstrap=run_bootstrap),
     )
+
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(BodySizeLimitMiddleware)
+    app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

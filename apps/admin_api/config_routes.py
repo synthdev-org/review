@@ -38,6 +38,7 @@ from tenancy.settings import (
     SETTING_KEY_REGISTRY,
     ConfigTree,
     ScopeDescriptorError,
+    SettingReferenceError,
     SettingRepository,
     SettingRow,
     SettingStoreError,
@@ -163,6 +164,9 @@ async def _write_setting(
             org_id=org_id, repo_id=repo_id, team_id=team_id, key=key, value=value
         )
     except SettingValidationError as exc:
+        _record_write(key, "validation_rejected")
+        raise HTTPException(status_code=422, detail=exc.detail) from exc
+    except SettingReferenceError as exc:
         _record_write(key, "validation_rejected")
         raise HTTPException(status_code=422, detail=exc.detail) from exc
     except SettingStoreError as exc:

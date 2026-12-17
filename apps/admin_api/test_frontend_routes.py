@@ -109,3 +109,14 @@ class TestResolveSafeStaticPath:
 
         assert resolve_safe_static_path(dist_dir, "../secret.txt") is None
         assert resolve_safe_static_path(dist_dir, "assets/../../secret.txt") is None
+
+
+def test_nul_byte_path_is_not_a_500(dist_dir: Path) -> None:
+    assert resolve_safe_static_path(dist_dir, "a\x00b") is None
+    assert _client_for(dist_dir).get("/%00").status_code == 200
+
+
+def test_missing_asset_or_file_extension_is_404_not_the_shell(dist_dir: Path) -> None:
+    client = _client_for(dist_dir)
+    for path in ("/assets/nope.js", "/assets/", "/favicon.ico", "/robots.txt"):
+        assert client.get(path).status_code == 404, path

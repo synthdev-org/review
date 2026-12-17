@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from adapter.storage.iam import PostgresAuditLogRepository
 from adapter.storage.llm_routing import PostgresModelRoutingRepository
@@ -31,6 +31,7 @@ from apps.admin_api.dependencies import (
     RequireAdminRoleDependency,
     RequireSessionDependency,
 )
+from apps.admin_api.input_types import SafeText
 from llmgateway.routing import (
     KNOWN_MODEL_ROUTING_STAGES,
     FallbackModelRoutingResolver,
@@ -73,7 +74,7 @@ class _SetModelRoutingRequest(BaseModel):
     """
 
     org_id: str | None = None
-    model_name: str
+    model_name: SafeText = Field(min_length=1)
 
 
 async def _resolve_view(

@@ -52,6 +52,7 @@ comment/thread this platform never posted), not a failure.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
@@ -80,6 +81,8 @@ from memory.store import (
     MemoryStoreError,
     ReactionDedupStore,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _to_entry(row: MemoryEntryRow) -> MemoryEntry:
@@ -137,7 +140,9 @@ class PostgresMemoryRepository:
         try:
             return await run_in_session(self._session_factory, None, fn)
         except (SQLAlchemyError, OSError) as exc:
-            raise MemoryStoreError(operation=operation, detail=str(exc)) from exc
+            # Driver text names tables/columns/SQL; keep it in the log only.
+            logger.warning("memory store failure", extra={"operation": operation}, exc_info=True)
+            raise MemoryStoreError(operation=operation, detail="database error") from exc
 
     @staticmethod
     def _parse_uuid(value: str, *, operation: str) -> uuid.UUID:

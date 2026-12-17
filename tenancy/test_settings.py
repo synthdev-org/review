@@ -442,3 +442,18 @@ class TestClassifierProviderSetting:
         assert "classifier_provider" not in effective_settings(
             [row], org_id=_ORG, repo_id=None, team_id=_TEAM
         )
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("memory_suppression_enabled", {"enabled": "yes"}),
+        ("memory_suppression_enabled", {"enabled": True, "x": 1}),
+        ("findings_show_nits", {"enabled": 1}),
+    ],
+)
+def test_setting_values_are_strict_and_reject_unknown_fields(
+    key: str, value: dict[str, object]
+) -> None:
+    with pytest.raises(SettingValidationError):
+        validate_setting_value(key, value)

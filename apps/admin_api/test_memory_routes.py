@@ -1122,3 +1122,13 @@ def test_bulk_approve_empty_entry_ids_is_rejected(migrated_engine: AsyncEngine) 
         )
 
     assert response.status_code == 422
+
+
+def test_list_with_huge_offset_is_422_without_driver_text(migrated_engine: AsyncEngine) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        _login_as_bootstrap_admin(client)
+
+        response = client.get("/api/v1/memory-entries", params={"offset": "99999999999999999999"})
+
+    assert response.status_code == 422
+    assert "SQL" not in response.text

@@ -35,6 +35,7 @@ from apps.admin_api.dependencies import (
     AuthenticatedSession,
     RequireSessionDependency,
 )
+from apps.admin_api.input_types import Password, Username
 from apps.admin_api.session_issue import issue_session
 from iam.auth import SessionStore, UserRepository
 
@@ -55,8 +56,8 @@ _INVALID_CREDENTIALS_DETAIL = "invalid username or password"
 
 
 class _LoginRequest(BaseModel):
-    username: str
-    password: str = Field(repr=False)
+    username: Username
+    password: Password = Field(repr=False)
 
 
 class _SessionInfoResponse(BaseModel):

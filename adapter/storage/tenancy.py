@@ -11,13 +11,14 @@ everywhere else.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TypeVar, cast
 
 from sqlalchemy import ColumnElement, and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from adapter.storage.models import (
@@ -33,12 +34,15 @@ from tenancy.settings import (
     ConfigTree,
     OrgConfig,
     ScopeSettings,
+    SettingReferenceError,
     SettingRow,
     SettingStoreError,
     effective_settings,
     format_scope_descriptor,
     validate_setting_value,
 )
+
+logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -416,8 +420,17 @@ class PostgresSettingRepository:
         """
         try:
             return await run_in_session(self._session_factory, None, fn)
+        except IntegrityError as exc:
+            logger.warning(
+                "setting store integrity error", extra={"operation": operation}, exc_info=True
+            )
+            raise SettingReferenceError(
+                operation=operation, detail="unknown org, repo or team"
+            ) from exc
         except SQLAlchemyError as exc:
-            raise SettingStoreError(operation=operation, detail=str(exc)) from exc
+            # Driver text names tables/columns/SQL; keep it in the log only.
+            logger.warning("setting store failure", extra={"operation": operation}, exc_info=True)
+            raise SettingStoreError(operation=operation, detail="database error") from exc
 
     async def get_config_tree(self) -> ConfigTree:
         """US-A12: every org → repo → team, each with its own literal
