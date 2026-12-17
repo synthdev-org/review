@@ -23,6 +23,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 11: two tabs on one session (log out in tab A, submit Users create in tab B: POST 401 then silent redirect to /login, same as bug 9), long usernames (120 chars). Found bug 13. Throwaway users bhlongw..., bhtab (not created) - bhlong user deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 12: usernames with surrounding spaces, U+202E bidi override and U+200B zero-width space (bug 14). Throwaway users bhws1-3 deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 13: login with oversize username (5000 chars in Firefox; 255/300/1000 via curl: bug 15), 100000-char password (401, fine), NUL in username (401). Not yet: Memory queue actions, Config org scopes (need seeded data).
+- Iteration 14: API hardening seen from a signed-in Firefox page: POST without CSRF token (403), text/plain body (403), malformed JSON (422), wrong method (405), plus the Model routing form controls and labels. All correct, no new bug. Not yet: Memory queue actions, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
