@@ -182,8 +182,13 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
         resolver: Resolver = system_resolver,
         inner: httpx2.AsyncBaseTransport | None = None,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        multi_origin: bool = False,
     ) -> None:
-        """Bind the transport to one endpoint origin, policy and optional credential."""
+        """Bind the transport to one endpoint origin, policy and optional credential.
+
+        ``multi_origin`` (ADR-0016) lets ``permit_origin`` add more origins later; the permitted
+        set then replaces the operator allow-list, and no credential may be attached.
+        """
         # Total: a malformed URL (bad port, unbalanced IPv6 bracket) makes the
         # transport unusable (every request is refused), never raises here.
         port: int | None
@@ -205,6 +210,10 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
             and port != -1
             and not has_userinfo
         )
+        if multi_origin and credential is not None:
+            raise ValueError("a multi_origin transport never carries a credential")
+        self._multi_origin = multi_origin
+        self._extra_origins: set[tuple[str, str, int]] = set()
         self._policy = policy
         self._credential = credential
         self._resolver = resolver
@@ -214,6 +223,22 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
         self.outcome: EgressOutcome | None = None
         self.status: int | None = None
         self.retry_after_seconds: int | None = None
+
+    def permit_origin(self, url: str) -> bool:
+        """Add one origin to a multi-origin transport; ``False`` (nothing added) if unusable."""
+        if not self._multi_origin:
+            raise ValueError("permit_origin needs a multi_origin transport")
+        try:
+            parts = urlsplit(url)
+            host = canonicalize_host(parts.hostname or "") if parts.hostname else None
+            port = parts.port
+        except ValueError:
+            return False
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https") or host is None or parts.username or parts.password:
+            return False
+        self._extra_origins.add((scheme, host, _effective_port(scheme, port)))
+        return True
 
     def _refuse(self, outcome: EgressOutcome, message: str) -> EgressBlocked:
         if self.outcome is None:
@@ -230,11 +255,15 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
             raise self._refuse(EgressOutcome.BLOCKED_EGRESS, "scheme or endpoint not permitted")
         host = canonicalize_host(url.host)
         port = _effective_port(scheme, url.port)
+        if host is not None and (scheme, host, port) in self._extra_origins:
+            return scheme, host, port
         if host is None or host != self._host or port != self._port or scheme != self._scheme:
             raise self._refuse(EgressOutcome.BLOCKED_EGRESS, "request target is not the endpoint")
         return scheme, host, port
 
     def _check_allowlist(self, host: str, port: int) -> None:
+        if self._multi_origin:
+            return  # the permitted-origin set already judged this target (ADR-0016)
         policy = self._policy
         listed = host_matches_allowlist(host, policy.endpoint_allowlist, port)
         if self._credential is None and not listed:
