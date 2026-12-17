@@ -26,6 +26,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 14: API hardening seen from a signed-in Firefox page: POST without CSRF token (403), text/plain body (403), malformed JSON (422), wrong method (405), plus the Model routing form controls and labels. All correct, no new bug. Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 15: dark colour scheme + reduced motion on all five screens (no console errors; only /users overflows, bug 13), response headers, framing from another origin. Found bug 16. Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 16: form control attributes (autocomplete, labels, maxlength) on all five screens via DOM dump in Firefox. Found bug 17. All controls have labels. Not yet: Memory queue actions, Config org scopes (need seeded data).
+- Iteration 17: PATCH /users/{id}/deactivate with non-UUID, all-zero UUID, blank, 300-char and encoded-slash ids from a signed-in Firefox page: clean 404/405 JSON, no 500. No new bug. Not yet: Memory queue actions, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
