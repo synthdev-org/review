@@ -97,6 +97,12 @@ class _FakeUserRepository(UserRepository):
     async def list_all(self) -> tuple[User, ...]:
         raise NotImplementedError("not exercised by these tests")
 
+    async def set_password(self, *, user_id: str, password_hash: str) -> None:
+        raise NotImplementedError("not exercised by these tests")
+
+    async def set_email(self, *, user_id: str, email: str | None) -> User | None:
+        raise NotImplementedError("not exercised by these tests")
+
     async def deactivate(self, *, user_id: str) -> User | None:
         raise NotImplementedError("not exercised by these tests")
 

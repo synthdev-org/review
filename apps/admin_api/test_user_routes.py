@@ -100,7 +100,11 @@ def test_admin_creates_a_user_with_a_role(migrated_engine: AsyncEngine) -> None:
             json={"username": "new-viewer", "password": "a-strong-enough-password"},
         )
         assert login_response.status_code == 200
-        assert login_response.json() == {"username": "new-viewer", "role": "viewer"}
+        assert login_response.json() == {
+            "username": "new-viewer",
+            "role": "viewer",
+            "must_change_password": False,
+        }
 
 
 def test_list_users_includes_bootstrap_admin_and_newly_created_user(

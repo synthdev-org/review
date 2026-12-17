@@ -35,16 +35,19 @@ from datetime import datetime
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     DateTime,
     Enum,
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -635,22 +638,32 @@ class AdminUserRow(Base):
     """
 
     __tablename__ = "admin_user"
-    __table_args__ = (UniqueConstraint("username", name="uq_admin_user_username"),)
+    __table_args__ = (
+        UniqueConstraint("username", name="uq_admin_user_username"),
+        # Case-insensitive; NULLs never collide, so users without an email are unrestricted.
+        Index("uq_admin_user_email_lower", text("lower(email)"), unique=True),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     username: Mapped[str] = mapped_column(String(255), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     # Always an already-computed Argon2id hash
     # (adapter/auth/argon2_hasher.py) — this table never stores a plaintext
     # password. Argon2id's own encoded-hash format
     # ($argon2id$v=...$m=...,t=...,p=...$salt$hash) comfortably fits within
     # 255 characters for the OWASP-baseline cost parameters this codebase
     # uses.
-    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    # NULL for a user who only signs in by SSO (never a usable hash).
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     role: Mapped[AdminRole] = mapped_column(
         Enum(AdminRole, name="admin_role", native_enum=False, validate_strings=True),
         nullable=False,
     )
     is_active: Mapped[bool] = mapped_column(nullable=False, default=True, server_default="true")
+    # True only for the env-provisioned bootstrap admin until they pick their own password.
+    must_change_password: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default="false"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -659,6 +672,101 @@ class AdminUserRow(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False,
+    )
+
+
+class InvitationStatus(enum.StrEnum):
+    """Stored invitation status; ``expired`` is derived from ``expires_at``, never stored."""
+
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    REVOKED = "revoked"
+
+
+class OidcConfigRow(Base):
+    """The one SSO configuration row (``id`` is pinned to 1). ``client_secret_ciphertext`` is
+    AES-256-GCM output (ADR-0015); it is never a plaintext secret and never leaves the adapter.
+    """
+
+    __tablename__ = "oidc_config"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_oidc_config_single_row"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    issuer: Mapped[str] = mapped_column(String(2048), nullable=False)
+    client_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    client_secret_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    scopes: Mapped[str] = mapped_column(
+        String(512), nullable=False, server_default="openid profile email"
+    )
+    allowed_email_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    enabled: Mapped[bool] = mapped_column(nullable=False, default=False, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class OidcIdentityRow(Base):
+    """A user's link to an IdP account: ``(issuer, sub)`` is globally unique and a user has
+    at most one identity."""
+
+    __tablename__ = "oidc_identity"
+    __table_args__ = (
+        UniqueConstraint("issuer", "sub", name="uq_oidc_identity_issuer_sub"),
+        UniqueConstraint("user_id", name="uq_oidc_identity_user_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("admin_user.id", ondelete="CASCADE"), nullable=False
+    )
+    issuer: Mapped[str] = mapped_column(String(2048), nullable=False)
+    sub: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class AdminInvitationRow(Base):
+    """A pending-record invitation (no email is sent). ``email`` is stored lowercase and at
+    most one ``pending`` row exists per email."""
+
+    __tablename__ = "admin_invitation"
+    __table_args__ = (
+        CheckConstraint("email = lower(email)", name="ck_admin_invitation_email_lower"),
+        Index(
+            "uq_admin_invitation_pending_email",
+            "email",
+            unique=True,
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    email: Mapped[str] = mapped_column(String(320), nullable=False)
+    role: Mapped[AdminRole] = mapped_column(
+        Enum(AdminRole, name="admin_role", native_enum=False, validate_strings=True),
+        nullable=False,
+    )
+    invited_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("admin_user.id"), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[InvitationStatus] = mapped_column(
+        Enum(
+            InvitationStatus,
+            name="admin_invitation_status",
+            native_enum=False,
+            validate_strings=True,
+        ),
+        nullable=False,
+        default=InvitationStatus.PENDING,
+    )
+    accepted_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("admin_user.id"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
 

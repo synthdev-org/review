@@ -213,3 +213,71 @@ async def test_downgrade_base_reverses_the_baseline_migration(pgvector_container
     tables = await _table_names(dsn)
     assert not (_EXPECTED_TABLES - {"alembic_version"}) & tables
     assert not await _pgvector_extension_present(dsn)
+
+
+async def _execute(dsn: str, statement: str) -> None:
+    engine = create_storage_engine(dsn)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(statement))
+    finally:
+        await engine.dispose()
+
+
+async def _scalar(dsn: str, statement: str) -> object:
+    engine = create_storage_engine(dsn)
+    try:
+        async with engine.connect() as connection:
+            return (await connection.execute(text(statement))).scalar_one()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_0011_up_and_down_on_a_populated_database(pgvector_container) -> None:  # type: ignore[no-untyped-def]
+    """Spec scenario 19: existing users survive 0011 unchanged; the downgrade refuses while a
+    password-less (SSO-created) user exists and succeeds once it is gone."""
+    dsn = pgvector_container.get_connection_url()
+    config = alembic_config_for(dsn)
+    await asyncio.to_thread(command.upgrade, config, "0010")
+    try:
+        await _execute(
+            dsn,
+            "INSERT INTO admin_user (id, username, password_hash, role) "
+            "VALUES (gen_random_uuid(), 'old-admin', 'hash', 'ADMIN')",
+        )
+        await asyncio.to_thread(command.upgrade, config, "0011")
+
+        assert (
+            await _scalar(dsn, "SELECT password_hash FROM admin_user WHERE username = 'old-admin'")
+            == "hash"
+        )
+        assert {"admin_invitation", "oidc_config", "oidc_identity"} <= await _table_names(dsn)
+
+        # Unique, case-insensitive email; NULL emails never collide.
+        await _execute(
+            dsn, "UPDATE admin_user SET email = 'A@Example.com' WHERE username = 'old-admin'"
+        )
+        with pytest.raises(Exception, match="uq_admin_user_email_lower"):
+            await _execute(
+                dsn,
+                "INSERT INTO admin_user (id, username, email, role) "
+                "VALUES (gen_random_uuid(), 'dup', 'a@example.com', 'VIEWER')",
+            )
+        await _execute(
+            dsn,
+            "INSERT INTO admin_user (id, username, role) VALUES "
+            "(gen_random_uuid(), 'sso-1', 'VIEWER'), (gen_random_uuid(), 'sso-2', 'VIEWER')",
+        )
+
+        with pytest.raises(RuntimeError, match="no password"):
+            await asyncio.to_thread(command.downgrade, config, "0010")
+        assert await _scalar(dsn, "SELECT version_num FROM alembic_version") == "0011"
+
+        await _execute(dsn, "DELETE FROM admin_user WHERE password_hash IS NULL")
+        await asyncio.to_thread(command.downgrade, config, "0010")
+        assert not {"admin_invitation", "oidc_config", "oidc_identity"} & await _table_names(dsn)
+        assert "email" not in await _column_names(dsn, "admin_user")
+        assert await _scalar(dsn, "SELECT count(*) FROM admin_user") == 1
+    finally:
+        await asyncio.to_thread(command.downgrade, config, "base")

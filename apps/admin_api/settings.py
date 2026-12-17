@@ -13,9 +13,11 @@ Every bootstrap/security-sensitive field with no safe default (
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import SettingsConfigDict
 
 from adapter.product_knowledge.settings import ProductKnowledgeSettingsMixin
@@ -65,6 +67,9 @@ class AdminAPISettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
     # no-op past the first run regardless of whether the value is present.
     admin_bootstrap_username: str
     admin_bootstrap_password: SecretStr
+    # The bootstrap admin must pick their own password on first sign-in. Turn off for
+    # automation that provisions the account with a password it already controls.
+    admin_bootstrap_force_password_change: bool = True
 
     # --- Login rate limiting ---
     login_rate_limit_attempts: int = 5
@@ -127,39 +132,30 @@ class AdminAPISettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
     prometheus_timeout_seconds: float = 5.0
     prometheus_retry_max_attempts: int = 2
 
-    # --- OIDC single sign-on (US-A24, ADR-0010) ---
-    # Off by default; local login always works. `generic` needs `oidc_issuer`;
-    # `authentik` needs `oidc_authentik_base_url` + `oidc_authentik_app_slug`.
-    # `oidc_redirect_uri` must be the public URL of
-    # /api/v1/auth/oidc/callback, registered with the provider.
-    oidc_provider: Literal["none", "generic", "authentik"] = "none"
-    oidc_client_id: str = ""
-    oidc_client_secret: SecretStr | None = None
-    oidc_redirect_uri: str = ""
-    oidc_issuer: str = ""
-    oidc_authentik_base_url: str = ""
-    oidc_authentik_app_slug: str = ""
-    oidc_scopes: str = "openid profile email"
-    # The ID token claim matched against admin_user.username.
-    oidc_username_claim: str = "preferred_username"
+    # --- SSO: the IdP itself is configured in the Admin UI (spec-admin-sso.md, ADR-0015) ---
+    # Base64 of 32 random bytes; decoded and length-checked once in apps/admin_api/main.py.
+    # Unset means SSO configuration is unavailable (local login is unaffected).
+    oidc_encryption_key: SecretStr | None = None
+    # Public origin of this Admin API; builds the redirect URI shown in the UI.
+    public_base_url: str = ""
+    # Instance-wide: let the OIDC egress guard reach private-network IdPs (https still required).
+    oidc_allow_private_network: bool = False
 
-    @model_validator(mode="after")
-    def _oidc_fields_present(self) -> AdminAPISettings:
-        if self.oidc_provider == "none":
-            return self
-        required = {
-            "oidc_client_id": self.oidc_client_id,
-            "oidc_redirect_uri": self.oidc_redirect_uri,
-        }
-        if self.oidc_provider == "generic":
-            required["oidc_issuer"] = self.oidc_issuer
-        else:
-            required["oidc_authentik_base_url"] = self.oidc_authentik_base_url
-            required["oidc_authentik_app_slug"] = self.oidc_authentik_app_slug
-        missing = [name for name, value in required.items() if not value]
-        if missing:
-            raise ValueError(f"oidc_provider={self.oidc_provider!r} requires: {', '.join(missing)}")
-        return self
+    @field_validator("public_base_url")
+    @classmethod
+    def _public_base_url_is_an_origin(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if value:
+            parts = urlsplit(value)
+            if (
+                parts.scheme not in ("http", "https")
+                or not parts.netloc
+                or any((parts.path, parts.query, parts.fragment))
+            ):
+                raise ValueError(
+                    "public_base_url must be an origin such as https://review.example.com"
+                )
+        return value
 
     @field_validator("product_knowledge_endpoint_allowlist")
     @classmethod
@@ -168,3 +164,31 @@ class AdminAPISettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
         # (like the credential map) - the composition root catches the
         # parse error, logs it value-free and disables product knowledge.
         return value
+
+
+# The pre-SSO-in-the-UI variables (ADR-0010). The new operator settings share the OIDC_ prefix
+# (ENCRYPTION_KEY, ALLOW_PRIVATE_NETWORK) and are deliberately not listed.
+_RETIRED_OIDC_ENV_VARS = tuple(
+    f"REVIEW_ADMIN_API_OIDC_{name}"
+    for name in (
+        "PROVIDER",
+        "CLIENT_ID",
+        "CLIENT_SECRET",
+        "REDIRECT_URI",
+        "ISSUER",
+        "AUTHENTIK_BASE_URL",
+        "AUTHENTIK_APP_SLUG",
+        "SCOPES",
+        "USERNAME_CLAIM",
+    )
+)
+
+
+def retired_oidc_env_vars(environ: Mapping[str, str]) -> list[str]:
+    """Names (never values) of retired ``REVIEW_ADMIN_API_OIDC_*`` variables set in ``environ``."""
+    # PROVIDER=none was the old "off" value that docker-compose and the chart always passed.
+    return [
+        name
+        for name in _RETIRED_OIDC_ENV_VARS
+        if environ.get(name) and not (name.endswith("_PROVIDER") and environ[name] == "none")
+    ]

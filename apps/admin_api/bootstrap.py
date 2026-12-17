@@ -66,6 +66,7 @@ async def bootstrap_admin_user(
     password: str,
     password_hasher: Argon2PasswordHasher,
     min_password_length: int,
+    must_change_password: bool = True,
 ) -> None:
     """No-op if any ``admin_user`` row already exists (regardless of its
     username — US-A3's "already has at least one admin user -> no-op"
@@ -105,6 +106,7 @@ async def bootstrap_admin_user(
                 password_hash=password_hash,
                 role=AdminRole.ADMIN,
                 is_active=True,
+                must_change_password=must_change_password,
             )
         )
         logger.info("admin bootstrap: created initial admin user", extra={"username": username})

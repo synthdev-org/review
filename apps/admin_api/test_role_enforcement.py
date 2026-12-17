@@ -244,7 +244,11 @@ def test_viewer_session_reads_the_session_endpoint_identically_to_an_admin_sessi
         response = client.get("/api/v1/auth/session")
 
         assert response.status_code == 200
-        assert response.json() == {"username": _VIEWER_USERNAME, "role": "viewer"}
+        assert response.json() == {
+            "username": _VIEWER_USERNAME,
+            "role": "viewer",
+            "must_change_password": False,
+        }
 
 
 # --- US-PK11 ---------------------------

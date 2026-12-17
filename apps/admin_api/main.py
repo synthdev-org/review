@@ -35,9 +35,12 @@ retired from ``apps/webhook_api``.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
+import os
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -49,7 +52,7 @@ from fastapi.exceptions import RequestValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from adapter.auth.argon2_hasher import Argon2PasswordHasher
-from adapter.auth.oidc import AuthentikProvider, GenericOIDCProvider
+from adapter.auth.secret_cipher import KEY_BYTES, AesGcmSecretCipher
 from adapter.classifier.typesafe import BreakerRegistry, TypeSafeClassifier
 from adapter.egress.credentials import CredentialMap, CredentialMapError
 from adapter.egress.transport import EgressPolicy
@@ -60,8 +63,12 @@ from adapter.product_knowledge.factory import ProviderClientFactory
 from adapter.storage.engine import create_session_factory, create_storage_engine
 from adapter.storage.iam import (
     PostgresAuditLogRepository,
+    PostgresInvitationRepository,
     PostgresLoginAttemptRepository,
+    PostgresOidcIdentityRepository,
     PostgresSessionStore,
+    PostgresSsoConfigRepository,
+    PostgresSsoRegistrationStore,
     PostgresUserRepository,
 )
 from adapter.storage.llm_routing import PostgresModelRoutingRepository
@@ -90,10 +97,12 @@ from apps.admin_api.http_hardening import (
     SecurityHeadersMiddleware,
     validation_error_handler,
 )
+from apps.admin_api.invitation_routes import create_invitation_router
 from apps.admin_api.logging_config import configure_logging
 from apps.admin_api.memory_routes import create_memory_router
 from apps.admin_api.model_routing_routes import create_model_routing_router
-from apps.admin_api.oidc_routes import create_oidc_router
+from apps.admin_api.oidc_provider_resolver import OidcEgress, OidcProviderResolver
+from apps.admin_api.oidc_routes import OidcRouteDeps, create_oidc_router
 from apps.admin_api.probe_rate_limit import ProbeRateLimiter
 from apps.admin_api.product_knowledge_routes import (
     ProbeFactory,
@@ -101,7 +110,8 @@ from apps.admin_api.product_knowledge_routes import (
     create_product_knowledge_router,
     create_provider_write_validator,
 )
-from apps.admin_api.settings import AdminAPISettings
+from apps.admin_api.settings import AdminAPISettings, retired_oidc_env_vars
+from apps.admin_api.sso_config_routes import CALLBACK_PATH, create_sso_config_router
 from apps.admin_api.stats_routes import create_stats_router
 from apps.admin_api.user_routes import create_user_router
 from iam.oidc import OIDCProvider
@@ -225,26 +235,29 @@ def _load_endpoint_allowlist(settings: AdminAPISettings) -> tuple[str, ...] | No
         return None
 
 
-def _build_oidc_provider(settings: AdminAPISettings) -> OIDCProvider | None:
-    secret = settings.oidc_client_secret.get_secret_value() if settings.oidc_client_secret else None
-    if settings.oidc_provider == "generic":
-        return GenericOIDCProvider(
-            issuer=settings.oidc_issuer,
-            client_id=settings.oidc_client_id,
-            client_secret=secret,
-            scopes=settings.oidc_scopes,
-            username_claim=settings.oidc_username_claim,
-        )
-    if settings.oidc_provider == "authentik":
-        return AuthentikProvider(
-            base_url=settings.oidc_authentik_base_url,
-            application_slug=settings.oidc_authentik_app_slug,
-            client_id=settings.oidc_client_id,
-            client_secret=secret,
-            scopes=settings.oidc_scopes,
-            username_claim=settings.oidc_username_claim,
-        )
-    return None
+def _warn_retired_oidc_env(environ: Mapping[str, str]) -> None:
+    """The pre-0011 ``REVIEW_ADMIN_API_OIDC_*`` variables no longer do anything: warn once."""
+    if retired_oidc_env_vars(environ):
+        logger.warning("OIDC environment settings are ignored; configure SSO in the Admin UI")
+
+
+def _build_secret_cipher(settings: AdminAPISettings) -> AesGcmSecretCipher | None:
+    """Decode the SSO encryption key once; ``None`` when unset (SSO configuration disabled).
+    A set but malformed key fails start-up, never echoing the value."""
+    raw = (
+        settings.oidc_encryption_key.get_secret_value().strip()
+        if settings.oidc_encryption_key
+        else ""
+    )
+    if not raw:  # compose passes an unset key as an empty string
+        return None
+    try:
+        key = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("REVIEW_ADMIN_API_OIDC_ENCRYPTION_KEY is not valid base64") from exc
+    if len(key) != KEY_BYTES:
+        raise ValueError(f"REVIEW_ADMIN_API_OIDC_ENCRYPTION_KEY must decode to {KEY_BYTES} bytes")
+    return AesGcmSecretCipher(key)
 
 
 def _build_lifespan(
@@ -449,6 +462,33 @@ def _include_frontend_routes(app: FastAPI, frontend_dist_dir: Path) -> None:
 
 
 @dataclass(frozen=True)
+class _SsoDeps:
+    """The saved-configuration repository and the provider resolver both SSO route sets read."""
+
+    config_repository: PostgresSsoConfigRepository
+    resolver: OidcProviderResolver
+    cipher: AesGcmSecretCipher | None
+
+
+def _build_sso_deps(
+    settings: AdminAPISettings,
+    session_factory: Any,
+    cipher: AesGcmSecretCipher | None,
+    oidc_egress: OidcEgress | None,
+    oidc_provider: OIDCProvider | None,
+) -> _SsoDeps:
+    config_repository = PostgresSsoConfigRepository(session_factory)
+    resolver = OidcProviderResolver(
+        config_repository=config_repository,
+        cipher=cipher,
+        allow_private_network=settings.oidc_allow_private_network,
+        egress=oidc_egress,
+        provider_override=oidc_provider,
+    )
+    return _SsoDeps(config_repository, resolver, cipher)
+
+
+@dataclass(frozen=True)
 class _IdentityDeps:
     """The repositories and hasher the auth/OIDC/user route modules share."""
 
@@ -477,7 +517,8 @@ def _include_identity_routes(
     app: FastAPI,
     settings: AdminAPISettings,
     deps: _IdentityDeps,
-    oidc_provider: OIDCProvider | None,
+    sso: _SsoDeps,
+    session_factory: Any,
 ) -> tuple[Any, Any]:
     user_repository = deps.user_repository
     session_store = deps.session_store
@@ -500,6 +541,7 @@ def _include_identity_routes(
             password_hasher=password_hasher,
             csrf_secret=settings.admin_csrf_secret.get_secret_value().encode("utf-8"),
             session_cookie_secure=settings.session_cookie_secure,
+            min_password_length=settings.min_password_length,
             require_session=require_session,
         )
     )
@@ -507,24 +549,34 @@ def _include_identity_routes(
 
     app.include_router(
         create_oidc_router(
-            provider=oidc_provider or _build_oidc_provider(settings),
-            redirect_uri=settings.oidc_redirect_uri,
-            user_repository=user_repository,
-            session_store=session_store,
-            audit_log_repository=audit_log_repository,
-            csrf_secret=settings.admin_csrf_secret.get_secret_value().encode("utf-8"),
-            session_cookie_secure=settings.session_cookie_secure,
+            OidcRouteDeps(
+                resolver=sso.resolver,
+                config_repository=sso.config_repository,
+                users=user_repository,
+                identities=PostgresOidcIdentityRepository(session_factory),
+                invitations=PostgresInvitationRepository(session_factory),
+                registration_store=PostgresSsoRegistrationStore(session_factory),
+                session_store=session_store,
+                audit_log_repository=audit_log_repository,
+                redirect_uri=settings.public_base_url.strip().rstrip("/") + CALLBACK_PATH,
+                csrf_secret=settings.admin_csrf_secret.get_secret_value().encode("utf-8"),
+                session_cookie_secure=settings.session_cookie_secure,
+            )
         )
     )
-    logger.info("oidc routes registered", extra={"provider": settings.oidc_provider})
+    logger.info("oidc routes registered")
 
     require_admin_role = build_require_admin_role(require_session)
-    _include_user_routes(app, settings, deps, require_admin_role)
+    _include_user_routes(app, settings, deps, require_admin_role, session_factory)
     return require_session, require_admin_role
 
 
 def _include_user_routes(
-    app: FastAPI, settings: AdminAPISettings, deps: _IdentityDeps, require_admin_role: Any
+    app: FastAPI,
+    settings: AdminAPISettings,
+    deps: _IdentityDeps,
+    require_admin_role: Any,
+    session_factory: Any,
 ) -> None:
     user_repository = deps.user_repository
     session_store = deps.session_store
@@ -540,7 +592,36 @@ def _include_user_routes(
             require_admin_role=require_admin_role,
         )
     )
+    app.include_router(
+        create_invitation_router(
+            invitations=PostgresInvitationRepository(session_factory),
+            audit_log_repository=audit_log_repository,
+            require_admin_role=require_admin_role,
+        )
+    )
     logger.info("user routes registered")
+
+
+def _include_sso_config_routes(
+    app: FastAPI,
+    settings: AdminAPISettings,
+    sso: _SsoDeps,
+    audit_log_repository: PostgresAuditLogRepository,
+    require_admin_role: Any,
+) -> None:
+    resolver = sso.resolver
+    app.include_router(
+        create_sso_config_router(
+            config_repository=sso.config_repository,
+            cipher=sso.cipher,
+            probe_factory=lambda issuer: resolver.build_provider(issuer=issuer),
+            audit_log_repository=audit_log_repository,
+            require_admin_role=require_admin_role,
+            public_base_url=settings.public_base_url,
+            on_saved=resolver.invalidate,
+        )
+    )
+    logger.info("sso config routes registered")
 
 
 def _build_app_shell(
@@ -602,9 +683,13 @@ def _include_admin_routes(
 # transport redirect only the *last hop* to a loopback fake provider, so
 # every guard decision is still the production code path.
 #
+# ``oidc_egress`` is the seam for the SSO configuration routes' IdP traffic
+# (resolver + inner transport behind the real egress guard).
+#
 # ``oidc_provider`` is the same kind of seam for OIDC: tests inject a fake
-# ``OIDCProvider``; production leaves it ``None`` and builds one from
-# settings.
+# ``OIDCProvider`` that stands in for the one built from the saved SSO
+# configuration (which must still exist and be enabled); production leaves
+# it ``None``.
 def create_app(
     settings: AdminAPISettings,
     *,
@@ -612,6 +697,7 @@ def create_app(
     probe_factory: ProbeFactory | None = None,
     classifier_factory: ClassifierFactory | None = None,
     oidc_provider: OIDCProvider | None = None,
+    oidc_egress: OidcEgress | None = None,
 ) -> FastAPI:
     telemetry_enabled = init_telemetry(
         otlp_endpoint=settings.otel_exporter_otlp_endpoint,
@@ -630,12 +716,21 @@ def create_app(
         password=settings.admin_bootstrap_password.get_secret_value(),
         password_hasher=identity.password_hasher,
         min_password_length=settings.min_password_length,
+        must_change_password=settings.admin_bootstrap_force_password_change,
     )
 
     app = _build_app_shell(telemetry_enabled=telemetry_enabled, run_bootstrap=run_bootstrap)
+    cipher = _build_secret_cipher(settings)
+    app.state.secret_cipher = cipher
+    sso = _build_sso_deps(settings, session_factory, cipher, oidc_egress, oidc_provider)
+    app.state.oidc_provider_resolver = sso.resolver
+    _warn_retired_oidc_env(os.environ)
 
     require_session, require_admin_role = _include_identity_routes(
-        app, settings, identity, oidc_provider
+        app, settings, identity, sso, session_factory
+    )
+    _include_sso_config_routes(
+        app, settings, sso, identity.audit_log_repository, require_admin_role
     )
     routes = _RouteDeps(
         settings,

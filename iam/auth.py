@@ -158,6 +158,17 @@ class UserRepository(Protocol):
         """
         ...
 
+    async def set_password(self, *, user_id: str, password_hash: str) -> None:
+        """Replaces the user's Argon2 hash and clears ``must_change_password``.
+        A no-op for an unknown id.
+        """
+        ...
+
+    async def set_email(self, *, user_id: str, email: str | None) -> User | None:
+        """Sets (lowercased) or clears the email; ``None`` if no such user. Raises
+        ``UsernameAlreadyExistsError`` when another account already has the email."""
+        ...
+
     async def deactivate(self, *, user_id: str) -> User | None:
         """Flips ``is_active`` to ``False`` for ``user_id``
         (``PATCH /api/v1/users/{user_id}/deactivate``) — a status flip, never
