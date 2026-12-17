@@ -66,14 +66,8 @@ data:
   REVIEW_ADMIN_API_LOG_LEVEL: {{ .Values.adminApi.logLevel | quote }}
   REVIEW_ADMIN_API_SESSION_COOKIE_SECURE: {{ .Values.adminApi.sessionCookieSecure | quote }}
   REVIEW_ADMIN_API_SESSION_IDLE_TIMEOUT_MINUTES: {{ .Values.adminApi.sessionIdleTimeoutMinutes | quote }}
-  REVIEW_ADMIN_API_OIDC_PROVIDER: {{ .Values.adminApi.oidc.provider | quote }}
-  REVIEW_ADMIN_API_OIDC_CLIENT_ID: {{ .Values.adminApi.oidc.clientId | quote }}
-  REVIEW_ADMIN_API_OIDC_REDIRECT_URI: {{ .Values.adminApi.oidc.redirectUri | quote }}
-  REVIEW_ADMIN_API_OIDC_ISSUER: {{ .Values.adminApi.oidc.issuer | quote }}
-  REVIEW_ADMIN_API_OIDC_AUTHENTIK_BASE_URL: {{ .Values.adminApi.oidc.authentik.baseUrl | quote }}
-  REVIEW_ADMIN_API_OIDC_AUTHENTIK_APP_SLUG: {{ .Values.adminApi.oidc.authentik.appSlug | quote }}
-  REVIEW_ADMIN_API_OIDC_SCOPES: {{ .Values.adminApi.oidc.scopes | quote }}
-  REVIEW_ADMIN_API_OIDC_USERNAME_CLAIM: {{ .Values.adminApi.oidc.usernameClaim | quote }}
+  REVIEW_ADMIN_API_PUBLIC_BASE_URL: {{ .Values.adminApi.oidc.publicBaseUrl | quote }}
+  REVIEW_ADMIN_API_OIDC_ALLOW_PRIVATE_NETWORK: {{ .Values.adminApi.oidc.allowPrivateNetwork | quote }}
   REVIEW_ADMIN_API_LOGIN_RATE_LIMIT_ATTEMPTS: {{ .Values.adminApi.loginRateLimit.attempts | quote }}
   REVIEW_ADMIN_API_LOGIN_RATE_LIMIT_WINDOW_MINUTES: {{ .Values.adminApi.loginRateLimit.windowMinutes | quote }}
   REVIEW_ADMIN_API_MIN_PASSWORD_LENGTH: {{ .Values.adminApi.minPasswordLength | quote }}
