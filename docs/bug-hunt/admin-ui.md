@@ -34,6 +34,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 22: lone-surrogate JSON strings in login and user create (username and password): 500 (bug 22). No users were created. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 23: unauthenticated URL probing (encoded traversal, NUL, bad UTF-8, missing assets, /docs, /openapi.json, /healthz) via curl and Firefox. Found bugs 23 and 24; traversal is safely blocked. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 24: oversize (100 KB, 1 MB, 20 MB) and deeply nested JSON bodies on unauthenticated login from Firefox. Found bug 25 (no body size limit); nesting is rejected cleanly.
+- Iteration 25: CORS preflight from a foreign origin (405, no CORS headers) and session replay after logout (old cookie gets 401 on /auth/session and /users, so logout invalidates server-side). No new bug. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
