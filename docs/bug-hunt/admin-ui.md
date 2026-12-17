@@ -18,6 +18,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 
 - Iteration 7: keyboard nav (skip link, then nav links in DOM order, visible focus on each), `aria-current` on the active nav link (correct on all five screens), page titles (bug 10), unknown route redirect. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 8: error and loading states of all five screens with API 500 and aborted requests (clear message plus Retry on each, no console errors, loading text shows) and the session check failing (bug 11). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
+- Iteration 9: Users create password edge cases: 1-char password (blocked by native minLength 12, no request), 1000-char password (201), duplicate username (409 with clear message), double-click submit (one POST only). No new bug (the stale success notice above the 409 error is bug 4). Throwaway users bhpw2, bhpw3 deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 
 ## Confirmed bugs
 
