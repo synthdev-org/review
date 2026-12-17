@@ -24,6 +24,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 12: usernames with surrounding spaces, U+202E bidi override and U+200B zero-width space (bug 14). Throwaway users bhws1-3 deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 13: login with oversize username (5000 chars in Firefox; 255/300/1000 via curl: bug 15), 100000-char password (401, fine), NUL in username (401). Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 14: API hardening seen from a signed-in Firefox page: POST without CSRF token (403), text/plain body (403), malformed JSON (422), wrong method (405), plus the Model routing form controls and labels. All correct, no new bug. Not yet: Memory queue actions, Config org scopes (need seeded data).
+- Iteration 15: dark colour scheme + reduced motion on all five screens (no console errors; only /users overflows, bug 13), response headers, framing from another origin. Found bug 16. Not yet: Memory queue actions, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -142,6 +143,14 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Actual: `POST /api/v1/auth/login` -> 500 and the UI shows "request failed with status 500". Reproduced twice (browser and curl). A 100000-char password is fine (401).
 - Evidence: Playwright (Firefox) response log `POST /api/v1/auth/login 500`; no console errors. Same cause family as bug 3 (username length).
 - Suspected source: the login route looks up the username in a bounded DB column and the length overflow is unhandled (`apps/admin_api` auth routes / `PostgresUserRepository`); add `max_length` to the login request model.
+
+### 16. No clickjacking or other security headers; admin UI can be framed by any site
+
+- Steps: serve a page on another origin (`http://127.0.0.1:9123`) containing `<iframe src="http://localhost:8001/login">`; open it in Firefox. Also `curl -D- http://localhost:8001/login` and `/api/v1/auth/session`.
+- Expected: `X-Frame-Options: DENY` or CSP `frame-ancestors 'none'`, plus `X-Content-Type-Options: nosniff` and a `Referrer-Policy`, so the sign-in and admin screens cannot be framed for clickjacking.
+- Actual: none of those headers are sent; the login form renders inside the foreign-origin iframe (screenshot `docs/bug-hunt/framed-login.png`). Minor: `HEAD /` returns 405.
+- Evidence: Firefox frame loaded with the submit button present; response headers contain only date, server, content-type, accept-ranges, content-length, last-modified, etag.
+- Suspected source: no security-headers middleware in `apps/admin_api/main.py` / `frontend_routes.py`.
 
 ### Observation (maybe by design)
 
