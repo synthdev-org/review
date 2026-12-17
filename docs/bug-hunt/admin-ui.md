@@ -19,6 +19,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 7: keyboard nav (skip link, then nav links in DOM order, visible focus on each), `aria-current` on the active nav link (correct on all five screens), page titles (bug 10), unknown route redirect. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 8: error and loading states of all five screens with API 500 and aborted requests (clear message plus Retry on each, no console errors, loading text shows) and the session check failing (bug 11). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 9: Users create password edge cases: 1-char password (blocked by native minLength 12, no request), 1000-char password (201), duplicate username (409 with clear message), double-click submit (one POST only). No new bug (the stale success notice above the 409 error is bug 4). Throwaway users bhpw2, bhpw3 deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
+- Iteration 10: signed-in visit to /login (redirects to /dashboard), `?next=`/`redirect=` open-redirect params (ignored, lands on /dashboard), trailing-slash routes (bug 12), query string with markup (harmless), unknown /api path (JSON 404). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 
 ## Confirmed bugs
 
@@ -104,6 +105,14 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Actual: the page shows the login form at /login. Once the endpoint works again, /users loads without a new sign-in, so the session was fine. A brief API outage or deploy sends every user to the login form with no message.
 - Evidence: URL is /login for both 500 and aborted request; reload after restoring the route lands on /users. Screenshot `docs/bug-hunt/session-check-500-login.png`.
 - Suspected source: `apps/admin_api/frontend/src/auth/AuthContext.tsx` ~line 46, the `.catch(() => setStatus("unauthenticated"))` treats every error, not only 401, as signed out.
+
+### 12. A trailing slash on any route (e.g. /users/) gives a blank page
+
+- Steps: sign in, then load `http://localhost:8001/users/` (also `/config/`, `/dashboard/`), or refresh after adding a slash.
+- Expected: the screen renders (or redirects to `/users`).
+- Actual: the page is completely blank (body text empty). Related: a missing file such as `/assets/nope.js` returns the HTML shell with 200 instead of 404.
+- Evidence: console: "The stylesheet http://localhost:8001/users/assets/index-*.css was not loaded because its MIME type, text/html, is not text/css" and "Loading module from .../users/assets/index-*.js was blocked because of a disallowed MIME type". `index.html` uses relative `./assets/...` URLs, which resolve under `/users/`, and the SPA fallback answers them with HTML. Screenshot `docs/bug-hunt/trailing-slash-blank.png`.
+- Suspected source: frontend `vite.config` (`base: "./"` should be `"/"`) and the static/SPA fallback in `apps/admin_api` (`resolve_safe_static_path` / catch-all route).
 
 ### Observation (maybe by design)
 
