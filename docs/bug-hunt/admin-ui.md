@@ -16,6 +16,8 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 
 - Iteration 6: session expiry (cookie removed, then nav click) recorded as bug 9. Cookies: session is HttpOnly, SameSite=Lax, not Secure (expected over http localhost). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 
+- Iteration 7: keyboard nav (skip link, then nav links in DOM order, visible focus on each), `aria-current` on the active nav link (correct on all five screens), page titles (bug 10), unknown route redirect. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
+
 ## Confirmed bugs
 
 ### 1. Keyboard focus is lost after a failed login
@@ -84,6 +86,14 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Actual: the page silently switches to /login with only the empty form. No notice. Same silent result as bug 8.
 - Evidence: network `GET /api/v1/users` 401 then redirect; screenshot `docs/bug-hunt/session-expired-silent.png`; no notice element on the page.
 - Suspected source: `hooks/useAsyncData.ts` / `auth/AuthProvider` redirect on `isSessionExpiredError`, `screens/LoginScreen.tsx` has no expired message.
+
+### 10. Every screen has the same page title
+
+- Steps: sign in, then open /login, /dashboard, /users, /config, /model-routing and /memory in turn (Firefox, Playwright) and read `document.title`.
+- Expected: a distinct title per screen (for example "Users - review Admin"), so tabs, history and screen readers can tell them apart (WCAG 2.4.2).
+- Actual: all six show "review Admin". The unknown route /nope also redirects silently to /dashboard.
+- Evidence: Playwright output of `page.title()` per route, no console errors.
+- Suspected source: `apps/admin_api/frontend/index.html` static `<title>`; no per-route title in `Layout` or the screens.
 
 ### Observation (maybe by design)
 
