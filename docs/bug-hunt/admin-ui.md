@@ -8,6 +8,8 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 
 - Iteration 2: successful login, Dashboard/Users/Config/Model routing/Memory queue direct loads (all render, no console errors), Users create validation. Not yet: logout, session expiry, back/forward, keyboard nav, narrow viewport, Config/Model routing/Memory writes. Throwaway users were deactivated (the UI and API have no delete, so they remain as DEACTIVATED rows: bhtest1, a blank-name user, BHTEST1, `bh test<b>x</b>`, bhtest2).
 
+- Iteration 3: logout (redirects to /login, back button and direct /dashboard stay on /login), back/forward between screens, 320px viewport on all five screens (no horizontal overflow), skip link and Tab order on Config, Model routing writes (whitespace name keeps Save disabled; long name; bad org UUID). No console errors. Not yet: session expiry, Config writes, Memory queue actions, Users role change/deactivate edge cases.
+
 ## Confirmed bugs
 
 ### 1. Keyboard focus is lost after a failed login
@@ -40,6 +42,20 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Actual: the old success notice stays and the 409 "already exists" error shows under it, so the page says both. Same after the 500 above. Reproduced.
 - Evidence: `docs/bug-hunt/users-stale-notice.png`.
 - Suspected source: `Users.tsx` create handler does not call `dismiss()` before submitting.
+
+### 5. Model routing leaks a raw SQL/driver error to the user
+
+- Steps: log in, `/model-routing`, enter a 1000-character model name, Save routing.
+- Expected: a short validation message (name too long).
+- Actual: `PUT /api/v1/model-routing/intent_summary` -> 400 with `{"detail":"(sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.StringDataRightTruncationError'>: value too long for type character varying(255) [SQL: INSERT INTO model_routing_config (id, org_id, stage, model_name) VALUES ($1 ...` and the page prints it in full. Reproduced. Leaks table and column names.
+- Suspected source: `apps/admin_api/model_routing_routes.py` PUT handler passes the exception text to `detail`; no `max_length` on the model name request field.
+
+### 6. Invalid Org id in the filter shows "fallback_on_error" rows with no error
+
+- Steps: `/model-routing`, type `not-a-uuid` in "Org id (optional)" filter.
+- Expected: an inline validation error, or no query.
+- Actual: the table re-renders with every Source changed from `static_default` to `fallback_on_error`, as if the data were valid. Reproduced. Also the earlier "badly formed hexadecimal UUID string" error from a failed Save (bad Org id in the form, 400) stays on the page above this table (same stale-notice pattern as bug 4).
+- Suspected source: `ModelRoutingScreen` filter handler (`ModelRouting.tsx`) and the GET route, which swallow the UUID parse error into a fallback.
 
 ### Observation (maybe by design)
 
