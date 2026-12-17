@@ -1,5 +1,14 @@
 # ADR: Admin sign-in — local login plus OIDC behind a swappable provider Protocol (Authentik first), and a fixed Admin/Viewer role split
 
+> **Amended 2026-12-17.** Where this ADR says the IdP is configured by
+> environment variables, and that only pre-provisioned local users may sign in
+> (matched by username), [`spec-admin-sso.md`](../specs/spec-admin-sso.md)
+> now governs: the IdP is configured in the Admin UI, the client secret is
+> stored encrypted ([ADR-0015](0015-oidc-client-secret-encrypted-in-postgres.md)),
+> and users arrive by invitation, allowed email domain, or link by verified
+> email, keyed by the IdP `sub`. The protocol checks and the Admin/Viewer role
+> split here are unchanged.
+
 ## Status
 
 ACCEPTED 2026-11-25. Built against

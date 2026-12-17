@@ -206,6 +206,11 @@ that the login form isn't a practical brute-force target.
   correct.
 
 **US-A24 — An admin signs in through an OIDC identity provider**
+> **Amended 2026-12-17:** the criteria below that depend on environment-variable
+> configuration and on a pre-existing local user whose username matches the
+> token are superseded by [`spec-admin-sso.md`](spec-admin-sso.md) (US-S1 to
+> US-S10). Treat that spec as the source of truth for SSO.
+
 As a platform admin whose organisation runs Authentik (or another OIDC
 provider), I want to sign in through it, so that I use my company
 identity instead of a second password. Local login keeps working
