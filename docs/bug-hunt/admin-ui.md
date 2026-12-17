@@ -17,6 +17,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 6: session expiry (cookie removed, then nav click) recorded as bug 9. Cookies: session is HttpOnly, SameSite=Lax, not Secure (expected over http localhost). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 
 - Iteration 7: keyboard nav (skip link, then nav links in DOM order, visible focus on each), `aria-current` on the active nav link (correct on all five screens), page titles (bug 10), unknown route redirect. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
+- Iteration 8: error and loading states of all five screens with API 500 and aborted requests (clear message plus Retry on each, no console errors, loading text shows) and the session check failing (bug 11). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 
 ## Confirmed bugs
 
@@ -94,6 +95,14 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Actual: all six show "review Admin". The unknown route /nope also redirects silently to /dashboard.
 - Evidence: Playwright output of `page.title()` per route, no console errors.
 - Suspected source: `apps/admin_api/frontend/index.html` static `<title>`; no per-route title in `Layout` or the screens.
+
+### 11. A server error on the session check signs the user out
+
+- Steps: sign in, then in Firefox (Playwright) make `GET /api/v1/auth/session` return 500 (or abort) and load /users.
+- Expected: a "could not check your session, retry" state; the user is still signed in.
+- Actual: the page shows the login form at /login. Once the endpoint works again, /users loads without a new sign-in, so the session was fine. A brief API outage or deploy sends every user to the login form with no message.
+- Evidence: URL is /login for both 500 and aborted request; reload after restoring the route lands on /users. Screenshot `docs/bug-hunt/session-check-500-login.png`.
+- Suspected source: `apps/admin_api/frontend/src/auth/AuthContext.tsx` ~line 46, the `.catch(() => setStatus("unauthenticated"))` treats every error, not only 401, as signed out.
 
 ### Observation (maybe by design)
 
