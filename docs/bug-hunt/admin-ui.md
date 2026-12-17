@@ -20,6 +20,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 8: error and loading states of all five screens with API 500 and aborted requests (clear message plus Retry on each, no console errors, loading text shows) and the session check failing (bug 11). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 9: Users create password edge cases: 1-char password (blocked by native minLength 12, no request), 1000-char password (201), duplicate username (409 with clear message), double-click submit (one POST only). No new bug (the stale success notice above the 409 error is bug 4). Throwaway users bhpw2, bhpw3 deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 10: signed-in visit to /login (redirects to /dashboard), `?next=`/`redirect=` open-redirect params (ignored, lands on /dashboard), trailing-slash routes (bug 12), query string with markup (harmless), unknown /api path (JSON 404). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
+- Iteration 11: two tabs on one session (log out in tab A, submit Users create in tab B: POST 401 then silent redirect to /login, same as bug 9), long usernames (120 chars). Found bug 13. Throwaway users bhlongw..., bhtab (not created) - bhlong user deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 
 ## Confirmed bugs
 
@@ -113,6 +114,14 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Actual: the page is completely blank (body text empty). Related: a missing file such as `/assets/nope.js` returns the HTML shell with 200 instead of 404.
 - Evidence: console: "The stylesheet http://localhost:8001/users/assets/index-*.css was not loaded because its MIME type, text/html, is not text/css" and "Loading module from .../users/assets/index-*.js was blocked because of a disallowed MIME type". `index.html` uses relative `./assets/...` URLs, which resolve under `/users/`, and the SPA fallback answers them with HTML. Screenshot `docs/bug-hunt/trailing-slash-blank.png`.
 - Suspected source: frontend `vite.config` (`base: "./"` should be `"/"`) and the static/SPA fallback in `apps/admin_api` (`resolve_safe_static_path` / catch-all route).
+
+### 13. A long username overflows the page (no wrapping)
+
+Steps: sign in, open /users at 1000px wide, create a user with a 126-character username (`bhlong` + 120 `w`, no spaces) and a valid password.
+Expected: the success notice and the users table wrap or truncate the long name; no horizontal page scroll.
+Actual: the "User ... created." notice text runs past its box and off the screen; `document.documentElement.scrollWidth` is 1566 with a 1000px viewport, so the whole page scrolls sideways.
+Evidence: POST /api/v1/users 201; screenshot docs/bug-hunt/long-username.png.
+Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the Users table cell (needs `break-words` / `overflow-wrap:anywhere`).
 
 ### Observation (maybe by design)
 
