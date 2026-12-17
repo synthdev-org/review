@@ -22,6 +22,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 10: signed-in visit to /login (redirects to /dashboard), `?next=`/`redirect=` open-redirect params (ignored, lands on /dashboard), trailing-slash routes (bug 12), query string with markup (harmless), unknown /api path (JSON 404). Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 11: two tabs on one session (log out in tab A, submit Users create in tab B: POST 401 then silent redirect to /login, same as bug 9), long usernames (120 chars). Found bug 13. Throwaway users bhlongw..., bhtab (not created) - bhlong user deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
 - Iteration 12: usernames with surrounding spaces, U+202E bidi override and U+200B zero-width space (bug 14). Throwaway users bhws1-3 deactivated. Not yet: Memory queue actions (no entries), Config org scopes (no orgs).
+- Iteration 13: login with oversize username (5000 chars in Firefox; 255/300/1000 via curl: bug 15), 100000-char password (401, fine), NUL in username (401). Not yet: Memory queue actions, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -132,6 +133,14 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Evidence: POST /v1/users 201 responses echo `"username":"  bhws1  "`; screenshot docs/bug-hunt/ws.png. No console errors.
 - Suspected source: username validation in the admin API user create route (apps/admin_api, create_user_router) and the Users screen form, which do not trim or filter.
 - Cleanup: all three throwaway users were deactivated.
+
+### 15. Login with a long username returns HTTP 500
+
+- Steps: open `/login` in Firefox, enter a 5000-character username (or 300+) and any password, Sign in. Same result with `curl` POST `/api/v1/auth/login`: 255 chars -> 401, 300 chars -> 500, 1000 chars -> 500.
+- Expected: the same 401 "invalid username or password" as any other bad login (or a 422).
+- Actual: `POST /api/v1/auth/login` -> 500 and the UI shows "request failed with status 500". Reproduced twice (browser and curl). A 100000-char password is fine (401).
+- Evidence: Playwright (Firefox) response log `POST /api/v1/auth/login 500`; no console errors. Same cause family as bug 3 (username length).
+- Suspected source: the login route looks up the username in a bounded DB column and the length overflow is unhandled (`apps/admin_api` auth routes / `PostgresUserRepository`); add `max_length` to the login request model.
 
 ### Observation (maybe by design)
 
