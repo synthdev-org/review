@@ -32,6 +32,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 20: Config PUT with bad scopes (bogus, `org:`, non-UUID, NUL, wrong case, extra segment), bad keys (5000 chars, NUL) and bad values (null, list, string, empty, wrong types), plus GET /api/v1/stats, from a signed-in Firefox page. All clean 400/422 except an unknown org UUID (bug 19) and lax value coercion (bug 20). Not yet: Memory queue actions on real entries, real Config org scopes (need seeded data).
 - Iteration 21: Users create API with bad role (superuser, null), non-string username, NUL in username/password, extra fields, list with negative limit and huge offset. Found bug 21 (NUL in username gives 500). Extra fields are ignored, NUL in password accepted. Throwaway users bh21d, bh21e deactivated. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 - Iteration 22: lone-surrogate JSON strings in login and user create (username and password): 500 (bug 22). No users were created. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
+- Iteration 23: unauthenticated URL probing (encoded traversal, NUL, bad UTF-8, missing assets, /docs, /openapi.json, /healthz) via curl and Firefox. Found bugs 23 and 24; traversal is safely blocked. Not yet: Memory queue actions on real entries, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -204,8 +205,23 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Actual: 500 "Internal Server Error" (plain text), reproduced twice on login. Login needs no session, so any anonymous client can trigger it.
 - Suspected source: the JSON body decodes to a str with a lone surrogate that cannot be encoded to UTF-8 (Argon2 hashing / asyncpg); no validation or handler in `apps/admin_api` auth and user routers (same family as bugs 3, 15, 21).
 
+### 23. A NUL byte in any URL path returns HTTP 500 (no session needed)
+
+- Steps: in Firefox, open `http://localhost:8001/%00` (or `/users%00`). Also reproduced with curl.
+- Expected: the SPA page or a 404.
+- Actual: 500 "Internal Server Error" (plain text) for an anonymous visitor. Other bad bytes (`/%ff`) are fine.
+- Suspected source: `resolve_safe_static_path` in `apps/admin_api/frontend_routes.py` (the NUL reaches the filesystem call and raises `ValueError`, which is not caught).
+
+### 24. A missing static file returns 200 with the HTML app shell
+
+- Steps: in Firefox, open `http://localhost:8001/assets/nonexist.js` (also `/favicon.ico`, `/robots.txt`, `/assets/`).
+- Expected: 404.
+- Actual: 200 `text/html` with the SPA index page. A stale or mistyped asset URL (for example after a redeploy) loads as HTML, so the browser reports a MIME/syntax error instead of a clear 404, and crawlers see a valid page for every path.
+- Suspected source: the SPA fallback in `apps/admin_api/frontend_routes.py` (line ~90) serves `index.html` for every non-API path, including paths under `/assets/` and paths with a file extension.
+
 ### Observation (maybe by design)
 
+- `/docs` and `/openapi.json` (Swagger UI and the full API schema) are readable without signing in.
 - Usernames differ only by case (`bhtest1` / `BHTEST1`) are both accepted, so look-alike accounts are possible.
 
 ## Checked, not bugs
