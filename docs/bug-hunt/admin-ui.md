@@ -12,6 +12,8 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 
 - Iteration 4: Config provider form validation, Memory queue (empty, nothing to act on), Users deactivate (self, other, live session of a deactivated user), viewer role on all screens and direct API writes (all 403). Throwaway users deactivated: bhadm3, bhadm4, bhview5. Not yet: session expiry by timeout, Memory queue actions (no entries exist), Config save of the platform setting.
 
+- Iteration 5: Dashboard (empty states render, no console errors; only the expected 401 on /auth/session before login) and Config platform setting save for both keys (`memory_suppression_enabled`, `findings_severity_threshold`): PUT returns 200, a success notice shows and the saved value is listed. No new bug found. Note: saving wrote the platform defaults (`{"enabled":true}`, `{"threshold":"medium"}`). Not yet: session expiry by timeout, Memory queue actions (no entries), Config org/repo/team scopes (no orgs connected).
+
 ## Confirmed bugs
 
 ### 1. Keyboard focus is lost after a failed login
