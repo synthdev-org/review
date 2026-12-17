@@ -25,6 +25,7 @@ Method: Playwright Firefox against http://localhost:8001 (scripts were throwaway
 - Iteration 13: login with oversize username (5000 chars in Firefox; 255/300/1000 via curl: bug 15), 100000-char password (401, fine), NUL in username (401). Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 14: API hardening seen from a signed-in Firefox page: POST without CSRF token (403), text/plain body (403), malformed JSON (422), wrong method (405), plus the Model routing form controls and labels. All correct, no new bug. Not yet: Memory queue actions, Config org scopes (need seeded data).
 - Iteration 15: dark colour scheme + reduced motion on all five screens (no console errors; only /users overflows, bug 13), response headers, framing from another origin. Found bug 16. Not yet: Memory queue actions, Config org scopes (need seeded data).
+- Iteration 16: form control attributes (autocomplete, labels, maxlength) on all five screens via DOM dump in Firefox. Found bug 17. All controls have labels. Not yet: Memory queue actions, Config org scopes (need seeded data).
 
 ## Confirmed bugs
 
@@ -151,6 +152,14 @@ Suspected source: apps/admin_api/frontend/src/components/Notice.tsx and the User
 - Actual: none of those headers are sent; the login form renders inside the foreign-origin iframe (screenshot `docs/bug-hunt/framed-login.png`). Minor: `HEAD /` returns 405.
 - Evidence: Firefox frame loaded with the submit button present; response headers contain only date, server, content-type, accept-ranges, content-length, last-modified, etag.
 - Suspected source: no security-headers middleware in `apps/admin_api/main.py` / `frontend_routes.py`.
+
+### 17. Users "new password" field has no autocomplete="new-password"
+
+- Steps: sign in, open /users, inspect `#new-password` and `#new-username` (Playwright Firefox, `getAttribute('autocomplete')`).
+- Expected: `autocomplete="new-password"` on the new-password input (and `off`/`username` handling on the new-username input) so password managers do not fill the signed-in admin's saved credentials into the Create user form, or offer to save the throwaway one as the admin's login.
+- Actual: both attributes are null. The login form does set `username` / `current-password`, so only the create form is missing them.
+- Evidence: DOM dump `INPUT|password||new-password|||1|true|-1|12` (autocomplete empty). No console output.
+- Suspected source: apps/admin_api/frontend/src/screens/UsersScreen.tsx (create-user form inputs).
 
 ### Observation (maybe by design)
 
