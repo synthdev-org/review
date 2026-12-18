@@ -134,7 +134,11 @@ def test_login_with_correct_credentials_succeeds_and_sets_cookies(
         )
 
         assert response.status_code == 200
-        assert response.json() == {"username": _BOOTSTRAP_USERNAME, "role": "admin"}
+        assert response.json() == {
+            "username": _BOOTSTRAP_USERNAME,
+            "role": "admin",
+            "must_change_password": False,
+        }
         assert SESSION_COOKIE_NAME in client.cookies
         assert CSRF_COOKIE_NAME in client.cookies
 
@@ -322,7 +326,11 @@ def test_get_session_with_a_valid_cookie_returns_username_and_role(
         response = client.get("/api/v1/auth/session")
 
         assert response.status_code == 200
-        assert response.json() == {"username": _BOOTSTRAP_USERNAME, "role": "admin"}
+        assert response.json() == {
+            "username": _BOOTSTRAP_USERNAME,
+            "role": "admin",
+            "must_change_password": False,
+        }
 
 
 def test_idle_expired_session_is_rejected_on_the_next_request(
@@ -433,3 +441,81 @@ def test_admin_session_row_is_created_on_login(migrated_engine: AsyncEngine) -> 
             assert len(rows) == 1
 
     asyncio.run(_assert_session_row())
+
+
+# --- Forced password change for the bootstrap admin ---
+
+_NEW_PASSWORD = "a-brand-new-passphrase"
+
+
+def _forced_settings(migrated_engine: AsyncEngine) -> AdminAPISettings:
+    return _settings(dsn=_dsn(migrated_engine), admin_bootstrap_force_password_change=True)
+
+
+def _login(client: TestClient, password: str = _BOOTSTRAP_PASSWORD):  # type: ignore[no-untyped-def]
+    return client.post(
+        "/api/v1/auth/login", json={"username": _BOOTSTRAP_USERNAME, "password": password}
+    )
+
+
+def test_bootstrap_admin_is_flagged_and_blocked_from_other_routes_until_password_changes(
+    migrated_engine: AsyncEngine,
+) -> None:
+    with TestClient(create_app(_forced_settings(migrated_engine))) as client:
+        assert _login(client).json()["must_change_password"] is True
+        assert client.get("/api/v1/auth/session").json()["must_change_password"] is True
+
+        blocked = client.get("/api/v1/users")
+        assert blocked.status_code == 403
+        assert blocked.json()["detail"] == "password change required"
+
+
+def test_changing_password_unblocks_the_session_and_replaces_the_credential(
+    migrated_engine: AsyncEngine,
+) -> None:
+    with TestClient(create_app(_forced_settings(migrated_engine))) as client:
+        _login(client)
+        old_session = client.cookies[SESSION_COOKIE_NAME]
+        changed = client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": _BOOTSTRAP_PASSWORD, "new_password": _NEW_PASSWORD},
+            headers={CSRF_HEADER_NAME: client.cookies[CSRF_COOKIE_NAME]},
+        )
+        assert changed.status_code == 200
+        assert changed.json()["must_change_password"] is False
+
+        assert client.get("/api/v1/users").status_code == 200
+        # The pre-change session is revoked; only the reissued one works.
+        new_session = client.cookies[SESSION_COOKIE_NAME]
+        client.cookies.clear()
+        client.cookies.set(SESSION_COOKIE_NAME, old_session)
+        assert client.get("/api/v1/auth/session").status_code == 401
+        client.cookies.clear()
+        client.cookies.set(SESSION_COOKIE_NAME, new_session)
+        assert client.get("/api/v1/auth/session").status_code == 200
+
+        client.cookies.clear()
+        assert _login(client, _BOOTSTRAP_PASSWORD).status_code == 401
+        assert _login(client, _NEW_PASSWORD).json()["must_change_password"] is False
+
+
+def test_change_password_rejects_wrong_current_short_and_unchanged_passwords(
+    migrated_engine: AsyncEngine,
+) -> None:
+    with TestClient(create_app(_forced_settings(migrated_engine))) as client:
+        _login(client)
+        headers = {CSRF_HEADER_NAME: client.cookies[CSRF_COOKIE_NAME]}
+
+        def attempt(current: str, new: str) -> tuple[int, str]:
+            r = client.post(
+                "/api/v1/auth/change-password",
+                json={"current_password": current, "new_password": new},
+                headers=headers,
+            )
+            return r.status_code, r.json()["detail"]
+
+        assert attempt("not-the-password", _NEW_PASSWORD) == (400, "current password is incorrect")
+        assert attempt(_BOOTSTRAP_PASSWORD, "short")[0] == 422
+        assert attempt(_BOOTSTRAP_PASSWORD, _BOOTSTRAP_PASSWORD)[0] == 422
+        # Still blocked: none of the failed attempts cleared the flag.
+        assert client.get("/api/v1/users").status_code == 403

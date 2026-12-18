@@ -35,6 +35,7 @@ from apps.admin_api.dependencies import (
     AuthenticatedSession,
     RequireSessionDependency,
 )
+from apps.admin_api.input_types import Password, Username
 from apps.admin_api.session_issue import issue_session
 from iam.auth import SessionStore, UserRepository
 
@@ -55,8 +56,8 @@ _INVALID_CREDENTIALS_DETAIL = "invalid username or password"
 
 
 class _LoginRequest(BaseModel):
-    username: str
-    password: str = Field(repr=False)
+    username: Username
+    password: Password = Field(repr=False)
 
 
 class _SessionInfoResponse(BaseModel):
@@ -66,6 +67,12 @@ class _SessionInfoResponse(BaseModel):
 
     username: str
     role: str
+    must_change_password: bool = False
+
+
+class _ChangePasswordRequest(BaseModel):
+    current_password: Password = Field(repr=False)
+    new_password: Password = Field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -81,6 +88,7 @@ class _AuthDeps:
     password_hasher: Argon2PasswordHasher
     csrf_secret: bytes
     session_cookie_secure: bool
+    min_password_length: int
 
 
 async def _reject_invalid_credentials(
@@ -118,7 +126,7 @@ async def _login(
         raise HTTPException(status_code=429, detail="too many login attempts")
 
     user = await deps.user_repository.get_by_username(username=payload.username)
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or user.password_hash is None:
         # US-A1: a dummy, constant-cost Argon2
         # verification against a fixed placeholder hash — closes the
         # username-enumeration timing side channel a bare
@@ -147,6 +155,50 @@ async def _login(
         actor_user_id=user.id, action="login_succeeded", metadata={"username": user.username}
     )
     logger.info("login succeeded", extra={"username": user.username})
+    return _SessionInfoResponse(
+        username=user.username, role=user.role, must_change_password=user.must_change_password
+    )
+
+
+async def _change_password(
+    deps: _AuthDeps,
+    payload: _ChangePasswordRequest,
+    response: Response,
+    authenticated: AuthenticatedSession,
+) -> _SessionInfoResponse:
+    user = authenticated.user
+    # 400, not 401: the frontend treats any 401 as an expired session. A password-less
+    # (SSO-only) user has no current password to match.
+    if user.password_hash is None or not await asyncio.to_thread(
+        deps.password_hasher.verify,
+        password_hash=user.password_hash,
+        password=payload.current_password,
+    ):
+        raise HTTPException(status_code=400, detail="current password is incorrect")
+    if len(payload.new_password) < deps.min_password_length:
+        raise HTTPException(
+            status_code=422,
+            detail=f"password must be at least {deps.min_password_length} characters",
+        )
+    if payload.new_password == payload.current_password:
+        raise HTTPException(status_code=422, detail="new password must differ from the current one")
+
+    new_hash = await asyncio.to_thread(deps.password_hasher.hash, payload.new_password)
+    await deps.user_repository.set_password(user_id=user.id, password_hash=new_hash)
+    # Drop every session (this one and any other holder of the old password), then reissue.
+    await deps.session_store.revoke_all_for_user(user_id=user.id)
+    await issue_session(
+        response,
+        user_id=user.id,
+        session_store=deps.session_store,
+        csrf_secret=deps.csrf_secret,
+        secure=deps.session_cookie_secure,
+        now=datetime.now(UTC),
+    )
+    await deps.audit_log_repository.record(
+        actor_user_id=user.id, action="password_changed", metadata={"username": user.username}
+    )
+    logger.info("password changed", extra={"username": user.username})
     return _SessionInfoResponse(username=user.username, role=user.role)
 
 
@@ -179,6 +231,7 @@ def create_auth_router(
     password_hasher: Argon2PasswordHasher,
     csrf_secret: bytes,
     session_cookie_secure: bool,
+    min_password_length: int,
     require_session: RequireSessionDependency,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/auth")
@@ -190,6 +243,7 @@ def create_auth_router(
         password_hasher=password_hasher,
         csrf_secret=csrf_secret,
         session_cookie_secure=session_cookie_secure,
+        min_password_length=min_password_length,
     )
 
     @router.post("/login")
@@ -203,12 +257,22 @@ def create_auth_router(
     ) -> dict[str, bool]:
         return await _logout(deps, response, authenticated)
 
+    @router.post("/change-password")
+    async def change_password(
+        payload: _ChangePasswordRequest,
+        response: Response,
+        authenticated: AuthenticatedSession = Depends(require_session),
+    ) -> _SessionInfoResponse:
+        return await _change_password(deps, payload, response, authenticated)
+
     @router.get("/session")
     async def get_session(
         authenticated: AuthenticatedSession = Depends(require_session),
     ) -> _SessionInfoResponse:
         return _SessionInfoResponse(
-            username=authenticated.user.username, role=authenticated.user.role
+            username=authenticated.user.username,
+            role=authenticated.user.role,
+            must_change_password=authenticated.user.must_change_password,
         )
 
     return router

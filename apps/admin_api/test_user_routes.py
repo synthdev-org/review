@@ -100,7 +100,11 @@ def test_admin_creates_a_user_with_a_role(migrated_engine: AsyncEngine) -> None:
             json={"username": "new-viewer", "password": "a-strong-enough-password"},
         )
         assert login_response.status_code == 200
-        assert login_response.json() == {"username": "new-viewer", "role": "viewer"}
+        assert login_response.json() == {
+            "username": "new-viewer",
+            "role": "viewer",
+            "must_change_password": False,
+        }
 
 
 def test_list_users_includes_bootstrap_admin_and_newly_created_user(
@@ -361,3 +365,45 @@ def test_user_creation_and_deactivation_are_recorded_in_the_audit_log(
             assert set(actions) == {"user_created", "user_deactivated"}
 
     asyncio.run(_assert_actions_logged())
+
+
+@pytest.mark.parametrize("username", ["   ", "a" * 300, "bh\u0000c", "bh\u202etxt", "bh\u200b"])
+def test_create_user_rejects_bad_usernames_with_422(
+    migrated_engine: AsyncEngine, username: str
+) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf_token = _login_as_bootstrap_admin(client)
+
+        response = client.post(
+            "/api/v1/users",
+            json={"username": username, "password": "correct-horse-battery-1", "role": "viewer"},
+            headers={CSRF_HEADER_NAME: csrf_token},
+        )
+
+    assert response.status_code == 422
+
+
+def test_create_user_trims_username_and_login_with_bad_input_is_not_500(
+    migrated_engine: AsyncEngine,
+) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf_token = _login_as_bootstrap_admin(client)
+        created = client.post(
+            "/api/v1/users",
+            json={
+                "username": "  trimmed  ",
+                "password": "correct-horse-battery-1",
+                "role": "viewer",
+            },
+            headers={CSRF_HEADER_NAME: csrf_token},
+        )
+        assert created.json()["username"] == "trimmed"
+
+        for raw in (
+            b'{"username":"a\\ud800","password":"x"}',
+            b'{"username":"' + b"a" * 1000 + b'","password":"x"}',
+        ):
+            login = client.post(
+                "/api/v1/auth/login", content=raw, headers={"content-type": "application/json"}
+            )
+            assert login.status_code == 422

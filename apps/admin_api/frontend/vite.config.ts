@@ -3,13 +3,12 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-// apps/admin_api/frontend's Vite config. `base: "./"` (relative, not "/") since
-// apps/admin_api/main.py serves the built `dist/` from a StaticFiles
-// mount, not necessarily at the domain root once an Ingress adds a
-// path prefix — a relative base keeps the built `index.html`'s own
-// asset references correct regardless of mount path.
+// apps/admin_api/frontend's Vite config. `base: "/"` (absolute) so assets still resolve on
+// deep or trailing-slash routes like /users/ (a relative base resolved them
+// under /users/ and the SPA fallback answered with HTML). Assumes the UI is
+// served at the domain root.
 export default defineConfig({
-  base: "./",
+  base: "/",
   plugins: [react(), tailwindcss()],
   build: {
     outDir: "dist",

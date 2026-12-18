@@ -33,6 +33,12 @@ describe("LoginScreen", () => {
     vi.mocked(endpoints.getOidcConfig).mockResolvedValue({ enabled: false });
   });
 
+  it("tells a first-time user where the bootstrap credentials are", () => {
+    mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
+    renderLogin();
+    expect(screen.getByText(/bootstrap username and password/i)).toBeInTheDocument();
+  });
+
   it("shows the SSO link only when the server reports OIDC enabled", async () => {
     mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
     vi.mocked(endpoints.getOidcConfig).mockResolvedValue({ enabled: true });
@@ -55,7 +61,14 @@ describe("LoginScreen", () => {
     mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
     renderLogin("/login?error=sso_failed");
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/single sign-on failed/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/sign-in didn.t complete/i);
+  });
+
+  it("tells an uninvited person to ask an admin", async () => {
+    mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
+    renderLogin("/login?error=not_invited");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/not invited yet/i);
   });
 
   it("shows a submitting (loading) state while the login request is in flight", async () => {
@@ -73,8 +86,29 @@ describe("LoginScreen", () => {
     fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "hunter2hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
 
-    expect(await screen.findByRole("button", { name: /signing in/i })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: /signing in/i })).toHaveAttribute("aria-disabled", "true");
     resolveLogin();
+  });
+
+  it("keeps focus on the form and moves it to the error after a failed login", async () => {
+    mockUseAuth.mockReturnValue({
+      status: "unauthenticated",
+      login: vi.fn().mockRejectedValue(new ApiError(401, "invalid username or password")),
+    });
+    renderLogin();
+    const password = screen.getByLabelText(/password/i);
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
+    fireEvent.change(password, { target: { value: "wrong-password" } });
+    password.focus();
+    fireEvent.submit(password.closest("form")!);
+    const alert = await screen.findByRole("alert");
+    await waitFor(() => expect(alert).toHaveFocus());
+  });
+
+  it("explains an expired session", () => {
+    mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn(), sessionExpired: true });
+    renderLogin();
+    expect(screen.getByText(/your session expired/i)).toBeInTheDocument();
   });
 
   it("shows a distinct error state on invalid credentials, with no username-existence detail", async () => {

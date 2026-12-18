@@ -1,6 +1,6 @@
 import type { JSX } from "react";
 import type { FormEvent } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Navigate, useLocation, useSearchParams } from "react-router-dom";
 
 import { ApiError } from "../api/client";
@@ -13,7 +13,8 @@ import { useAuth } from "../auth/AuthContext";
 // screen just needs to not add its own leak, e.g. by phrasing the error
 // message differently for the two cases, which it doesn't).
 export function LoginScreen(): JSX.Element {
-  const { status, login } = useAuth();
+  const { status, login, sessionExpired } = useAuth();
+  const errorRef = useRef<HTMLParagraphElement>(null);
   const location = useLocation();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -31,13 +32,25 @@ export function LoginScreen(): JSX.Element {
       .catch(() => { setSsoEnabled(false); });
   }, []);
 
+  // Move focus to the error so keyboard/screen-reader users land on it.
+  useEffect(() => {
+    if (submitState.kind === "error") errorRef.current?.focus();
+  }, [submitState]);
+
   if (status === "authenticated") {
     const from = (location.state as { from?: { pathname: string } } | null)?.from;
     return <Navigate to={from?.pathname ?? "/dashboard"} replace />;
   }
 
+  const ssoErrorMessage = new Map([
+    ["sso_failed", "Sign-in didn\u2019t complete. Try again or contact an admin."],
+    ["not_invited", "You are not invited yet. Ask an admin to invite your email address."],
+  ]).get(searchParams.get("error") ?? "");
+  const submitting = submitState.kind === "submitting";
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
+    if (submitting) return;
     setSubmitState({ kind: "submitting" });
     try {
       await login(username, password);
@@ -52,8 +65,6 @@ export function LoginScreen(): JSX.Element {
     }
   }
 
-  const submitting = submitState.kind === "submitting";
-
   return (
     <div className="flex min-h-screen items-center justify-center p-4">
       <form
@@ -61,7 +72,7 @@ export function LoginScreen(): JSX.Element {
         onSubmit={(event) => void handleSubmit(event)}
         aria-describedby="login-error"
       >
-        <h1>review Admin</h1>
+        <h1 className="text-center">review</h1>
         <div className="mb-3 flex max-w-sm flex-col gap-1">
           <label htmlFor="username">Username</label>
           <input className="ds-input"
@@ -72,7 +83,7 @@ export function LoginScreen(): JSX.Element {
             required
             value={username}
             onChange={(event) => { setUsername(event.target.value); }}
-            disabled={submitting}
+            readOnly={submitting}
           />
         </div>
         <div className="mb-3 flex max-w-sm flex-col gap-1">
@@ -85,20 +96,28 @@ export function LoginScreen(): JSX.Element {
             required
             value={password}
             onChange={(event) => { setPassword(event.target.value); }}
-            disabled={submitting}
+            readOnly={submitting}
           />
         </div>
-        {searchParams.get("error") === "sso_failed" && submitState.kind !== "error" && (
+        <p className="text-sm text-muted">
+          First time here? Use the bootstrap username and password from your <code>.env</code> file.
+        </p>
+        {ssoErrorMessage && submitState.kind !== "error" && (
           <p id="login-error" role="alert" className="font-semibold text-danger">
-            Single sign-on failed. Contact an administrator if you should have access.
+            {ssoErrorMessage}
+          </p>
+        )}
+        {sessionExpired && submitState.kind !== "error" && (
+          <p role="status" className="font-semibold text-danger">
+            Your session expired. Sign in again to continue.
           </p>
         )}
         {submitState.kind === "error" && (
-          <p id="login-error" role="alert" className="font-semibold text-danger">
+          <p id="login-error" ref={errorRef} tabIndex={-1} role="alert" className="font-semibold text-danger">
             {submitState.message}
           </p>
         )}
-        <button className="ds-button" data-intent="primary" type="submit" disabled={submitting}>
+        <button className="ds-button" data-intent="primary" type="submit" aria-disabled={submitting}>
           {submitting ? "Signing in…" : "Sign in"}
         </button>
         {ssoEnabled && (

@@ -44,13 +44,15 @@ import logging
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from adapter.auth.argon2_hasher import Argon2PasswordHasher
 from adapter.storage.iam import PostgresAuditLogRepository
 from apps.admin_api.dependencies import AuthenticatedSession, RequireAdminRoleDependency
+from apps.admin_api.input_types import Password, Username
 from iam.auth import SessionStore, UsernameAlreadyExistsError, UserRepository
 from iam.models import Role, User
+from iam.sso import InvalidEmailError, normalize_email
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +62,8 @@ class _CreateUserRequest(BaseModel):
     Given/When/Then: "a username, initial password, and a role".
     """
 
-    username: str
-    password: str = Field(repr=False)
+    username: Username
+    password: Password = Field(repr=False)
     role: Role
 
 
@@ -75,6 +77,7 @@ class _UserResponse(BaseModel):
 
     id: str
     username: str
+    email: str | None = None
     role: Role
     is_active: bool
     created_at: datetime
@@ -85,11 +88,26 @@ class _UserResponse(BaseModel):
         return cls(
             id=user.id,
             username=user.username,
+            email=user.email,
             role=user.role,
             is_active=user.is_active,
             created_at=user.created_at,
             updated_at=user.updated_at,
         )
+
+
+class _SetEmailRequest(BaseModel):
+    email: str | None
+
+    @field_validator("email")
+    @classmethod
+    def _normalise(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_email(value)
+        except InvalidEmailError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class _ListUsersResponse(BaseModel):
@@ -219,5 +237,26 @@ def create_user_router(
             session_store=session_store,
             audit_log_repository=audit_log_repository,
         )
+
+    @router.patch("/{user_id}/email")
+    async def set_user_email(
+        user_id: str,
+        payload: _SetEmailRequest,
+        authenticated: AuthenticatedSession = Depends(require_admin_role),
+    ) -> _UserResponse:
+        try:
+            user = await user_repository.set_email(user_id=user_id, email=payload.email)
+        except UsernameAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail="email already in use") from exc
+        if user is None:
+            raise HTTPException(status_code=404, detail=f"user {user_id!r} not found")
+        await audit_log_repository.record(
+            actor_user_id=authenticated.user.id,
+            action="user_email_changed",
+            resource_type="admin_user",
+            resource_id=user.id,
+            metadata={"username": user.username, "email": user.email},
+        )
+        return _UserResponse.from_domain(user)
 
     return router

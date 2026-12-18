@@ -900,3 +900,17 @@ def test_config_write_total_counts_ok_and_rejected_writes_by_registry_key(
         ("memory_suppression_enabled", "validation_rejected"): 1,
         ("unknown", "validation_rejected"): 1,
     }
+
+
+def test_write_to_unknown_org_is_422_without_driver_text(migrated_engine: AsyncEngine) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf_token = _login_and_csrf(client)
+
+        response = client.put(
+            "/api/v1/config/org%3A00000000-0000-0000-0000-000000000000/memory_suppression_enabled",
+            json={"value": {"enabled": False}},
+            headers={CSRF_HEADER_NAME: csrf_token},
+        )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "unknown org, repo or team"}

@@ -28,7 +28,7 @@ export function Notice({
       role={notice.kind === "error" ? "alert" : "status"}
       data-testid="notice"
     >
-      <span>{notice.message}</span>
+      <span className="min-w-0 [overflow-wrap:anywhere]">{notice.message}</span>
       <button
         type="button"
         className="ds-button text-lg text-inherit"

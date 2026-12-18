@@ -63,6 +63,10 @@ class SettingStoreError(Exception):
         self.detail = detail
 
 
+class SettingReferenceError(SettingStoreError):
+    """A write referenced an org/repo/team that does not exist (FK violation)."""
+
+
 class SettingValidationError(Exception):
     """Raised when a write names a setting ``key`` outside the closed
     registry below, or submits a ``value`` that fails that key's own
@@ -101,17 +105,25 @@ class ScopeDescriptorError(Exception):
 # phase wires up register their own pydantic model here, same shape.
 
 
+# Strict + no unknown fields: "yes" is not a bool and a typo'd field is an error, never dropped.
+_STRICT_SETTING_CONFIG = ConfigDict(strict=True, extra="forbid")
+
+
 class MemorySuppressionSetting(BaseModel):
     """Whether Memory-informed finding suppression is enabled at this
     scope — a plausible first real per-org/repo/team toggle, modeled here
     as this registry's first entry.
     """
 
+    model_config = _STRICT_SETTING_CONFIG
+
     enabled: bool
 
 
 class FindingsSeverityThresholdSetting(BaseModel):
     """The minimum finding severity this scope wants surfaced."""
+
+    model_config = _STRICT_SETTING_CONFIG
 
     threshold: Literal["low", "medium", "high", "critical"]
 
@@ -123,6 +135,8 @@ class FindingsShowNitsSetting(BaseModel):
     """Whether this org wants nit-tier findings listed (collapsed) in its
     reviews. Absent means false: nits are not posted at all.
     """
+
+    model_config = _STRICT_SETTING_CONFIG
 
     enabled: bool
 
@@ -154,7 +168,7 @@ class ProductKnowledgeProviderSetting(BaseModel):
     bootstrap credential.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = _STRICT_SETTING_CONFIG
 
     enabled: bool
     display_name: str = Field(pattern=r"^[A-Za-z0-9 ._()-]{1,40}$")
@@ -182,7 +196,7 @@ class ClassifierProviderSetting(BaseModel):
     the egress disclosure; the API refuses ``enabled: true`` without it.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = _STRICT_SETTING_CONFIG
 
     enabled: bool
     backend: Literal["typesafe"]

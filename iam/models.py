@@ -39,18 +39,22 @@ class User(BaseModel):
 
     id: str
     username: str
-    # An already-computed Argon2id hash (adapter/auth/argon2_hasher.py),
+    # ``None`` for a user who only signs in by SSO; login treats it like an unknown user.
+    # Otherwise an already-computed Argon2id hash (adapter/auth/argon2_hasher.py),
     # never a plaintext password — included here (unlike a typical
     # API-facing response model) because apps/admin_api/auth_routes.py's
     # login route genuinely needs it to call
     # Argon2PasswordHasher.verify(); every HTTP-facing response model
     # defined here (_SessionInfoResponse) excludes it explicitly, so this
     # field never round-trips into an API response.
-    password_hash: str
+    password_hash: str | None
     role: Role
     is_active: bool
     created_at: datetime
     updated_at: datetime
+    must_change_password: bool = False
+    # Lowercased; unique case-insensitively. The key an SSO sign-in links an existing user by.
+    email: str | None = None
 
 
 class Session(BaseModel):

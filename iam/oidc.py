@@ -13,28 +13,43 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
-from typing import Protocol
+from typing import Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
+
+OIDCFailureKind = Literal[
+    "idp_unavailable", "token_exchange_failed", "invalid_signature", "nonce_mismatch"
+]
+"""The callback failure causes that become ``review.auth.oidc_login_total`` outcomes."""
 
 
 class OIDCError(Exception):
     """Any failure to complete an OIDC login: unreachable provider, bad
     discovery document, token exchange refused, or an ID token that fails
     validation. The message is for logs only; callers never show it to the
-    browser.
+    browser. ``kind`` is the closed cause the callback records as a metric
+    outcome and audit reason.
     """
+
+    kind: OIDCFailureKind = "token_exchange_failed"
+
+    def __init__(self, message: str = "", *, kind: OIDCFailureKind | None = None) -> None:
+        super().__init__(message)
+        if kind is not None:
+            self.kind = kind
 
 
 class OIDCIdentity(BaseModel):
     """The validated result of a login: the provider's stable subject id and
-    the value of the configured username claim.
+    the email claim with whether the provider verified it. The username claim
+    is deliberately not part of an identity (spec-admin-sso.md, US-S7).
     """
 
     model_config = ConfigDict(frozen=True)
 
     subject: str
-    username: str
+    email: str
+    email_verified: StrictBool
 
 
 class OIDCLoginRequest(BaseModel):

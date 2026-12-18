@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 
 ## [Unreleased]
 
+### Added
+
+- The first admin, created from the bootstrap username and password in `.env`, must choose a new password at first sign-in. Until then the API rejects every other route. Set `REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_FORCE_PASSWORD_CHANGE=false` to turn this off.
+- The sign-in screen tells a first-time user where the bootstrap credentials are.
+- SSO is set up in the Admin UI (**SSO** page): issuer, client ID, client secret (encrypted in Postgres), scopes, allowed email domain and an on/off switch, with a **Test connection** check. See `docs/reference/sso.md`.
+- Admins can invite people by email with a role. A person with a verified email in the allowed domain can register as a Viewer. Admins can set a user's email so an existing local user links to SSO.
+- New operator settings: `REVIEW_ADMIN_API_OIDC_ENCRYPTION_KEY`, `REVIEW_ADMIN_API_PUBLIC_BASE_URL` and `REVIEW_ADMIN_API_OIDC_ALLOW_PRIVATE_NETWORK`. The Helm chart has the matching `adminApi.oidc.encryptionKey`, `publicBaseUrl` and `allowPrivateNetwork` values.
+
+### Changed
+
+- SSO sign-in is bound to the provider's account id and needs a verified email. It no longer matches the `preferred_username` claim to a local user name, and it no longer needs the user to exist first.
+
+### Removed
+
+- **Breaking:** the `REVIEW_ADMIN_API_OIDC_PROVIDER`, `_CLIENT_ID`, `_CLIENT_SECRET`, `_REDIRECT_URI`, `_ISSUER`, `_AUTHENTIK_BASE_URL`, `_AUTHENTIK_APP_SLUG`, `_SCOPES` and `_USERNAME_CLAIM` variables, and the Helm values `adminApi.oidc.provider`, `clientId`, `redirectUri`, `issuer`, `authentik.*`, `scopes`, `usernameClaim` and `clientSecret`. They are ignored (the Admin API logs a warning). SSO stops working after an upgrade until an admin enters the provider on the SSO page.
+
 ## [0.1.0] - 2026-12-16
 
 First release.

@@ -17,5 +17,7 @@ Each record explains one major decision and the reasons for it. Read the record 
 | 0012 | [A telemetry-recording failure is logged and the wrapped block continues, never re-raised](0012-telemetry-recording-failures-log-and-continue.md) | Accepted |
 | 0013 | [Product-knowledge MCP client — official `mcp` SDK in one adapter, operator-provisioned credentials with host binding, a network egress guard, and integer-major contract versioning](0013-product-knowledge-mcp-client-sdk-credentials-and-egress.md) | Proposed |
 | 0014 | [A "Classifier" call type behind a swappable Protocol, opt-in per org, with TypeSafe (Jev) as the first backend](0014-classifier-call-type-swappable-backend-typesafe-first.md) | Accepted |
+| 0015 | [The OIDC client secret is stored encrypted in Postgres, an exception to ADR-0013's credential rule](0015-oidc-client-secret-encrypted-in-postgres.md) | Accepted |
+| 0016 | [The egress guard gains a multi-origin mode so OIDC can reach its issuer, token and JWKS hosts](0016-multi-origin-egress-for-oidc.md) | Accepted |
 
 ADR numbers are permanent identifiers. Number 0008 is intentionally unused because that proposal was withdrawn before it was used.

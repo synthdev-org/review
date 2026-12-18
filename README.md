@@ -174,50 +174,32 @@ There are two roles. An admin can change anything. A viewer can read everything 
 
 ### Local sign-in
 
-Local sign-in always works. It needs no license and no outside service. On first start, review creates one admin user from the bootstrap username and password in `.env`. After that, an admin creates other users in the Admin UI. Login attempts are rate limited for each username.
+Local sign-in always works. It needs no license and no outside service. On first start, review creates one admin user from the bootstrap username and password in `.env`. The bootstrap admin must choose a new password at first sign-in. After that, an admin creates other users in the Admin UI. Login attempts are rate limited for each username.
 
-### OIDC sign-in
+### SSO sign-in
 
-You can add single sign-on with any OpenID Connect provider. OIDC is an extra way to sign in. It does not replace local sign-in. OIDC is off by default.
+You can add single sign-on with any OpenID Connect provider. SSO is an extra way to sign in. It does not replace local sign-in. SSO is off until an admin turns it on.
 
-review uses the authorization code flow with PKCE. It checks the `state`, the `nonce`, the token signature, the issuer, and the audience. It accepts only RS256 and ES256 signatures.
+You set up the provider in the Admin UI, on the **SSO** page. You do not need environment variables for the provider. You need three operator settings in `.env`:
 
-review does not create users at sign-in. An admin must first create a local user. The user name must equal the value of the `preferred_username` claim in the ID token. If no active local user matches, sign-in fails and the Admin UI shows a general error.
+```sh
+REVIEW_ADMIN_API_OIDC_ENCRYPTION_KEY=<output of: openssl rand -base64 32>
+REVIEW_ADMIN_API_PUBLIC_BASE_URL=https://<your-admin-host>
+# Only if your provider is on a private network:
+# REVIEW_ADMIN_API_OIDC_ALLOW_PRIVATE_NETWORK=true
+```
 
-Treat your identity provider as trusted for user names. A person who can set their `preferred_username` to the name of a local user can sign in as that user.
+Register `https://<your-admin-host>/api/v1/auth/oidc/callback` as the redirect URI at the provider, then enter the issuer, client ID and client secret on the SSO page. The client secret is stored encrypted and is never shown again.
 
-#### Authentik
+A person signs in by SSO only if an admin invited their email address, or their verified email is in the allowed domain (they then get the Viewer role). Existing local users link to SSO when an admin sets their email. review accepts only emails that the provider marks as verified.
 
-1. In Authentik, create an OAuth2/OpenID provider and an application that uses it. Note the application slug.
-2. Set the redirect URI of the provider to `https://<your-admin-host>/api/v1/auth/oidc/callback`.
-3. In `.env`, set these values:
-
-   ```sh
-   REVIEW_ADMIN_API_OIDC_PROVIDER=authentik
-   REVIEW_ADMIN_API_OIDC_CLIENT_ID=<client id from Authentik>
-   REVIEW_ADMIN_API_OIDC_CLIENT_SECRET=<client secret from Authentik>
-   REVIEW_ADMIN_API_OIDC_REDIRECT_URI=https://<your-admin-host>/api/v1/auth/oidc/callback
-   REVIEW_ADMIN_API_OIDC_AUTHENTIK_BASE_URL=https://authentik.example.com
-   REVIEW_ADMIN_API_OIDC_AUTHENTIK_APP_SLUG=<application slug>
-   ```
-
-   For a public client that uses PKCE only, leave `REVIEW_ADMIN_API_OIDC_CLIENT_SECRET` unset.
-
-4. Restart the Admin API. The sign-in page now shows a "Sign in with SSO" link.
-
-review builds the issuer URL as `<base url>/application/o/<slug>/`.
-
-#### Other OIDC providers
-
-Set `REVIEW_ADMIN_API_OIDC_PROVIDER=generic` and set `REVIEW_ADMIN_API_OIDC_ISSUER` to the issuer URL. review reads the provider configuration from `<issuer>/.well-known/openid-configuration`. The client ID, client secret, and redirect URI settings are the same as for Authentik. Two more settings are optional: `REVIEW_ADMIN_API_OIDC_SCOPES` (default `openid profile email`) and `REVIEW_ADMIN_API_OIDC_USERNAME_CLAIM` (default `preferred_username`).
-
-To add a new provider type, write a class that follows the `OIDCProvider` protocol in [`iam/oidc.py`](iam/oidc.py). See [`adapter/auth/oidc.py`](adapter/auth/oidc.py) for the two existing classes. The decision record is [`docs/adr/0010-oidc-admin-sign-in-and-fixed-role-split.md`](docs/adr/0010-oidc-admin-sign-in-and-fixed-role-split.md).
+The old `REVIEW_ADMIN_API_OIDC_PROVIDER`, `_CLIENT_ID`, `_CLIENT_SECRET`, `_REDIRECT_URI`, `_ISSUER` and `_AUTHENTIK_*` variables are ignored now. Remove them. See [`docs/reference/sso.md`](docs/reference/sso.md) for the full guide, and [`docs/specs/spec-admin-sso.md`](docs/specs/spec-admin-sso.md) and [`docs/adr/0015-oidc-client-secret-encrypted-in-postgres.md`](docs/adr/0015-oidc-client-secret-encrypted-in-postgres.md) for the design. To add a new provider type, write a class that follows the `OIDCProvider` protocol in [`iam/oidc.py`](iam/oidc.py).
 
 ## Production deployment
 
 Production runs on Kubernetes with the Helm chart in [`charts/review/`](charts/review/). The chart creates separate Deployments and Services for the Webhook API, the Worker, and the Admin API, and an Ingress that routes to the Webhook API and the Admin API.
 
-Set the secrets in the chart values, or point them at Kubernetes Secrets that you manage. Secret values include the database URL, the Admin API bootstrap credentials, the CSRF secret, and the OIDC client secret. Set `adminApi.oidc.*` to turn on OIDC.
+Set the secrets in the chart values, or point them at Kubernetes Secrets that you manage. Secret values include the database URL, the Admin API bootstrap credentials, the CSRF secret, and the SSO encryption key. Set `adminApi.oidc.encryptionKey` and `adminApi.oidc.publicBaseUrl` to allow SSO, then configure the provider in the Admin UI.
 
 Run the database migrations before you run `helm upgrade`. [`docs/reference/operations.md`](docs/reference/operations.md) explains how, and it also covers rate limits, credential rotation, and fixes for common start-up failures.
 

@@ -241,25 +241,27 @@ adminApi:
     existingSecret:
       name: ""
       key: ""
-  # Optional OIDC single sign-on (US-A24). `provider` is none | generic |
-  # authentik; local login always works. `redirectUri` must be the public
-  # URL of /api/v1/auth/oidc/callback. `clientSecret` may stay empty for a
-  # public (PKCE-only) client.
+  # Optional OIDC single sign-on. The identity provider itself (issuer, client
+  # ID, client secret, allowed email domain) is configured in the Admin UI
+  # (docs/reference/sso.md); the retired adminApi.oidc.provider/clientId/
+  # redirectUri/issuer/authentik/scopes/usernameClaim/clientSecret values no
+  # longer exist. Only the three operator settings below are chart config.
   oidc:
-    provider: none
-    clientId: ""
-    redirectUri: ""
-    issuer: ""
-    authentik:
-      baseUrl: ""
-      appSlug: ""
-    scopes: "openid profile email"
-    usernameClaim: preferred_username
-    clientSecret:
+    # Key that encrypts the client secret at rest: base64 of 32 random bytes,
+    # e.g. `openssl rand -base64 32`. Unset means SSO cannot be configured.
+    # Losing it means re-entering the client secret in the Admin UI.
+    encryptionKey:
       value: ""
       existingSecret:
         name: ""
         key: ""
+    # Public origin of the Admin UI, no path, e.g. https://review.example.com.
+    # The redirect URI to register with the IdP is this plus
+    # /api/v1/auth/oidc/callback.
+    publicBaseUrl: ""
+    # Let the OIDC guard reach an IdP on a private network (https still
+    # required). Instance-wide.
+    allowPrivateNetwork: false
 
 # Optional external product-knowledge provider. The provider itself
 # (endpoint, display name, credential reference) is day-two config set in

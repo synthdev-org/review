@@ -11,6 +11,7 @@ import type {
   BulkOperationResponse,
   ConfigTree,
   DeleteMemoryEntryResponse,
+  Invitation,
   ListMemoryEntriesResponse,
   ListUsersResponse,
   MemoryEntry,
@@ -19,6 +20,9 @@ import type {
   Role,
   SessionInfo,
   SettingRow,
+  SsoConfigInput,
+  SsoConfigView,
+  SsoTestResult,
   TestConnectionResult,
 } from "./types";
 
@@ -34,6 +38,13 @@ export function getOidcConfig(): Promise<{ enabled: boolean }> {
 
 export function logout(): Promise<{ logged_out: boolean }> {
   return apiRequest("/auth/logout", { method: "POST" });
+}
+
+export function changePassword(currentPassword: string, newPassword: string): Promise<SessionInfo> {
+  return apiRequest<SessionInfo>("/auth/change-password", {
+    method: "POST",
+    body: { current_password: currentPassword, new_password: newPassword },
+  });
 }
 
 export function getSession(): Promise<SessionInfo> {
@@ -55,6 +66,27 @@ export function deactivateUser(userId: string): Promise<AdminUser> {
   return apiRequest<AdminUser>(`/users/${encodeURIComponent(userId)}/deactivate`, {
     method: "PATCH",
   });
+}
+
+export function setUserEmail(userId: string, email: string | null): Promise<AdminUser> {
+  return apiRequest<AdminUser>(`/users/${encodeURIComponent(userId)}/email`, {
+    method: "PATCH",
+    body: { email },
+  });
+}
+
+// --- Invitations ---
+
+export function listInvitations(): Promise<Invitation[]> {
+  return apiRequest<Invitation[]>("/invitations");
+}
+
+export function createInvitation(email: string, role: Role): Promise<Invitation> {
+  return apiRequest<Invitation>("/invitations", { method: "POST", body: { email, role } });
+}
+
+export function revokeInvitation(invitationId: string): Promise<void> {
+  return apiRequest<void>(`/invitations/${encodeURIComponent(invitationId)}`, { method: "DELETE" });
 }
 
 // --- Memory entries ---
@@ -195,4 +227,18 @@ export function setModelRouting(
 
 export function getStats(): Promise<AdminStatsView> {
   return apiRequest<AdminStatsView>("/stats");
+}
+
+// --- Single sign-on (admin only) ---
+
+export function getSsoConfig(): Promise<SsoConfigView> {
+  return apiRequest<SsoConfigView>("/sso/config");
+}
+
+export function saveSsoConfig(body: SsoConfigInput): Promise<SsoConfigView> {
+  return apiRequest<SsoConfigView>("/sso/config", { method: "PUT", body });
+}
+
+export function testSsoConnection(issuer?: string): Promise<SsoTestResult> {
+  return apiRequest<SsoTestResult>("/sso/test", { method: "POST", ...(issuer ? { body: { issuer } } : {}) });
 }

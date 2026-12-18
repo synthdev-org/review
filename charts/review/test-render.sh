@@ -124,6 +124,11 @@ EXISTING_SECRET_OVERRIDES=(
     --set adminApi.bootstrapPassword.existingSecret.key=bootstrap-password
     --set adminApi.csrfSecret.existingSecret.name=review-admin-credentials
     --set adminApi.csrfSecret.existingSecret.key=csrf-secret
+    # SSO encryption key (Admin UI SSO, spec-admin-sso.md).
+    --set adminApi.oidc.encryptionKey.existingSecret.name=review-admin-credentials
+    --set adminApi.oidc.encryptionKey.existingSecret.key=oidc-encryption-key
+    --set adminApi.oidc.publicBaseUrl=https://review.example.com
+    --set adminApi.oidc.allowPrivateNetwork=true
 )
 EXISTING_OUT=$(helm template "$RELEASE" "$CHART_DIR" "${EXISTING_SECRET_OVERRIDES[@]}")
 
@@ -163,6 +168,16 @@ assert_contains "$EXISTING_OUT" $'name: review-admin-credentials\n              
     "REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_PASSWORD env references the given existingSecret name/key"
 assert_contains "$EXISTING_OUT" $'name: review-admin-credentials\n                  key: csrf-secret' \
     "REVIEW_ADMIN_API_ADMIN_CSRF_SECRET env references the given existingSecret name/key"
+assert_not_contains "$EXISTING_OUT" 'admin-oidc-encryption-key:' \
+    "admin-oidc-encryption-key is absent from this chart's own Secret when existingSecret is used"
+assert_contains "$EXISTING_OUT" $'name: review-admin-credentials\n                  key: oidc-encryption-key' \
+    "REVIEW_ADMIN_API_OIDC_ENCRYPTION_KEY env references the given existingSecret name/key"
+assert_contains "$EXISTING_OUT" 'REVIEW_ADMIN_API_PUBLIC_BASE_URL: "https://review.example.com"' \
+    "public base URL renders into the ConfigMap"
+assert_contains "$EXISTING_OUT" 'REVIEW_ADMIN_API_OIDC_ALLOW_PRIVATE_NETWORK: "true"' \
+    "private-network opt-in renders into the ConfigMap"
+assert_not_contains "$EXISTING_OUT" 'REVIEW_ADMIN_API_OIDC_CLIENT_ID' \
+    "retired REVIEW_ADMIN_API_OIDC_CLIENT_ID is no longer rendered"
 
 echo
 echo "=== 4. helm template (default values.yaml): Admin UI Deployment/Service (US-A20/US-A22) ==="

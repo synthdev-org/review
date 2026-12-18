@@ -11,6 +11,7 @@ wired in only at each entrypoint's own composition root —
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
@@ -22,6 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from adapter.storage.models import ModelRoutingConfig
 from adapter.storage.unit_of_work import run_in_session
 from llmgateway.routing import ModelRoutingConfigRow, ModelRoutingStoreError
+
+logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -63,7 +66,11 @@ class PostgresModelRoutingRepository:
         try:
             return await run_in_session(self._session_factory, None, fn)
         except SQLAlchemyError as exc:
-            raise ModelRoutingStoreError(operation=operation, detail=str(exc)) from exc
+            # Driver text names tables/columns/SQL; keep it in the log only.
+            logger.warning(
+                "model routing store failure", extra={"operation": operation}, exc_info=True
+            )
+            raise ModelRoutingStoreError(operation=operation, detail="database error") from exc
 
     async def get(self, *, org_id: str | None, stage: str) -> ModelRoutingConfigRow | None:
         """``llmgateway.routing.ModelRoutingConfigReader.get`` — the exact

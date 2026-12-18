@@ -1,20 +1,43 @@
 import type { JSX } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { useEffect } from "react";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
 import { AuthProvider } from "./auth/AuthContext";
 import { ProtectedRoute } from "./components/ProtectedRoute";
-import { ConfigScreen } from "./screens/Config";
+import { OrganizationsScreen, PlatformConfigScreen } from "./screens/Config";
 import { DashboardScreen } from "./screens/Dashboard";
 import { LoginScreen } from "./screens/Login";
 import { MemoryQueueScreen } from "./screens/MemoryQueue";
 import { ModelRoutingScreen } from "./screens/ModelRouting";
+import { SsoSettingsScreen } from "./screens/SsoSettings";
+import { UserInviteScreen } from "./screens/UserInvite";
+import { UserCreateScreen } from "./screens/UserCreate";
 import { UsersScreen } from "./screens/Users";
 
 // Primary flow per the PRD's UX & Design section: "login → dashboard
 // (stats + usage) → org/repo/team config → Memory review queue → model
 // routing," each reachable from Layout.tsx's persistent nav, no forced
 // linear wizard — every route below is independently reachable.
+const TITLES: Readonly<Record<string, string>> = {
+  "/login": "Sign in",
+  "/dashboard": "Dashboard",
+  "/memory": "Memory queue",
+  "/config/platform": "Platform settings",
+  "/config/organizations": "Organizations",
+  "/model-routing": "Model routing",
+  "/users": "Users",
+  "/users/new": "Add user",
+  "/users/invite": "Invite user",
+  "/sso": "Single sign-on",
+};
+
 export function App(): JSX.Element {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    const screen = new Map(Object.entries(TITLES)).get(pathname);
+    document.title = screen ? `${screen} - review Admin` : "review Admin";
+  }, [pathname]);
+
   return (
     <AuthProvider>
       <Routes>
@@ -35,11 +58,28 @@ export function App(): JSX.Element {
             </ProtectedRoute>
           }
         />
+        <Route path="/config" element={<Navigate to="/config/platform" replace />} />
         <Route
-          path="/config"
+          path="/config/platform"
           element={
             <ProtectedRoute>
-              <ConfigScreen />
+              <PlatformConfigScreen />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/config/organizations"
+          element={
+            <ProtectedRoute>
+              <OrganizationsScreen />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/config/organizations/:orgId"
+          element={
+            <ProtectedRoute>
+              <OrganizationsScreen />
             </ProtectedRoute>
           }
         />
@@ -56,6 +96,30 @@ export function App(): JSX.Element {
           element={
             <ProtectedRoute>
               <UsersScreen />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/users/new"
+          element={
+            <ProtectedRoute>
+              <UserCreateScreen />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/users/invite"
+          element={
+            <ProtectedRoute>
+              <UserInviteScreen />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/sso"
+          element={
+            <ProtectedRoute>
+              <SsoSettingsScreen />
             </ProtectedRoute>
           }
         />

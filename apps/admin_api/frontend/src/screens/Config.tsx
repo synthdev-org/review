@@ -1,4 +1,5 @@
-import type { JSX } from "react";
+import type { JSX, ReactNode } from "react";
+import { Link, useParams } from "react-router-dom";
 import { useCallback, useMemo, useState } from "react";
 
 import * as api from "../api/endpoints";
@@ -54,7 +55,7 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
   }
 
   return (
-    <div className="mb-4 flex max-w-sm flex-col gap-2 ds-card p-4">
+    <div className="mb-4 flex flex-col gap-2 ds-card p-4">
       <label htmlFor={`setting-key-${scope}`}>Setting</label>
       <select className="ds-select"
         id={`setting-key-${scope}`}
@@ -105,13 +106,33 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
   );
 }
 
+function titleCase(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// Known keys get a label and a badge; anything else shows raw key + JSON so nothing is hidden.
+function SettingValue({ settingKey, value }: { settingKey: string; value: Record<string, unknown> }): JSX.Element {
+  if (settingKey === "memory_suppression_enabled" && typeof value.enabled === "boolean") {
+    return <span className="ds-badge" data-intent={value.enabled ? "success" : "neutral"}>{value.enabled ? "On" : "Off"}</span>;
+  }
+  if (settingKey === "findings_severity_threshold" && typeof value.threshold === "string") {
+    return <span className="ds-badge" data-intent="neutral">{titleCase(value.threshold)}</span>;
+  }
+  return <code className="font-mono text-xs">{JSON.stringify(value)}</code>;
+}
+
+const SETTING_LABELS: Record<string, string> = {
+  memory_suppression_enabled: "Memory suppression",
+  findings_severity_threshold: "Severity threshold",
+};
+
 function ScopeCard({
   title,
   node,
   onSaved,
   support,
 }: {
-  title: string;
+  title?: string;
   node: ScopeSettings;
   onSaved: (scope: string, key: string) => void;
   support: ProductKnowledgeSupport;
@@ -119,31 +140,48 @@ function ScopeCard({
   const entries = Object.entries(node.settings);
   return (
     <div className="mb-4 ds-card p-4">
-      <h3>{title}</h3>
+      {title ? <h3>{title}</h3> : <h2>Current settings</h2>}
       {node.using_platform_defaults ? (
         <EmptyState title="Using platform defaults." />
       ) : entries.length === 0 ? (
         <EmptyState title="Nothing configured yet at this scope." />
       ) : (
-        <dl>
+        <dl className="flex max-w-3xl flex-col gap-3">
           {entries.map(([settingKey, value]) => (
-            <div key={settingKey}>
-              <dt>{settingKey}</dt>
-              <dd>{JSON.stringify(value)}</dd>
+            <div key={settingKey} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+              <dt>
+                {SETTING_LABELS[settingKey] ?? settingKey}
+                {SETTING_LABELS[settingKey] && <span className="block font-mono text-xs text-muted">{settingKey}</span>}
+              </dt>
+              <dd>
+                <SettingValue settingKey={settingKey} value={value} />
+                {node.effective?.[settingKey] && (
+                  <span className="ml-2 text-muted">from {node.effective[settingKey].source}</span>
+                )}
+              </dd>
             </div>
           ))}
         </dl>
       )}
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(20rem,100%),24rem))] items-start gap-3">
-      <SettingForm scope={node.scope} onSaved={onSaved} />
-      {/* Provider settings are team-scope-unsupported (tenancy.settings). */}
-      {!node.scope.startsWith("team:") && (
-        <ProductKnowledgePanel node={node} support={support} onSaved={onSaved} />
-      )}
-      {/* The classifier is org scope only (the API refuses every other scope). */}
-      {node.scope.startsWith("org:") && (
-        <ClassifierPanel node={node} support={support} onSaved={onSaved} />
-      )}
+      <div className="mt-4 flex max-w-3xl flex-col gap-6">
+        <div role="group" aria-labelledby={`change-${node.scope}`}>
+          {/* One level under the card's own heading (h2 "Current settings" or h3 title) */}
+          {title ? (
+            <h4 id={`change-${node.scope}`}>Change a setting</h4>
+          ) : (
+            <h3 id={`change-${node.scope}`}>Change a setting</h3>
+          )}
+          <p className="mb-2 text-muted">Saving applies the value at this scope and overrides what it inherits.</p>
+          <SettingForm scope={node.scope} onSaved={onSaved} />
+        </div>
+        {/* Provider settings are team-scope-unsupported (tenancy.settings). */}
+        {!node.scope.startsWith("team:") && (
+          <ProductKnowledgePanel node={node} support={support} onSaved={onSaved} />
+        )}
+        {/* The classifier is org scope only (the API refuses every other scope). */}
+        {node.scope.startsWith("org:") && (
+          <ClassifierPanel node={node} support={support} onSaved={onSaved} />
+        )}
       </div>
     </div>
   );
@@ -158,11 +196,11 @@ function scopeNamesOf(tree: ConfigTree | null): Record<string, string> {
   return names;
 }
 
-// US-A12, US-A13: org → repo → team configuration tree.
-export function ConfigScreen(): JSX.Element {
+// One fetch of the config tree plus the credential list (kept separate so a credentials
+// failure never blanks the forms), shared by both configuration pages.
+function useConfigData() {
   const fetcher = useCallback(() => api.getConfig(), []);
   const { state, reload } = useAsyncData(fetcher);
-  // Independent of the tree fetch so a credentials failure never blanks the forms.
   const credentialsFetcher = useCallback(() => api.getProductKnowledgeCredentials(), []);
   const { state: credentials, reload: reloadCredentials } = useAsyncData(credentialsFetcher);
   const { notice, showSuccess, dismiss } = useNotice();
@@ -181,53 +219,102 @@ export function ConfigScreen(): JSX.Element {
     reload();
   }
 
+  return { state, reload, notice, dismiss, support, handleSaved };
+}
+
+// US-A13: platform-wide settings and integrations.
+export function PlatformConfigScreen(): JSX.Element {
+  const { state, reload, notice, dismiss, support, handleSaved } = useConfigData();
+
   return (
     <div>
-      <h1>Org / repo / team configuration</h1>
+      <h1>Platform settings</h1>
       <Notice notice={notice} onDismiss={dismiss} />
 
       {state.status === "loading" && <LoadingState label="Loading configuration…" />}
       {state.status === "error" && <ErrorState message={state.message} onRetry={reload} />}
       {state.status === "success" && (
-        <>
-          <section aria-labelledby="platform-heading">
-            <h2 id="platform-heading">Platform</h2>
-            <ScopeCard
-              title="Platform-wide"
-              node={{
-                id: "platform",
-                name: "Platform",
-                scope: "platform",
-                settings: state.data.platform_settings,
-                using_platform_defaults: false,
-                effective: state.data.platform_effective,
-              }}
-              onSaved={handleSaved}
-              support={support}
-            />
-          </section>
+        <ScopeCard
+          node={{
+            id: "platform",
+            name: "Platform",
+            scope: "platform",
+            settings: state.data.platform_settings,
+            using_platform_defaults: false,
+            effective: state.data.platform_effective,
+          }}
+          onSaved={handleSaved}
+          support={support}
+        />
+      )}
+    </div>
+  );
+}
 
-          <section aria-labelledby="orgs-heading">
-            <h2 id="orgs-heading">Organizations</h2>
-            {state.data.orgs.length === 0 ? (
-              <EmptyState
-                title="No organizations connected yet."
-                description="Nothing to configure at the org/repo/team level until an org connects."
-              />
-            ) : (
-              state.data.orgs.map((org) => (
-                <div key={org.id} className="mb-6 border-l-3 border-primary pl-4">
-                  <ScopeCard title={`Org: ${org.name}`} node={org} onSaved={handleSaved} support={support} />
-                  {org.repos.map((repo) => (
-                    <ScopeCard key={repo.id} title={`Repo: ${repo.name}`} node={repo} onSaved={handleSaved} support={support} />
-                  ))}
-                  {org.teams.map((team) => (
-                    <ScopeCard key={team.id} title={`Team: ${team.name}`} node={team} onSaved={handleSaved} support={support} />
-                  ))}
-                </div>
-              ))
-            )}
-          </section>
+function ScopeSection({ heading, children }: { heading: string; children: ReactNode }): JSX.Element {
+  return (
+    <section aria-label={heading}>
+      <h2>{heading}</h2>
+      {children}
+    </section>
+  );
+}
+
+// US-A12, US-A13: org list, and one org's own settings with its repos and teams.
+export function OrganizationsScreen(): JSX.Element {
+  const { orgId } = useParams();
+  const { state, reload, notice, dismiss, support, handleSaved } = useConfigData();
+  const org = state.status === "success" ? state.data.orgs.find((o) => o.id === orgId) : undefined;
+
+  return (
+    <div>
+      <h1>{orgId ? (org ? org.name : "Organization") : "Organizations"}</h1>
+      <Notice notice={notice} onDismiss={dismiss} />
+
+      {state.status === "loading" && <LoadingState label="Loading configuration…" />}
+      {state.status === "error" && <ErrorState message={state.message} onRetry={reload} />}
+      {state.status === "success" && !orgId && (
+        state.data.orgs.length === 0 ? (
+          <EmptyState
+            title="No organizations connected yet."
+            description="An org appears here once the GitHub App is installed on it. See Connect a GitHub App in the README."
+          />
+        ) : (
+          <ul className="flex max-w-3xl flex-col gap-3">
+            {state.data.orgs.map((o) => (
+              <li key={o.id} className="ds-card p-4">
+                <Link to={`/config/organizations/${o.id}`} className="font-semibold">{o.name}</Link>
+                <p className="text-muted">
+                  {o.repos.length} {o.repos.length === 1 ? "repository" : "repositories"}, {o.teams.length}{" "}
+                  {o.teams.length === 1 ? "team" : "teams"}
+                  {o.using_platform_defaults && " · using platform defaults"}
+                </p>
+              </li>
+            ))}
+          </ul>
+        )
+      )}
+      {state.status === "success" && orgId && !org && (
+        <EmptyState title="Organization not found." description="It may have been disconnected." />
+      )}
+      {org && (
+        <>
+          <p><Link to="/config/organizations">← All organizations</Link></p>
+          <ScopeCard node={org} onSaved={handleSaved} support={support} />
+          {org.repos.length > 0 && (
+            <ScopeSection heading="Repositories">
+              {org.repos.map((repo) => (
+                <ScopeCard key={repo.id} title={repo.name} node={repo} onSaved={handleSaved} support={support} />
+              ))}
+            </ScopeSection>
+          )}
+          {org.teams.length > 0 && (
+            <ScopeSection heading="Teams">
+              {org.teams.map((team) => (
+                <ScopeCard key={team.id} title={team.name} node={team} onSaved={handleSaved} support={support} />
+              ))}
+            </ScopeSection>
+          )}
         </>
       )}
     </div>

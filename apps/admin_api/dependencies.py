@@ -71,6 +71,10 @@ def hash_session_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+PASSWORD_CHANGE_EXEMPT_PATHS = frozenset(
+    {"/api/v1/auth/session", "/api/v1/auth/change-password", "/api/v1/auth/logout"}
+)
+
 RequireSessionDependency = Callable[[Request], Awaitable["AuthenticatedSession"]]
 """Type alias for the callable ``build_require_session`` returns — named
 here so ``apps/admin_api/auth_routes.py`` and every later phase's route
@@ -165,6 +169,14 @@ def build_require_session(
             raise HTTPException(status_code=401, detail="not authenticated")
 
         _enforce_csrf(request, identity, csrf_secret)
+
+        # The bootstrap admin may only reach the password-change flow until they set a password.
+        if (
+            identity.user.must_change_password
+            and request.url.path not in PASSWORD_CHANGE_EXEMPT_PATHS
+        ):
+            _session_rejected_counter.add(1, {"reason": "password_change_required"})
+            raise HTTPException(status_code=403, detail="password change required")
 
         return AuthenticatedSession(session_id=identity.session.id, user=identity.user)
 

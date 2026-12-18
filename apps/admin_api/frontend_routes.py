@@ -55,10 +55,16 @@ def resolve_safe_static_path(dist_dir: Path, full_path: str) -> Path | None:
     URL before it's ever sent.
     """
     resolved_dist_dir = dist_dir.resolve()
-    candidate = (dist_dir / full_path).resolve()
-    is_within_dist_dir = candidate == resolved_dist_dir or resolved_dist_dir in candidate.parents
-    if is_within_dist_dir and candidate.is_file():
-        return candidate
+    try:
+        candidate = (dist_dir / full_path).resolve()
+        is_within_dist_dir = (
+            candidate == resolved_dist_dir or resolved_dist_dir in candidate.parents
+        )
+        if is_within_dist_dir and candidate.is_file():
+            return candidate
+    except ValueError:
+        # A NUL byte (or similar) in the path: not a file, never a 500.
+        return None
     return None
 
 
@@ -90,6 +96,11 @@ def create_frontend_router(dist_dir: Path) -> APIRouter | None:
         candidate = resolve_safe_static_path(dist_dir, full_path)
         if candidate is not None:
             return FileResponse(candidate)
+
+        # A missing asset (under assets/ or with a file extension) is a real
+        # 404, not the HTML shell, so a stale asset URL fails loudly.
+        if full_path.startswith("assets/") or "." in full_path.rsplit("/", 1)[-1]:
+            raise HTTPException(status_code=404, detail="not found")
 
         # Any other path (an SPA client-side route like `/dashboard`, an
         # unknown path, or a rejected traversal attempt) falls back to

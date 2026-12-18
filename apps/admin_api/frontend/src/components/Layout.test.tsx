@@ -30,6 +30,7 @@ describe("Layout", () => {
       </MemoryRouter>
     );
     expect(screen.getByRole("link", { name: /users/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /single sign-on/i })).toBeInTheDocument();
   });
 
   it("Viewer: hides the Users nav link entirely", () => {
@@ -47,6 +48,7 @@ describe("Layout", () => {
       </MemoryRouter>
     );
     expect(screen.queryByRole("link", { name: /users/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /single sign-on/i })).not.toBeInTheDocument();
     // Read-only screens remain reachable.
     expect(screen.getByRole("link", { name: /dashboard/i })).toBeInTheDocument();
   });

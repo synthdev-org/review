@@ -128,6 +128,7 @@ _embedding_failed_counter = meter.create_counter(
 # `findings/redact.py`'s `apply_redaction_ceiling`), not silently clamped
 # down to 200.
 _MAX_LIST_LIMIT = 200
+_MAX_LIST_OFFSET = 1_000_000
 _DEFAULT_LIST_LIMIT = 50
 
 
@@ -480,7 +481,7 @@ def _register_read_routes(
         team_id: str | None = None,
         status: MemoryStatus | None = None,
         limit: Annotated[int, Query(ge=1, le=_MAX_LIST_LIMIT)] = _DEFAULT_LIST_LIMIT,
-        offset: Annotated[int, Query(ge=0)] = 0,
+        offset: Annotated[int, Query(ge=0, le=_MAX_LIST_OFFSET)] = 0,
         authenticated: AuthenticatedSession = Depends(require_session),
     ) -> _ListMemoryEntriesResponse:
         _ = authenticated

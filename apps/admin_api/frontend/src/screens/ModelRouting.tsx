@@ -14,6 +14,8 @@ import { MODEL_ROUTING_STAGES } from "../api/types";
 // (org/platform/static default). The write form
 // is Admin-only (isAdmin gate) — a Viewer sees the table with no edit
 // controls at all.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function ModelRoutingScreen(): JSX.Element {
   const { isAdmin, handleSessionExpired } = useAuth();
   const [orgId, setOrgId] = useState("");
@@ -23,11 +25,18 @@ export function ModelRoutingScreen(): JSX.Element {
   const [saving, setSaving] = useState(false);
   const { notice, showSuccess, showError, dismiss } = useNotice();
 
-  const fetcher = useCallback(() => api.getModelRouting(orgId || undefined), [orgId]);
-  const { state, reload } = useAsyncData(fetcher, [orgId]);
+  const trimmedOrgId = orgId.trim();
+  const orgIdInvalid = trimmedOrgId !== "" && !UUID_RE.test(trimmedOrgId);
+  // An invalid id never reaches the API (it would silently fall back to defaults).
+  const fetcher = useCallback(
+    () => (orgIdInvalid ? new Promise<never>(() => undefined) : api.getModelRouting(trimmedOrgId || undefined)),
+    [trimmedOrgId, orgIdInvalid]
+  );
+  const { state, reload } = useAsyncData(fetcher, [trimmedOrgId, orgIdInvalid]);
 
   async function handleSubmit(): Promise<void> {
     setSaving(true);
+    dismiss();
     try {
       await api.setModelRouting(formStage, formModelName, formOrgId || null);
       showSuccess(`Updated ${formStage} routing.`);
@@ -57,12 +66,19 @@ export function ModelRoutingScreen(): JSX.Element {
           value={orgId}
           onChange={(event) => { setOrgId(event.target.value); }}
           placeholder="leave blank for platform-wide"
+          aria-invalid={orgIdInvalid}
+          aria-describedby={orgIdInvalid ? "routing-org-filter-error" : undefined}
         />
+        {orgIdInvalid && (
+          <p id="routing-org-filter-error" role="alert" className="w-full font-semibold text-danger">
+            Org id must be a UUID (for example 123e4567-e89b-12d3-a456-426614174000).
+          </p>
+        )}
       </div>
 
-      {state.status === "loading" && <LoadingState label="Loading model routing…" />}
-      {state.status === "error" && <ErrorState message={state.message} onRetry={reload} />}
-      {state.status === "success" && (
+      {!orgIdInvalid && state.status === "loading" && <LoadingState label="Loading model routing…" />}
+      {!orgIdInvalid && state.status === "error" && <ErrorState message={state.message} onRetry={reload} />}
+      {!orgIdInvalid && state.status === "success" && (
         <table>
           <caption className="sr-only">Effective model per review stage</caption>
           <thead>
