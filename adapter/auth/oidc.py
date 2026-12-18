@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -22,6 +23,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx2
 import jwt
+from opentelemetry import metrics
 
 from adapter.egress.transport import (
     EgressOutcome,
@@ -43,6 +45,15 @@ _JWKS_BODY_CAP = 1024 * 1024
 
 ConnectionStep = Literal["discovery", "jwks"]
 ConnectionReason = Literal["unreachable", "blocked", "malformed", "issuer_mismatch", "timeout"]
+
+# Closed sets only (no URL, host or issuer): the cause of an IdP failure that the callback's
+# `idp_unavailable` / `token_exchange_failed` outcomes flatten. `blocked` is the egress guard.
+_idp_request_duration = metrics.get_meter("review.auth").create_histogram(
+    "review.auth.oidc_idp_request_duration_seconds",
+    unit="s",
+    description="Outbound IdP request time by step (discovery, jwks, token) and result "
+    "(ok, timeout, unreachable, blocked, malformed, http_error).",
+)
 
 
 class OIDCConnectionError(OIDCError):
@@ -111,26 +122,40 @@ class GenericOIDCProvider:
         url: str,
         step: ConnectionStep,
     ) -> dict[str, Any]:
+        started = time.monotonic()
+        result = "ok"
         try:
-            response = await client.get(url, timeout=_TIMEOUT_SECONDS)
-        except httpx2.TimeoutException as err:
-            raise OIDCConnectionError(step, "timeout") from err
-        except httpx2.HTTPError as err:
-            outcome = transport.outcome
-            if outcome is EgressOutcome.BLOCKED_EGRESS:
-                raise OIDCConnectionError(step, "blocked") from err
-            if outcome in (EgressOutcome.OVERSIZED, EgressOutcome.MALFORMED):
+            try:
+                response = await client.get(url, timeout=_TIMEOUT_SECONDS)
+            except httpx2.TimeoutException as err:
+                result = "timeout"
+                raise OIDCConnectionError(step, "timeout") from err
+            except httpx2.HTTPError as err:
+                outcome = transport.outcome
+                if outcome is EgressOutcome.BLOCKED_EGRESS:
+                    result = "blocked"
+                    raise OIDCConnectionError(step, "blocked") from err
+                if outcome in (EgressOutcome.OVERSIZED, EgressOutcome.MALFORMED):
+                    result = "malformed"
+                    raise OIDCConnectionError(step, "malformed") from err
+                result = "unreachable"
+                raise OIDCConnectionError(step, "unreachable") from err
+            if response.status_code >= 400:
+                result = "http_error"
+                raise OIDCConnectionError(step, "unreachable")
+            try:
+                body = response.json()
+            except ValueError as err:
+                result = "malformed"
                 raise OIDCConnectionError(step, "malformed") from err
-            raise OIDCConnectionError(step, "unreachable") from err
-        if response.status_code >= 400:
-            raise OIDCConnectionError(step, "unreachable")
-        try:
-            body = response.json()
-        except ValueError as err:
-            raise OIDCConnectionError(step, "malformed") from err
-        if not isinstance(body, dict):
-            raise OIDCConnectionError(step, "malformed")
-        return body
+            if not isinstance(body, dict):
+                result = "malformed"
+                raise OIDCConnectionError(step, "malformed")
+            return body
+        finally:
+            _idp_request_duration.record(
+                time.monotonic() - started, {"step": step, "result": result}
+            )
 
     async def discover(self) -> dict[str, Any]:
         """Fetch and validate the discovery document (cached on this instance).
@@ -198,16 +223,36 @@ class GenericOIDCProvider:
             form["client_secret"] = self._client_secret
         async with self._session(cap=_SMALL_BODY_CAP, permit=(doc["token_endpoint"],)) as (
             client,
-            _,
+            transport,
         ):
+            started = time.monotonic()
+            result = "ok"
             try:
                 response = await client.post(
                     doc["token_endpoint"], data=form, timeout=_TIMEOUT_SECONDS
                 )
                 response.raise_for_status()
                 id_token = response.json().get("id_token")
-            except (httpx2.HTTPError, ValueError, AttributeError) as err:
+            except httpx2.TimeoutException as err:
+                result = "timeout"
                 raise OIDCError("token exchange failed", kind="token_exchange_failed") from err
+            except httpx2.HTTPStatusError as err:
+                result = "http_error"
+                raise OIDCError("token exchange failed", kind="token_exchange_failed") from err
+            except httpx2.HTTPError as err:
+                result = (
+                    "blocked"
+                    if transport.outcome is EgressOutcome.BLOCKED_EGRESS
+                    else "unreachable"
+                )
+                raise OIDCError("token exchange failed", kind="token_exchange_failed") from err
+            except (ValueError, AttributeError) as err:
+                result = "malformed"
+                raise OIDCError("token exchange failed", kind="token_exchange_failed") from err
+            finally:
+                _idp_request_duration.record(
+                    time.monotonic() - started, {"step": "token", "result": result}
+                )
         if not isinstance(id_token, str):
             raise OIDCError("token response had no id_token", kind="token_exchange_failed")
         claims = await self._verify(id_token)

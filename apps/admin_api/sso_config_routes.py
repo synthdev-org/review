@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from adapter.auth.oidc import OIDCConnectionError
 from adapter.storage.iam import PostgresAuditLogRepository
 from apps.admin_api.dependencies import AuthenticatedSession, RequireAdminRoleDependency
-from apps.admin_api.probe_rate_limit import SlidingWindow
+from apps.admin_api.probe_rate_limit import SlidingWindow, record_rate_limited
 from iam.oidc import OIDCError
 from iam.sso import (
     InvalidDomainError,
@@ -288,6 +288,7 @@ def create_sso_config_router(
     ) -> SsoTestResult:
         key = str(authenticated.user.id)
         if not test_window.has_room(key):
+            record_rate_limited("sso_test")
             response.headers["Retry-After"] = "60"
             raise HTTPException(status_code=429, detail="rate_limited")
         test_window.record(key)

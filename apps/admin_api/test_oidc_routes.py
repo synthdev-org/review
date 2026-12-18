@@ -13,7 +13,7 @@ from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from adapter.storage.models import AdminAuditLogRow
-from apps.admin_api import oidc_routes
+from apps.admin_api import oidc_provider_resolver, oidc_routes, probe_rate_limit
 from apps.admin_api.dependencies import CSRF_HEADER_NAME, SESSION_COOKIE_NAME
 from apps.admin_api.oidc_routes import OIDC_COOKIE_NAME
 from apps.admin_api.testing.oidc_harness import (
@@ -280,3 +280,69 @@ def test_local_login_is_unaffected_by_the_sso_configuration(
 
         response = client.post("/api/v1/auth/login", json={"username": ADMIN, "password": PASSWORD})
         assert response.status_code == 200
+
+
+def test_login_start_counts_redirects_and_idp_errors(
+    migrated_engine: AsyncEngine, sso_db: Db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = _Counter()
+    monkeypatch.setattr(oidc_routes, "_login_started_total", started)
+    sso_db.seed_config()
+    with open_app(migrated_engine, FakeOIDCProvider(identity())) as client:
+        assert client.get("/api/v1/auth/oidc/login", follow_redirects=False).status_code == 303
+    broken = FakeOIDCProvider(start_error=OIDCError("down", kind="idp_unavailable"))
+    with open_app(migrated_engine, broken) as client:
+        response = client.get("/api/v1/auth/oidc/login", follow_redirects=False)
+        assert response.headers["location"] == _FAILED
+    assert started.calls == [(1, {"result": "redirected"}), (1, {"result": "idp_error"})]
+
+
+def test_callback_429_is_counted_by_endpoint(
+    migrated_engine: AsyncEngine, sso_db: Db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limited = _Counter()
+    monkeypatch.setattr(probe_rate_limit, "_rate_limited_total", limited)
+    monkeypatch.setattr(oidc_routes, "CALLBACK_LIMIT_PER_MINUTE", 1)
+    sso_db.seed_config()
+    with open_app(migrated_engine, FakeOIDCProvider(identity())) as client:
+        statuses = []
+        for _ in range(2):
+            state = start(client)
+            statuses.append(
+                client.get(
+                    f"/api/v1/auth/oidc/callback?code=c&state={state}", follow_redirects=False
+                ).status_code
+            )
+    assert statuses == [303, 429]
+    assert limited.calls == [(1, {"endpoint": "oidc_callback"})]
+
+
+def test_callback_429_is_logged(
+    migrated_engine: AsyncEngine,
+    sso_db: Db,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(oidc_routes, "CALLBACK_LIMIT_PER_MINUTE", 1)
+    sso_db.seed_config()
+    with (
+        open_app(migrated_engine, FakeOIDCProvider(identity())) as client,
+        caplog.at_level("WARNING", logger="apps.admin_api.probe_rate_limit"),
+    ):
+        for _ in range(2):
+            state = start(client)
+            client.get(f"/api/v1/auth/oidc/callback?code=c&state={state}", follow_redirects=False)
+    assert [r.endpoint for r in caplog.records] == ["oidc_callback"]  # type: ignore[attr-defined]
+
+
+def test_unusable_saved_config_counts_through_the_real_login_route(
+    migrated_engine: AsyncEngine, sso_db: Db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unavailable = _Counter()
+    monkeypatch.setattr(oidc_provider_resolver, "_unavailable_total", unavailable)
+    sso_db.seed_config(issuer="http://idp.example.com/")
+    with open_app(migrated_engine, FakeOIDCProvider(identity())) as client:
+        client.get("/api/v1/auth/oidc/login", follow_redirects=False)
+        client.get("/api/v1/auth/oidc/login", follow_redirects=False)
+    assert unavailable.calls
+    assert {a["reason"] for _, a in unavailable.calls} == {"issuer_not_https"}

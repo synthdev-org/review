@@ -11,13 +11,23 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from opentelemetry import metrics
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 MAX_BODY_BYTES = 64 * 1024
+
+logger = logging.getLogger(__name__)
+_rejected_total = metrics.get_meter("review.admin").create_counter(
+    "review.admin.request_rejected_total",
+    description="Requests cut off by app-wide HTTP hardening, by reason (body_too_large). "
+    "A clean 413 leaves no other trace, and the Admin API has no HTTP server metrics.",
+)
 
 _SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (b"x-frame-options", b"DENY"),
@@ -83,7 +93,7 @@ class BodySizeLimitMiddleware:
                 await send(message)
             elif message["type"] == "http.response.start" and not response_started:
                 response_started = True
-                await _send_413(send)
+                await _send_413(scope, send)
 
         if not exceeded:
             try:
@@ -92,10 +102,14 @@ class BodySizeLimitMiddleware:
                 if not (exceeded and not response_started):
                     raise
         if exceeded and not response_started:
-            await _send_413(send)
+            await _send_413(scope, send)
 
 
-async def _send_413(send: Send) -> None:
+async def _send_413(scope: Scope, send: Send) -> None:
+    _rejected_total.add(1, {"reason": "body_too_large"})
+    logger.warning(
+        "request body too large", extra={"method": scope["method"], "path": scope["path"]}
+    )
     await send(
         {
             "type": "http.response.start",

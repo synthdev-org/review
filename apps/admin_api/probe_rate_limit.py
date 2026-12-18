@@ -14,12 +14,14 @@ spend the same budget. In-memory: the quota is per Admin API pod.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Final
+from typing import Final, Literal
 
 from fastapi import HTTPException, Response
+from opentelemetry import metrics
 
 from apps.admin_api.dependencies import AuthenticatedSession
 
@@ -28,10 +30,26 @@ __all__ = [
     "SESSION_LIMIT_PER_MINUTE",
     "ProbeRateLimiter",
     "SlidingWindow",
+    "record_rate_limited",
 ]
+
+logger = logging.getLogger(__name__)
+
+_rate_limited_total = metrics.get_meter("review.auth").create_counter(
+    "review.auth.rate_limited_total",
+    description="SSO requests refused with 429 by an in-memory window, by endpoint "
+    "(oidc_callback, sso_test). The callback window is one key per pod, so a flood locks "
+    "out every SSO user on that pod.",
+)
 
 SESSION_LIMIT_PER_MINUTE: Final = 6
 GLOBAL_LIMIT_PER_MINUTE: Final = 30
+
+
+def record_rate_limited(endpoint: Literal["oidc_callback", "sso_test"]) -> None:
+    """Count and log one 429 (these refusals leave no audit row)."""
+    _rate_limited_total.add(1, {"endpoint": endpoint})
+    logger.warning("request rate limited", extra={"endpoint": endpoint})
 
 
 class SlidingWindow:

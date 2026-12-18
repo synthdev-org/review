@@ -16,6 +16,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from adapter.auth import oidc as oidc_module
 from adapter.auth.oidc import GenericOIDCProvider, OIDCConnectionError
 from iam.oidc import OIDCError, new_login_request, pkce_challenge
 
@@ -400,3 +401,155 @@ async def test_discovery_failures_map_to_a_reason(response: httpx2.Response, rea
     with pytest.raises(OIDCConnectionError) as caught:
         await _provider(idp).discover()
     assert caught.value.reason == reason
+
+
+class _Histogram:
+    def __init__(self) -> None:
+        self.attributes: list[dict[str, str]] = []
+
+    def record(self, amount: float, attributes: dict[str, str]) -> None:
+        assert amount >= 0
+        self.attributes.append(attributes)
+
+
+@pytest.fixture
+def duration(monkeypatch: pytest.MonkeyPatch) -> _Histogram:
+    fake = _Histogram()
+    monkeypatch.setattr(oidc_module, "_idp_request_duration", fake)
+    return fake
+
+
+@pytest.mark.asyncio
+async def test_successful_login_records_each_idp_step_as_ok(duration: _Histogram) -> None:
+    idp = _Idp()
+    login = new_login_request()
+    _mock_idp(idp, id_token=_sign(_claims(login.nonce)))
+    await _provider(idp).complete_login(code="c", login=login, redirect_uri=_REDIRECT)
+    assert duration.attributes == [
+        {"step": "discovery", "result": "ok"},
+        {"step": "token", "result": "ok"},
+        {"step": "jwks", "result": "ok"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "result"),
+    [
+        (httpx2.Response(500), "http_error"),
+        (httpx2.Response(200, content=b"not json"), "malformed"),
+    ],
+)
+async def test_discovery_failure_result_is_recorded(
+    duration: _Histogram, response: httpx2.Response, result: str
+) -> None:
+    idp = _Idp()
+    idp.respond("GET", _ISSUER + ".well-known/openid-configuration", response)
+    with pytest.raises(OIDCConnectionError):
+        await _provider(idp).discover()
+    assert duration.attributes == [{"step": "discovery", "result": result}]
+
+
+@pytest.mark.asyncio
+async def test_token_refusal_is_recorded_as_http_error(duration: _Histogram) -> None:
+    idp = _Idp()
+    _mock_idp(idp, id_token=None)
+    with pytest.raises(OIDCError):
+        await _provider(idp).complete_login(
+            code="c", login=new_login_request(), redirect_uri=_REDIRECT
+        )
+    assert {"step": "token", "result": "http_error"} in duration.attributes
+
+
+@pytest.mark.asyncio
+async def test_guard_refusal_is_recorded_as_blocked(duration: _Histogram) -> None:
+    idp = _Idp()
+    _mock_idp(idp, id_token=None, jwks_uri="https://169.254.169.254/jwks")
+
+    async def private_dns(host: str, port: int) -> list[str]:
+        return ["10.0.0.5"]
+
+    with pytest.raises(OIDCConnectionError):
+        await _provider(idp, resolver=private_dns).discover()
+    assert duration.attributes == [{"step": "discovery", "result": "blocked"}]
+
+
+class _FailingIdp(_Idp):
+    """An `_Idp` whose ``method`` requests raise ``error`` instead of answering."""
+
+    def __init__(self, method: str, error: Exception) -> None:
+        super().__init__()
+        self._method = method
+        self._error = error
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == self._method:
+            raise self._error
+        return super().__call__(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "result"),
+    [(httpx2.ReadTimeout("slow"), "timeout"), (httpx2.ConnectError("down"), "unreachable")],
+)
+async def test_discovery_transport_failure_result_is_recorded(
+    duration: _Histogram, error: Exception, result: str
+) -> None:
+    with pytest.raises(OIDCConnectionError) as caught:
+        await _provider(_FailingIdp("GET", error)).discover()
+    assert caught.value.reason == result
+    assert duration.attributes == [{"step": "discovery", "result": result}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "result"),
+    [(httpx2.ReadTimeout("slow"), "timeout"), (httpx2.ConnectError("down"), "unreachable")],
+)
+async def test_token_transport_failure_is_recorded_and_still_a_token_exchange_failure(
+    duration: _Histogram, error: Exception, result: str
+) -> None:
+    idp = _FailingIdp("POST", error)
+    _mock_idp(idp, id_token=None)
+    with pytest.raises(OIDCError) as caught:
+        await _provider(idp).complete_login(
+            code="c", login=new_login_request(), redirect_uri=_REDIRECT
+        )
+    assert caught.value.kind == "token_exchange_failed"
+    assert duration.attributes[-1] == {"step": "token", "result": result}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"not json", b"[1, 2]"])
+async def test_malformed_token_body_is_recorded_and_still_a_token_exchange_failure(
+    duration: _Histogram, body: bytes
+) -> None:
+    idp = _Idp()
+    _mock_idp(idp, id_token=None)
+    idp.respond("POST", _TOKEN, httpx2.Response(200, content=body))
+    with pytest.raises(OIDCError) as caught:
+        await _provider(idp).complete_login(
+            code="c", login=new_login_request(), redirect_uri=_REDIRECT
+        )
+    assert caught.value.kind == "token_exchange_failed"
+    assert duration.attributes[-1] == {"step": "token", "result": "malformed"}
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_refused_by_the_guard_is_recorded_as_blocked(
+    duration: _Histogram,
+) -> None:
+    idp = _Idp()
+    other = "https://token.example.net/token"
+    _mock_idp(idp, id_token=None, token_endpoint=other)
+
+    async def dns(host: str, port: int) -> list[str]:
+        return ["10.0.0.5"] if host == "token.example.net" else ["93.184.216.34"]
+
+    with pytest.raises(OIDCError) as caught:
+        await _provider(idp, resolver=dns).complete_login(
+            code="c", login=new_login_request(), redirect_uri=_REDIRECT
+        )
+    assert caught.value.kind == "token_exchange_failed"
+    assert duration.attributes[-1] == {"step": "token", "result": "blocked"}

@@ -24,7 +24,7 @@ from fastapi.responses import RedirectResponse
 from opentelemetry import metrics
 
 from adapter.storage.iam import PostgresAuditLogRepository
-from apps.admin_api.probe_rate_limit import SlidingWindow
+from apps.admin_api.probe_rate_limit import SlidingWindow, record_rate_limited
 from apps.admin_api.session_issue import issue_session
 from iam.auth import SessionStore
 from iam.oidc import (
@@ -52,6 +52,11 @@ meter = metrics.get_meter("review.auth")
 _login_total = meter.create_counter(
     "review.auth.oidc_login_total",
     description="SSO callbacks by outcome (closed set; no user attributes).",
+)
+_login_started_total = meter.create_counter(
+    "review.auth.oidc_login_started_total",
+    description="SSO sign-ins started, by result (redirected, idp_error). Compare with "
+    "oidc_login_total to see sign-ins abandoned or lost between the redirect and the callback.",
 )
 
 OIDC_COOKIE_NAME = "review_admin_oidc"
@@ -94,7 +99,9 @@ async def _start_login(
         url = await provider.authorization_url(login=login, redirect_uri=redirect_uri)
     except OIDCError:
         logger.exception("oidc provider unreachable")
+        _login_started_total.add(1, {"result": "idp_error"})
         return RedirectResponse(_FAILURE_URL, status_code=303)
+    _login_started_total.add(1, {"result": "redirected"})
     response = RedirectResponse(url, status_code=303)
     # lax, so the browser still sends it on the top-level redirect back.
     response.set_cookie(
@@ -199,6 +206,7 @@ async def _finish_login(
     if login is None or not code or not state or not hmac.compare_digest(state, login.state):
         return await _refuse(deps, "state_invalid")
     if not window.has_room(_LIMIT_KEY):
+        record_rate_limited("oidc_callback")
         raise HTTPException(status_code=429, detail="rate_limited")
     window.record(_LIMIT_KEY)
     config = await deps.config_repository.get()

@@ -14,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
+from apps.admin_api import http_hardening
 from apps.admin_api.http_hardening import (
     MAX_BODY_BYTES,
     BodySizeLimitMiddleware,
@@ -110,3 +111,24 @@ def test_oversize_chunked_body_without_content_length_is_413() -> None:
         "/echo", content=chunks(), headers={"content-type": "application/json"}
     )
     assert response.status_code == 413
+
+
+def test_each_413_is_counted_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, dict[str, str]]] = []
+
+    class _Counter:
+        def add(self, amount: int, attributes: dict[str, str]) -> None:
+            calls.append((amount, attributes))
+
+    monkeypatch.setattr(http_hardening, "_rejected_total", _Counter())
+    assert _post(b"x" * (MAX_BODY_BYTES + 1)) == 413
+    assert _post(b"{}") == 422  # an accepted-size body is not counted
+    assert calls == [(1, {"reason": "body_too_large"})]
+
+
+def test_413_is_logged_as_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING", logger=http_hardening.logger.name):
+        assert _post(b"x" * (MAX_BODY_BYTES + 1)) == 413
+    assert [(r.levelname, vars(r)["method"], vars(r)["path"]) for r in caplog.records] == [
+        ("WARNING", "POST", "/echo")
+    ]

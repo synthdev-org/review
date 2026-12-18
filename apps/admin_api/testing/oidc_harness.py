@@ -39,12 +39,16 @@ class FakeOIDCProvider:
         self,
         identity: OIDCIdentity | None = None,
         error: OIDCError | None = None,
+        start_error: OIDCError | None = None,
     ) -> None:
         self.identity = identity
         self.error = error
+        self.start_error = start_error
         self.redirect_uris: list[str] = []
 
     async def authorization_url(self, *, login: OIDCLoginRequest, redirect_uri: str) -> str:
+        if self.start_error is not None:
+            raise self.start_error
         self.redirect_uris.append(redirect_uri)
         return f"https://idp.example.com/authorize?state={login.state}"
 

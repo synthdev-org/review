@@ -15,6 +15,7 @@ from datetime import datetime
 from urllib.parse import urlsplit
 
 import httpx2
+from opentelemetry import metrics
 
 from adapter.auth.oidc import GenericOIDCProvider
 from adapter.egress.transport import Resolver, system_resolver
@@ -24,6 +25,13 @@ from iam.sso import SecretCipher, SecretDecryptionError, SsoConfig, SsoConfigRep
 __all__ = ["OidcEgress", "OidcProviderResolver"]
 
 logger = logging.getLogger(__name__)
+
+_unavailable_total = metrics.get_meter("review.auth").create_counter(
+    "review.auth.sso_provider_unavailable_total",
+    description="Times a saved, enabled SSO configuration could not be turned into a provider "
+    "and SSO went off, by reason (error, issuer_not_https, key_missing, decrypt_failed). "
+    "Counted on every resolve, not once per save, so it stays above zero while SSO is down.",
+)
 
 
 @dataclass(frozen=True)
@@ -51,7 +59,7 @@ class OidcProviderResolver:
         self._egress = egress or OidcEgress()
         # Test seam: stands in for the built provider; the saved-config gates still apply.
         self._override = provider_override
-        self._cached: tuple[datetime, OIDCProvider | None] | None = None
+        self._cached: tuple[datetime, OIDCProvider | None, str | None] | None = None
 
     def build_provider(
         self,
@@ -86,35 +94,41 @@ class OidcProviderResolver:
             if config is None:
                 return None
             if self._cached is not None and self._cached[0] == config.updated_at:
-                return self._cached[1]
-            provider = self._build_from_config(config)
+                _, provider, failure = self._cached
+            else:
+                provider, failure = self._build_from_config(config)
+                self._cached = (config.updated_at, provider, failure)
         except Exception:  # fail closed on any storage/crypto fault, never block local login
             logger.exception("sso provider could not be resolved; SSO is off")
+            _unavailable_total.add(1, {"reason": "error"})
             return None
-        self._cached = (config.updated_at, provider)
+        if failure is not None:
+            _unavailable_total.add(1, {"reason": failure})
         return provider
 
-    def _build_from_config(self, config: SsoConfig) -> OIDCProvider | None:
+    def _build_from_config(self, config: SsoConfig) -> tuple[OIDCProvider | None, str | None]:
+        """The provider and, when a saved enabled config cannot be used, the closed reason."""
         if not config.enabled or not config.client_id:
-            return None
+            return None, None
         if urlsplit(config.issuer).scheme.lower() != "https":
             logger.warning("saved sso issuer is not https; SSO is off")
-            return None
+            return None, "issuer_not_https"
         secret: str | None = None
         if config.client_secret_ciphertext is not None:
             if self._cipher is None:
                 logger.warning("sso secret is stored but no encryption key is set; SSO is off")
-                return None
+                return None, "key_missing"
             try:
                 secret = self._cipher.decrypt(config.client_secret_ciphertext)
             except SecretDecryptionError:
                 logger.warning("sso secret could not be decrypted; SSO is off")
-                return None
+                return None, "decrypt_failed"
         if self._override is not None:
-            return self._override
-        return self.build_provider(
+            return self._override, None
+        provider = self.build_provider(
             issuer=config.issuer,
             client_id=config.client_id,
             client_secret=secret,
             scopes=config.scopes,
         )
+        return provider, None

@@ -324,6 +324,14 @@ available, so that I am not guessing.
 - Counter `review.auth.oidc_login_total{outcome}` (closed set, see US-S9). No
   username or email attributes (cardinality).
 - Counter `review.auth.oidc_test_connection_total{result}`.
+- Counter `review.auth.oidc_login_started_total{result=redirected|idp_error}`.
+- Histogram `review.auth.oidc_idp_request_duration_seconds{step=discovery|jwks|token,
+  result=ok|timeout|blocked|unreachable|malformed|http_error}`; `blocked` is the egress guard.
+- Counter `review.auth.sso_provider_unavailable_total{reason=error|issuer_not_https|
+  key_missing|decrypt_failed}`, counted on every resolve while a saved, enabled
+  configuration is unusable (alert on any increase).
+- Counter `review.auth.rate_limited_total{endpoint=oidc_callback|sso_test}`.
+- Counter `review.admin.request_rejected_total{reason=body_too_large}` (the 413 middleware).
 - Audit actions: `sso_config_updated`, `sso_test_connection`,
   `invitation_created`, `invitation_revoked`, `invitation_accepted`,
   `user_registered`, `oidc_identity_linked`, `login_succeeded` (method
@@ -480,6 +488,7 @@ endpoint) served by the test process, like the existing
 | 18 | `ALLOW_PRIVATE_NETWORK=true` lets save, test and login reach a private-address mock IdP; the same address is refused when it is false; plain `http` is refused in both cases | US-S1 | Integration |
 | 19 | Migration `0011` up and down on a database with existing users; downgrade refuses while a password-less user exists; a set `REVIEW_ADMIN_API_OIDC_*` variable is ignored with one WARNING and SSO stays off | Rollout | Integration |
 | 20 | A linked user who is deactivated is refused with the generic message and the `user_inactive` outcome; no session, no reactivation | US-S6 | Integration |
+| 21 | Operational metrics and WARNING logs (Observability section): login-started result, IdP request duration per step and result (discovery/JWKS/token; `timeout`, `unreachable`, `blocked`, `malformed`, `http_error` each recorded, token failures still `token_exchange_failed`), `sso_provider_unavailable_total` on every resolve of an unusable saved config, `rate_limited_total` plus log per endpoint, `request_rejected_total` plus log on a 413 | NFR (Observability) | Integration (unit for the resolver reasons) |
 
 ### Traceability
 
@@ -497,6 +506,7 @@ endpoint) served by the test process, like the existing
 | US-S10 | 13 | `apps/admin_api/test_auth_routes.py` |
 | ADR-0015 | 14 | `adapter/storage/test_sso_repositories.py`, `apps/admin_api/test_sso_config_routes.py` |
 | Rollout | 19 | `adapter/storage/test_migrations.py::test_0011_up_and_down_on_a_populated_database`, `apps/admin_api/test_oidc_registration.py` |
+| NFR Observability | 21 | `adapter/auth/test_oidc.py`, `apps/admin_api/test_oidc_routes.py`, `apps/admin_api/test_sso_config_routes.py`, `apps/admin_api/test_http_hardening.py`, `apps/admin_api/test_oidc_provider_resolver.py` |
 
 New unit tests (pure logic, per ADR-0005): email and domain normalisation,
 public-provider denylist, registration decision table (invitation / domain /

@@ -561,3 +561,23 @@ def test_sso_modules_create_no_spans_that_could_carry_a_secret() -> None:
     for name in ("sso_config_routes.py", "oidc_routes.py", "oidc_provider_resolver.py"):
         source = (here / name).read_text()
         assert "get_tracer" not in source and "set_attribute" not in source
+
+
+def test_test_connection_429_is_counted(env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.admin_api import probe_rate_limit
+
+    calls: list[dict[str, str]] = []
+
+    class _Counter:
+        def add(self, amount: int, attributes: dict[str, str]) -> None:
+            calls.append(attributes)
+
+    monkeypatch.setattr(probe_rate_limit, "_rate_limited_total", _Counter())
+    assert [env.test(issuer=_ISSUER).status_code for _ in range(6)][-1] == 429
+    assert calls == [{"endpoint": "sso_test"}]
+
+
+def test_test_connection_429_is_logged(env: _Env, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING", logger="apps.admin_api.probe_rate_limit"):
+        assert [env.test(issuer=_ISSUER).status_code for _ in range(6)][-1] == 429
+    assert [r.endpoint for r in caplog.records] == ["sso_test"]  # type: ignore[attr-defined]
