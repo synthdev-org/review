@@ -21,6 +21,10 @@ function EmailCell({ user, onSaved }: { user: AdminUser; onSaved: (email: string
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    if (editing) inputRef.current?.focus();
+  }, [editing]);
+
   async function save(email: string | null): Promise<void> {
     setSaving(true);
     setError(null);
@@ -56,7 +60,7 @@ function EmailCell({ user, onSaved }: { user: AdminUser; onSaved: (email: string
   return (
     <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); void save(value.trim() === "" ? null : value.trim()); }}>
       <label htmlFor={`email-${user.id}`} className="sr-only">Email for {user.username}</label>
-      <input className="ds-input" id={`email-${user.id}`} ref={inputRef} type="email" autoFocus
+      <input className="ds-input" id={`email-${user.id}`} ref={inputRef} type="email"
         aria-invalid={error ? true : undefined} aria-describedby={error ? errId : undefined}
         value={value} onChange={(e) => { setValue(e.target.value); }} readOnly={saving} />
       {error && <span id={errId} role="alert" className="text-sm font-semibold text-danger">{error}</span>}

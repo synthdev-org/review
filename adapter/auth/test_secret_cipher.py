@@ -19,7 +19,9 @@ def test_round_trip_and_ciphertext_hides_plaintext() -> None:
 
 def test_each_encryption_uses_a_fresh_nonce() -> None:
     cipher = AesGcmSecretCipher(os.urandom(KEY_BYTES))
-    assert cipher.encrypt("same") != cipher.encrypt("same")
+    first = cipher.encrypt("same")
+    second = cipher.encrypt("same")
+    assert first != second
 
 
 def test_tampered_ciphertext_is_rejected() -> None:
