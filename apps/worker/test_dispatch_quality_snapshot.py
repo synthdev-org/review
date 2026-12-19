@@ -47,7 +47,7 @@ def _job() -> ClaimedJob:
     )
 
 
-async def _dispatch(**kwargs: bool) -> StepContext:
+async def _dispatch(**kwargs: Any) -> StepContext:
     step = _RecordingStep()
     registry = StepRegistry(
         [step],

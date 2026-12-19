@@ -25,6 +25,7 @@ from review.config import (
     NoViableStepConfigurationError,
     StepEnablement,
     StepTimeouts,
+    architecture_review_can_produce_value,
     check_step_configuration_viable,
     intent_summary_can_produce_value,
     resolve_review_pipeline_depends_on,
@@ -42,7 +43,8 @@ def test_all_steps_enabled_resolves_the_ordinary_six_step_chain() -> None:
         "intent_summary": "context_builder",
         "review_generation": "intent_summary",
         "spec_review": "review_generation",
-        "verification": "spec_review",
+        "architecture_review": "spec_review",
+        "verification": "architecture_review",
         "output": "verification",
     }
 
@@ -52,7 +54,7 @@ def test_context_builder_disabled_falls_back_to_static_analysis() -> None:
 
     assert resolved["intent_summary"] == "static_analysis"
     assert resolved["review_generation"] == "intent_summary"
-    assert resolved["verification"] == "spec_review"
+    assert resolved["verification"] == "architecture_review"
     assert resolved["output"] == "verification"
 
 
@@ -61,7 +63,7 @@ def test_intent_summary_disabled_falls_back_to_context_builder() -> None:
 
     assert resolved["context_builder"] == "static_analysis"
     assert resolved["review_generation"] == "context_builder"
-    assert resolved["verification"] == "spec_review"
+    assert resolved["verification"] == "architecture_review"
     assert resolved["output"] == "verification"
 
 
@@ -241,7 +243,8 @@ def test_spec_review_disabled_chain_skips_it() -> None:
     resolved = resolve_review_pipeline_depends_on(StepEnablement(spec_review_enabled=False))
 
     assert resolved["spec_review"] == "review_generation"
-    assert resolved["verification"] == "review_generation"
+    assert resolved["architecture_review"] == "review_generation"
+    assert resolved["verification"] == "architecture_review"
     assert resolved["output"] == "verification"
 
 
@@ -284,3 +287,60 @@ def test_spec_review_flag_and_timeout_appear_in_the_registry_mappings() -> None:
 def test_spec_review_disabled_configuration_is_still_viable() -> None:
     check_step_configuration_viable(StepEnablement(spec_review_enabled=False))
     check_step_configuration_viable(StepEnablement())
+
+
+# --- architecture_review --
+
+
+def test_architecture_review_disabled_chain_skips_it() -> None:
+    resolved = resolve_review_pipeline_depends_on(StepEnablement(architecture_review_enabled=False))
+
+    assert resolved["architecture_review"] == "spec_review"
+    assert resolved["verification"] == "spec_review"
+
+
+def test_both_optional_steps_disabled_verification_follows_review_generation() -> None:
+    resolved = resolve_review_pipeline_depends_on(
+        StepEnablement(spec_review_enabled=False, architecture_review_enabled=False)
+    )
+
+    assert resolved["architecture_review"] == "review_generation"
+    assert resolved["verification"] == "review_generation"
+
+
+@pytest.mark.parametrize(
+    (
+        "architecture_review_enabled",
+        "review_generation_enabled",
+        "verification_enabled",
+        "expected",
+    ),
+    [
+        (True, True, True, True),
+        (False, True, True, False),
+        (True, False, True, False),
+        (True, True, False, False),
+    ],
+)
+def test_architecture_review_can_produce_value_truth_table(
+    architecture_review_enabled: bool,
+    review_generation_enabled: bool,
+    verification_enabled: bool,
+    expected: bool,
+) -> None:
+    enablement = StepEnablement(
+        architecture_review_enabled=architecture_review_enabled,
+        review_generation_enabled=review_generation_enabled,
+        verification_enabled=verification_enabled,
+    )
+
+    assert architecture_review_can_produce_value(enablement) is expected
+
+
+def test_architecture_review_flag_and_timeout_appear_in_the_registry_mappings() -> None:
+    assert StepEnablement().as_mapping()["architecture_review"] is True
+    assert StepTimeouts().as_mapping()["architecture_review"] == 60
+
+
+def test_architecture_review_disabled_configuration_is_still_viable() -> None:
+    check_step_configuration_viable(StepEnablement(architecture_review_enabled=False))

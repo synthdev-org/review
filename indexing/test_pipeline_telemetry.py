@@ -63,6 +63,8 @@ class _FakeIndexRepository:
         embeddings: Sequence[object],
         nodes: Sequence[object],
         edges: Sequence[object],
+        module_imports: Sequence[object] | None = (),
+        module_imports_failed: bool = False,
     ) -> None:
         self.upsert_calls.append(file_path)
 

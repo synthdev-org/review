@@ -85,6 +85,39 @@ export interface BulkOperationResponse {
   results: BulkItemResult[];
 }
 
+// --- Architecture rules (mirrors memory/architecture_rule.py) ---
+
+export type ArchitectureRuleKind = "boundary" | "guidance";
+
+export interface ArchitectureRule {
+  id: string;
+  org_id: string | null;
+  repo_id: string | null;
+  team_id: string | null;
+  kind: ArchitectureRuleKind;
+  source: "authored" | "inferred";
+  status: MemoryStatus;
+  source_pattern: string | null;
+  target_pattern: string | null;
+  guidance_text: string | null;
+  evidence_import_count: number | null;
+  evidence_file_count: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ListArchitectureRulesResponse {
+  rules: ArchitectureRule[];
+  total: number;
+}
+
+export interface ArchitectureRuleInput {
+  kind: ArchitectureRuleKind;
+  source_pattern?: string;
+  target_pattern?: string;
+  guidance_text?: string;
+}
+
 // --- Org/repo/team configuration ---
 
 // One key's resolved value at a node plus the scope descriptor it came from

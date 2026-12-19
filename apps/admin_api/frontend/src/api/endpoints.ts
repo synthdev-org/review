@@ -9,7 +9,10 @@ import type {
   AdminStatsView,
   AdminUser,
   BulkOperationResponse,
+  ArchitectureRule,
+  ArchitectureRuleInput,
   ConfigTree,
+  ListArchitectureRulesResponse,
   DeleteMemoryEntryResponse,
   Invitation,
   ListMemoryEntriesResponse,
@@ -155,6 +158,56 @@ export function bulkRejectMemoryEntries(entryIds: string[]): Promise<BulkOperati
     method: "POST",
     body: { entry_ids: entryIds },
   });
+}
+
+// --- Architecture rules ---
+
+export function listArchitectureRules(
+  params: { status?: string; limit?: number; offset?: number } = {}
+): Promise<ListArchitectureRulesResponse> {
+  const query = new URLSearchParams();
+  if (params.status) query.set("status", params.status);
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.offset) query.set("offset", String(params.offset));
+  const qs = query.toString();
+  return apiRequest<ListArchitectureRulesResponse>(`/architecture-rules${qs ? `?${qs}` : ""}`);
+}
+
+export function createArchitectureRule(
+  repoId: string,
+  rule: ArchitectureRuleInput
+): Promise<ArchitectureRule> {
+  return apiRequest<ArchitectureRule>("/architecture-rules", {
+    method: "POST",
+    body: { repo_id: repoId, ...rule },
+  });
+}
+
+export function editArchitectureRule(
+  ruleId: string,
+  rule: Omit<ArchitectureRuleInput, "kind">
+): Promise<ArchitectureRule> {
+  return apiRequest<ArchitectureRule>(`/architecture-rules/${encodeURIComponent(ruleId)}`, {
+    method: "PATCH",
+    body: rule,
+  });
+}
+
+export function setArchitectureRuleStatus(
+  ruleId: string,
+  action: "enable" | "disable" | "approve" | "reject"
+): Promise<ArchitectureRule> {
+  return apiRequest<ArchitectureRule>(
+    `/architecture-rules/${encodeURIComponent(ruleId)}/${action}`,
+    { method: "POST" }
+  );
+}
+
+export function deleteArchitectureRule(ruleId: string): Promise<{ deleted: boolean }> {
+  return apiRequest<{ deleted: boolean }>(
+    `/architecture-rules/${encodeURIComponent(ruleId)}?confirm=true`,
+    { method: "DELETE" }
+  );
 }
 
 // --- Org/repo/team configuration ---

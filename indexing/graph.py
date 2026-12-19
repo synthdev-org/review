@@ -208,6 +208,9 @@ _DEFINITION_TYPES: dict[ChunkLanguage, frozenset[str]] = {
     # `_walk` below instead of matched generically here.
     "go": frozenset({"function_declaration", "method_declaration"}),
     "python": frozenset({"function_definition", "class_definition"}),
+    "rust": frozenset(
+        {"function_item", "struct_item", "enum_item", "union_item", "trait_item", "type_item"}
+    ),
 }
 
 # Call-expression node types, per language — see this module's own
@@ -219,6 +222,7 @@ _CALL_TYPES: dict[ChunkLanguage, frozenset[str]] = {
     "php": frozenset({"function_call_expression", "member_call_expression"}),
     "go": frozenset({"call_expression"}),
     "python": frozenset({"call"}),
+    "rust": frozenset({"call_expression"}),
 }
 
 # Import-expression node types, per language. Go's is intentionally the
@@ -234,6 +238,7 @@ _IMPORT_TYPES: dict[ChunkLanguage, frozenset[str]] = {
     "php": frozenset({"namespace_use_declaration"}),
     "go": frozenset({"import_spec"}),
     "python": frozenset({"import_statement", "import_from_statement"}),
+    "rust": frozenset({"use_declaration"}),
 }
 
 
@@ -360,6 +365,8 @@ def _call_target(node: Node, language: ChunkLanguage) -> str | None:
         return _php_call_target(node)
     if language == "python":
         return _python_call_target(node)
+    if language == "rust":
+        return _rust_call_target(node)
     return _go_call_target(node)
 
 
@@ -406,6 +413,25 @@ def _python_call_target(node: Node) -> str | None:
     return None
 
 
+def _rust_call_target(node: Node) -> str | None:
+    function_node = node.child_by_field_name("function")
+    if function_node is None:
+        return None
+    if function_node.type == "generic_function":  # turbofish: `foo::<T>()`, `x.parse::<u32>()`
+        function_node = function_node.child_by_field_name("function")
+        if function_node is None:
+            return None
+    if function_node.type == "identifier":
+        return _node_text(function_node)
+    if function_node.type == "field_expression":
+        field_node = function_node.child_by_field_name("field")
+    elif function_node.type == "scoped_identifier":  # `Foo::new()`
+        field_node = function_node.child_by_field_name("name")
+    else:
+        return None
+    return _node_text(field_node) if field_node is not None else None
+
+
 def _go_call_target(node: Node) -> str | None:
     function_node = node.child_by_field_name("function")
     if function_node is None:
@@ -426,6 +452,8 @@ def _import_targets(node: Node, language: ChunkLanguage) -> list[str]:
         return _php_import_targets(node)
     if language == "python":
         return _python_import_targets(node)
+    if language == "rust":
+        return _rust_import_targets(node)
     return _go_import_target(node)
 
 
@@ -539,6 +567,38 @@ def _python_import_targets(node: Node) -> list[str]:
     if module_target is not None:
         targets.insert(0, module_target)
     return targets
+
+
+def _rust_use_targets(node: Node | None) -> list[str]:
+    # The last path segment names the imported symbol; an alias resolves to the
+    # real name (same choice as TS/PHP/Python); `*` binds no name; a bare `self` in a list binds the
+    # list path's last segment.
+    if node is None:
+        return []
+    if node.type == "identifier":
+        return [_node_text(node)]
+    if node.type == "scoped_identifier":
+        return _rust_use_targets(node.child_by_field_name("name"))
+    if node.type == "use_as_clause":
+        return _rust_use_targets(node.child_by_field_name("path"))
+    if node.type == "scoped_use_list":
+        use_list = node.child_by_field_name("list")
+        targets = _rust_use_targets(use_list)
+        # `use foo::bar::{self, Baz}` binds `bar` itself, via the list's path.
+        if use_list is not None and any(c.type == "self" for c in use_list.named_children):
+            path = node.child_by_field_name("path")
+            if path is not None and path.type == "scoped_identifier":
+                path = path.child_by_field_name("name")
+            if path is not None and path.type == "identifier":
+                targets.insert(0, _node_text(path))
+        return targets
+    if node.type == "use_list":
+        return [t for child in node.named_children for t in _rust_use_targets(child)]
+    return []
+
+
+def _rust_import_targets(node: Node) -> list[str]:
+    return _rust_use_targets(node.child_by_field_name("argument"))
 
 
 _GO_MAJOR_VERSION_SUFFIX = re.compile(r"v[0-9]+")

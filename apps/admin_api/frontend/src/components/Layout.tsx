@@ -33,6 +33,9 @@ export function Layout({ children }: { children: ReactNode }): JSX.Element {
               <NavLink className={navLink} to="/memory">Memory review</NavLink>
             </li>
             <li>
+              <NavLink className={navLink} to="/architecture-rules">Architecture rules</NavLink>
+            </li>
+            <li>
               <NavLink className={navLink} to="/config/platform">Platform settings</NavLink>
             </li>
             <li>

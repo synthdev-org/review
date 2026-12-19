@@ -40,13 +40,14 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint, Sum
 from opentelemetry.sdk.resources import Resource
 from pydantic import SecretStr
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from adapter.embedding.local_onnx import LocalONNXEmbeddingClient
 from adapter.llm.litellm_client import LiteLLMClient
 from adapter.storage.engine import create_session_factory
 from adapter.storage.memory_repository import PostgresMemoryRepository
-from adapter.storage.models import Org, PostedFindingCommentRow, Repo
+from adapter.storage.models import AdminUserRow, Org, PostedFindingCommentRow, Repo
 from apps.admin_api.dependencies import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 from apps.admin_api.main import create_app as create_admin_app
 from apps.admin_api.settings import AdminAPISettings
@@ -1181,6 +1182,9 @@ async def _approve_dismissed_finding_entry(
 
     with _admin_client(dsn=dsn) as client:
         csrf_token = _login_as_contract_admin(client)
+        # The bootstrap admin is locked to the password-change flow; this test is about approval.
+        async with session_factory() as session, session.begin():
+            await session.execute(update(AdminUserRow).values(must_change_password=False))
         response = client.post(
             f"/api/v1/memory-entries/{entry_id}/approve",
             json={"entry_type": "dismissed_finding"},
@@ -1645,3 +1649,86 @@ async def test_verifier_prompt_has_no_spec_section_without_a_spec_finding() -> N
     await _verification_step(llm_client=llm).run(upstream, _context())
 
     assert "SPEC-BODY" not in llm.calls[0].messages[-1].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_us_a8_dismissed_architecture_finding_is_suppressed_by_the_existing_path(
+    migrated_engine: AsyncEngine,
+    contract_session_factory: async_sessionmaker[Any],
+    contract_repo_id: uuid.UUID,
+    contract_embedding_client: LocalONNXEmbeddingClient,
+) -> None:
+    """US-A8: an approved dismissed_finding for an architecture finding suppresses a
+    similar candidate through the unchanged similarity path (no rubric call)."""
+    file, message = "app/billing/invoice.py", "now() is read inline where peers receive a clock"
+    repository = await _approve_dismissed_finding_entry(
+        session_factory=contract_session_factory,
+        dsn=str(migrated_engine.url.render_as_string(hide_password=False)),
+        repo_id=contract_repo_id,
+        posted_finding_comment_id=990101,
+        pr_number=21,
+        finding_file=file,
+        finding_line=7,
+        finding_rule_id="arch-clock",
+        finding_message=message,
+    )
+    llm_client = _FakeLLMClient()
+    step = VerificationStep(
+        llm_client,
+        model="local-model",
+        timeout=5.0,
+        max_diff_bytes=200_000,
+        memory_suppression=MemorySuppressionConfig(
+            memory_matcher=repository,
+            embedding_client=contract_embedding_client,
+            similarity_threshold=0.90,
+            decay_half_life_days=180.0,
+            enabled=True,
+        ),
+    )
+    candidate = Finding(
+        file=file,
+        line=7,
+        severity="low",
+        message=message,
+        source="llm",
+        rule_id="arch-clock",
+        category="architecture",
+    )
+
+    output = await step.run(
+        _FakeReviewGenerationOutput(
+            diff=_diff_with_patch(), findings=[candidate], repo_id=str(contract_repo_id)
+        ),
+        _context(),
+    )
+
+    assert output.findings == []
+    assert llm_client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_us_a9_architecture_llm_findings_are_judged_and_rule_findings_bypass() -> None:
+    """US-A9: only the source="llm" architecture finding reaches the rubric; the
+    deterministic architecture_rule finding is forwarded unchanged."""
+    llm = _FakeLLMClient(response_content=_verdicts_response_json([_passing_verdict(0)]))
+    step = _verification_step(llm_client=llm)
+    judged = _llm_finding(0).model_copy(update={"category": "architecture"})
+    rule = Finding(
+        file="review/a.py",
+        line=1,
+        severity="medium",
+        message="Architecture rule violated",
+        source="architecture_rule",
+        rule_id="architecture-boundary",
+        category="architecture",
+    )
+
+    output = await step.run(
+        _FakeReviewGenerationOutput(diff=_diff_with_patch(), findings=[judged, rule]), _context()
+    )
+
+    assert len(llm.calls) == 1
+    assert rule in output.findings
+    assert any(f.verification_status == "verified" and f.source == "llm" for f in output.findings)

@@ -428,3 +428,68 @@ def test_root_cause_merge_unions_other_locations_when_the_newcomer_wins() -> Non
 
     assert (merged.file, merged.line) == ("b.py", 9)
     assert merged.other_locations == ("c.py:1", "d.py:2", "a.py:3")  # no dupes, not own b.py:9
+
+
+def _cat(category: str, severity: Severity, line: int | None = 10, message: str = "x") -> Finding:
+    return Finding(
+        file="app.py",
+        line=line,
+        severity=severity,
+        message=message,
+        source="llm",
+        category=category,
+    )
+
+
+def test_smell_and_architecture_on_one_line_fold_to_one_higher_severity_wins() -> None:
+    smell = _cat("smell", "low", message="module reaches into the infra layer directly")
+    arch = _cat("architecture", "high", message="module reaches into the infra layer directly.")
+
+    for order in ([smell, arch], [arch, smell]):
+        result = merge_findings(order)
+        assert result.findings == [arch]
+        assert result.smell_architecture_merges == 1
+        assert result.smell_architecture_winners == ["architecture"]
+
+
+def test_smell_architecture_tie_goes_to_architecture() -> None:
+    smell = _cat("smell", "medium", message="same problem described in the same words")
+    arch = _cat("architecture", "medium", message="same problem described in the same words")
+
+    assert merge_findings([smell, arch]).findings == [arch]
+    assert merge_findings([arch, smell]).findings == [arch]
+
+
+def test_boundary_rule_finding_wins_over_a_higher_severity_smell() -> None:
+    smell = _cat("smell", "high", message="forbidden import of the infra layer")
+    rule = _cat("architecture", "low", message="forbidden import of the infra layer").model_copy(
+        update={"source": "architecture_rule"}
+    )
+
+    for order in ([smell, rule], [rule, smell]):
+        result = merge_findings(order)
+        assert result.findings == [rule]
+        assert result.smell_architecture_merges == 1
+        assert result.smell_architecture_winners == ["architecture_rule"]
+
+
+def test_smell_winner_is_labelled_smell() -> None:
+    smell = _cat("smell", "high", message="module reaches into the infra layer directly")
+    arch = _cat("architecture", "low", message="module reaches into the infra layer directly.")
+
+    assert merge_findings([arch, smell]).smell_architecture_winners == ["smell"]
+
+
+def test_smell_and_architecture_with_unrelated_messages_on_one_line_are_both_kept() -> None:
+    smell = _cat("smell", "low", message="this function is far too long")
+    arch = _cat("architecture", "high", message="domain code imports the web framework")
+    result = merge_findings([smell, arch])
+    assert result.findings == [smell, arch]
+    assert result.smell_architecture_merges == 0
+
+
+def test_smell_architecture_different_lines_or_file_level_are_kept() -> None:
+    two_lines = [_cat("smell", "low", 1), _cat("architecture", "low", 2)]
+    assert len(merge_findings(two_lines).findings) == 2
+    file_level = [_cat("smell", "low", None, "aaa"), _cat("architecture", "low", None, "zzz")]
+    assert len(merge_findings(file_level).findings) == 2

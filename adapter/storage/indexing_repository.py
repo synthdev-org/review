@@ -41,21 +41,50 @@ case.
 
 from __future__ import annotations
 
+import asyncio
+import posixpath
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from typing import Any, cast
 
-from sqlalchemy import Row, delete, func, select, update
+from sqlalchemy import (
+    ARRAY,
+    Row,
+    String,
+    Text,
+    bindparam,
+    column,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    text,
+    tuple_,
+    update,
+    values,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
-from adapter.storage.models import IndexChunkRow, IndexGraphEdgeRow, IndexGraphNodeRow, Repo
+from adapter.storage.models import (
+    IndexChunkRow,
+    IndexGraphEdgeRow,
+    IndexGraphNodeRow,
+    IndexModuleImportFileRow,
+    IndexModuleImportRow,
+    Repo,
+)
 from adapter.storage.unit_of_work import run_in_session
 from indexing.chunk import Chunk
 from indexing.embedding import EmbeddingVector
 from indexing.graph import GraphEdge, GraphNode
+from indexing.module_imports import ModuleImport
 from indexing.repository import IndexCommitTracker, IndexingRepositoryError, IndexRepository
 
 
@@ -170,6 +199,40 @@ def _node_upsert_statement(
     return node_statement
 
 
+def _resolve_page(
+    page: Sequence[tuple[str, str]], resolve: Callable[[str, str], str | None]
+) -> list[tuple[str, str, str]]:
+    return [
+        (file_path, raw_specifier, resolved)
+        for file_path, raw_specifier in page
+        if (resolved := resolve(file_path, raw_specifier)) is not None
+    ]
+
+
+_SPECIFIER_SEPARATORS = r"[./\\:]+"
+
+
+def _added_candidate_filter(row: Any, added: Sequence[str] | None) -> Any:
+    """Narrows unresolved rows to those an added path could now satisfy; ``None`` = no
+    narrowing (full tree, or a manifest was added). Conservative: every resolver's target
+    path contains one of the specifier's segments as a path component, so a row sharing no
+    segment with any added path cannot resolve. Rows without segments (``.``, ``..``) and
+    Rust ``self``/``super`` (relative to the importer) always stay candidates.
+    shortcut: unrelated external specifiers are skipped by segment only; upgrade to
+    per-language matching if the overlap still scans too many rows."""
+    if added is None or any(posixpath.basename(p) in ("composer.json", "go.mod") for p in added):
+        return None
+    tokens = sorted({t for p in added for t in re.split(_SPECIFIER_SEPARATORS, p) if t})
+    spec = row.raw_specifier
+    return or_(
+        func.regexp_split_to_array(spec, _SPECIFIER_SEPARATORS).op("&&")(
+            bindparam("added_tokens", tokens, type_=ARRAY(Text))
+        ),
+        spec.op("~")(r"^[./\\:*]*$"),
+        spec.op("~")(r"^(super|self)(::|$)"),
+    )
+
+
 class IndexingRepository:
     """Implements both ``indexing.repository.IndexRepository`` and
     ``indexing.repository.IndexCommitTracker`` against real Postgres/pgvector
@@ -177,8 +240,16 @@ class IndexingRepository:
     ``repo.last_indexed_commit_sha``).
     """
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        module_imports_enabled: bool = True,
+    ) -> None:
         self._session_factory = session_factory
+        # Off (the rollback lever) means this class never touches
+        # ``index_module_import``, so migration 0013 can be downgraded safely.
+        self._module_imports_enabled = module_imports_enabled
 
     async def _run[T](self, *, operation: str, fn: Callable[[AsyncSession], Awaitable[T]]) -> T:
         """Shared open-a-session-then-translate-the-failure wrapper every
@@ -205,11 +276,14 @@ class IndexingRepository:
         embeddings: Sequence[EmbeddingVector],
         nodes: Sequence[GraphNode],
         edges: Sequence[GraphEdge],
+        module_imports: Sequence[ModuleImport] | None = (),
+        module_imports_failed: bool = False,
     ) -> None:
         chunks_tuple = tuple(chunks)
         embeddings_tuple = tuple(embeddings)
         nodes_tuple = tuple(nodes)
         edges_tuple = tuple(edges)
+        imports_tuple = tuple(module_imports or ())
         _validate_upsert_inputs(file_path, chunks_tuple, embeddings_tuple, nodes_tuple)
 
         chunk_statement = _chunk_upsert_statement(
@@ -285,7 +359,225 @@ class IndexingRepository:
 
             await _insert_edges(session, edges_tuple, node_id_by_symbol)
 
+            # Default-branch only: nothing reads PR-scoped import rows.
+            if (
+                pr_number == 0
+                and self._module_imports_enabled
+                and (module_imports is not None or module_imports_failed)
+            ):
+                if module_imports is not None:
+                    await session.execute(
+                        delete(IndexModuleImportRow).where(
+                            IndexModuleImportRow.repo_id == repo_id,
+                            IndexModuleImportRow.pr_number == 0,
+                            IndexModuleImportRow.file_path == file_path,
+                        )
+                    )
+                # Extraction succeeded (even with zero imports) or failed permanently
+                # (``failed``): the coverage marker. A transient failure writes none.
+                marker = pg_insert(IndexModuleImportFileRow).values(
+                    repo_id=repo_id, pr_number=0, file_path=file_path, failed=module_imports_failed
+                )
+                await session.execute(
+                    marker.on_conflict_do_update(
+                        index_elements=["repo_id", "pr_number", "file_path"],
+                        set_={"failed": marker.excluded.failed},
+                    )
+                )
+                if imports_tuple:
+                    await session.execute(
+                        # DO NOTHING: concurrent index jobs for one file race the
+                        # delete+insert; the unique constraint keeps one row per site.
+                        pg_insert(IndexModuleImportRow).on_conflict_do_nothing(
+                            index_elements=[
+                                "repo_id",
+                                "pr_number",
+                                text("md5(file_path)"),
+                                text("md5(raw_specifier)"),
+                                "line",
+                                text("md5(COALESCE(resolved_path, ''))"),
+                            ]
+                        ),
+                        [
+                            {
+                                "repo_id": repo_id,
+                                "pr_number": 0,
+                                "file_path": file_path,
+                                "raw_specifier": imp.raw_specifier[:1024],
+                                "resolved_path": imp.resolved_path,
+                                "line": imp.line,
+                            }
+                            for imp in imports_tuple
+                        ],
+                    )
+
         await self._run(operation="upsert_file", fn=_write)
+
+    async def package_importers(
+        self, *, repo_id: uuid.UUID, init_paths: Sequence[str]
+    ) -> list[str]:
+        if not self._module_imports_enabled or not init_paths:
+            return []
+        row = IndexModuleImportRow
+
+        async def _read(session: AsyncSession) -> list[str]:
+            result = await session.execute(
+                select(row.file_path)
+                .where(
+                    row.repo_id == repo_id,
+                    row.pr_number == 0,
+                    row.resolved_path.in_(list(init_paths)),
+                )
+                .distinct()
+            )
+            return [r[0] for r in result.all()]
+
+        return await self._run(operation="package_importers", fn=_read)
+
+    async def reresolve_imports(
+        self,
+        *,
+        repo_id: uuid.UUID,
+        resolve: Callable[[str, str], str | None],
+        removed: Sequence[str],
+        added: Sequence[str] | None = None,
+    ) -> int:
+        if not self._module_imports_enabled:
+            return 0
+        row = IndexModuleImportRow
+        candidate = _added_candidate_filter(row, added)
+
+        async def _read_page(
+            session: AsyncSession, after: tuple[str, str] | None
+        ) -> list[tuple[str, str]]:
+            query = select(row.file_path, row.raw_specifier).where(
+                row.repo_id == repo_id, row.pr_number == 0, row.resolved_path.is_(None)
+            )
+            if candidate is not None:
+                query = query.where(candidate)
+            if after is not None:
+                query = query.where(tuple_(row.file_path, row.raw_specifier) > after)
+            result = await session.execute(
+                query.distinct().order_by(row.file_path, row.raw_specifier).limit(2000)
+            )
+            return [(f, r) for f, r in result.all()]
+
+        async def _apply(session: AsyncSession, pairs: list[tuple[str, str, str]]) -> int:
+            # One UPDATE ... FROM (VALUES ...) per page instead of one per pair.
+            v = values(
+                column("file_path", String),
+                column("raw_specifier", String),
+                column("resolved", String),
+                name="v",
+            ).data(pairs)
+            # A NULL row whose resolved site already exists would violate the unique site
+            # index when updated: it is redundant, so drop it first.
+            twin = aliased(row)
+            await session.execute(
+                delete(row).where(
+                    row.repo_id == repo_id,
+                    row.pr_number == 0,
+                    row.file_path == v.c.file_path,
+                    row.raw_specifier == v.c.raw_specifier,
+                    row.resolved_path.is_(None),
+                    exists().where(
+                        twin.repo_id == repo_id,
+                        twin.pr_number == 0,
+                        twin.file_path == row.file_path,
+                        twin.raw_specifier == row.raw_specifier,
+                        twin.line == row.line,
+                        twin.resolved_path == v.c.resolved,
+                    ),
+                )
+            )
+            result = await session.execute(
+                update(row)
+                .where(
+                    row.repo_id == repo_id,
+                    row.pr_number == 0,
+                    row.file_path == v.c.file_path,
+                    row.raw_specifier == v.c.raw_specifier,
+                    row.resolved_path.is_(None),
+                )
+                .values(resolved_path=v.c.resolved)
+            )
+            return cast("CursorResult[Any]", result).rowcount
+
+        async def _null_removed(session: AsyncSession) -> int:
+            changed = 0
+            for start in range(0, len(removed), 1000):
+                batch = list(removed[start : start + 1000])
+                sibling = aliased(row)
+                # Nulling resolved_path can collide on the unique site index (`from pkg import
+                # a, b` with both removed, or an existing NULL sibling): drop the surplus rows.
+                keep = (
+                    select(
+                        row.id.label("id"),
+                        row.resolved_path.label("resolved_path"),
+                        func.row_number()
+                        .over(
+                            partition_by=(row.file_path, row.raw_specifier, row.line),
+                            order_by=(row.resolved_path.is_(None).desc(), row.id),
+                        )
+                        .label("rn"),
+                    )
+                    .where(
+                        row.repo_id == repo_id,
+                        row.pr_number == 0,
+                        row.resolved_path.in_(batch)
+                        | (
+                            # only NULL siblings of a site that has a removed row can collide
+                            row.resolved_path.is_(None)
+                            & exists().where(
+                                sibling.repo_id == repo_id,
+                                sibling.pr_number == 0,
+                                sibling.file_path == row.file_path,
+                                sibling.raw_specifier == row.raw_specifier,
+                                sibling.line == row.line,
+                                sibling.resolved_path.in_(batch),
+                            )
+                        ),
+                    )
+                    .subquery()
+                )
+                await session.execute(
+                    delete(row).where(
+                        row.id.in_(
+                            select(keep.c.id).where(keep.c.rn > 1, keep.c.resolved_path.in_(batch))
+                        )
+                    )
+                )
+                result = await session.execute(
+                    update(row)
+                    .where(
+                        row.repo_id == repo_id,
+                        row.pr_number == 0,
+                        row.resolved_path.in_(removed[start : start + 1000]),
+                    )
+                    .values(resolved_path=None)
+                )
+                changed += cast("CursorResult[Any]", result).rowcount
+            return changed
+
+        changed = await self._run(operation="reresolve_imports", fn=_null_removed)
+
+        # Resolve outside any transaction and off the event loop: ``resolve`` is synchronous
+        # and may be slow. Keyset-page the unresolved pairs, resolve each page in a thread,
+        # then apply one batched UPDATE per page.
+        last: tuple[str, str] | None = None
+        while True:
+            page = await self._run(
+                operation="reresolve_imports", fn=partial(_read_page, after=last)
+            )
+            if not page:
+                return changed
+            last = page[-1]
+            resolved_pairs = await asyncio.to_thread(_resolve_page, page, resolve)
+            if resolved_pairs:
+                changed += await self._run(
+                    operation="reresolve_imports",
+                    fn=partial(_apply, pairs=resolved_pairs),
+                )
 
     async def delete_file(self, *, repo_id: uuid.UUID, pr_number: int, file_path: str) -> None:
         async def _write(session: AsyncSession) -> None:
@@ -309,6 +601,22 @@ class IndexingRepository:
                     IndexGraphNodeRow.file_path == file_path,
                 )
             )
+
+            if self._module_imports_enabled:
+                await session.execute(
+                    delete(IndexModuleImportFileRow).where(
+                        IndexModuleImportFileRow.repo_id == repo_id,
+                        IndexModuleImportFileRow.pr_number == pr_number,
+                        IndexModuleImportFileRow.file_path == file_path,
+                    )
+                )
+                await session.execute(
+                    delete(IndexModuleImportRow).where(
+                        IndexModuleImportRow.repo_id == repo_id,
+                        IndexModuleImportRow.pr_number == pr_number,
+                        IndexModuleImportRow.file_path == file_path,
+                    )
+                )
 
         await self._run(operation="delete_file", fn=_write)
 

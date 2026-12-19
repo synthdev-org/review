@@ -73,3 +73,6 @@ apps/admin_api/frontend/_synthesisui/
 apps/admin_api/frontend/.claude/
 apps/admin_api/frontend/.mcp.json
 apps/admin_api/frontend/CLAUDE.md
+
+# Design-system tooling receipts
+.ds-receipts/

@@ -7,6 +7,7 @@ import { ProtectedRoute } from "./components/ProtectedRoute";
 import { OrganizationsScreen, PlatformConfigScreen } from "./screens/Config";
 import { DashboardScreen } from "./screens/Dashboard";
 import { LoginScreen } from "./screens/Login";
+import { ArchitectureRulesScreen } from "./screens/ArchitectureRules";
 import { MemoryQueueScreen } from "./screens/MemoryQueue";
 import { ModelRoutingScreen } from "./screens/ModelRouting";
 import { SsoSettingsScreen } from "./screens/SsoSettings";
@@ -22,6 +23,7 @@ const TITLES: Readonly<Record<string, string>> = {
   "/login": "Sign in",
   "/dashboard": "Dashboard",
   "/memory": "Memory queue",
+  "/architecture-rules": "Architecture rules",
   "/config/platform": "Platform settings",
   "/config/organizations": "Organizations",
   "/model-routing": "Model routing",
@@ -55,6 +57,14 @@ export function App(): JSX.Element {
           element={
             <ProtectedRoute>
               <MemoryQueueScreen />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/architecture-rules"
+          element={
+            <ProtectedRoute>
+              <ArchitectureRulesScreen />
             </ProtectedRoute>
           }
         />

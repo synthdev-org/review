@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from ingestion.diff import Diff, DiffFile, commentable_lines
+from ingestion.diff import Diff, DiffFile, added_lines, commentable_lines
 
 
 def _lines(patch: str | None) -> frozenset[int]:
@@ -57,3 +57,16 @@ def test_every_file_gets_an_entry() -> None:
         )
     )
     assert commentable_lines(diff) == {"a.py": frozenset({1}), "b.bin": frozenset()}
+
+
+def test_added_lines_excludes_context_and_removed_lines() -> None:
+    patch = "@@ -1,3 +1,4 @@\n ctx\n-old\n+new\n ctx2\n+tail\n@@ -10 +11,2 @@\n+x\n+y"
+    diff = Diff(
+        files=(
+            DiffFile(path="a.py", status="modified", patch=patch),
+            DiffFile(path="b", status="added"),
+        )
+    )
+
+    assert added_lines(diff) == {"a.py": frozenset({2, 4, 11, 12}), "b": frozenset()}
+    assert added_lines(diff)["a.py"] < commentable_lines(diff)["a.py"]

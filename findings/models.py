@@ -48,7 +48,7 @@ each inventing its own.
 Tier = Literal["blocker", "should_fix", "nit"]
 """The posting tier of an LLM finding under the v2 prompt."""
 
-Source = Literal["gitleaks", "semgrep", "llm", "markdown_links"]
+Source = Literal["gitleaks", "semgrep", "llm", "markdown_links", "architecture_rule"]
 """Which producer generated a given ``Finding`` — lets a downstream consumer
 (redaction, dedupe, an operator reading logs) distinguish "the free,
 deterministic static-analysis pass found this" from "the LLM's own,
@@ -158,7 +158,7 @@ class Finding(BaseModel):
     context_ref_ids: tuple[int, ...] | None = None
     citation_markdown: str | None = None
     verification_status: Literal["verified", "rejected"] | None = None
-    category: Literal["smell", "spec"] | None = None
+    category: Literal["smell", "spec", "architecture"] | None = None
     scenario: str | None = None
     tier: Tier | None = None
     other_locations: tuple[str, ...] | None = None

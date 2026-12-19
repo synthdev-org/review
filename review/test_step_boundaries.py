@@ -100,6 +100,10 @@ _FRAMEWORK_MODULES = frozenset(
         # step: no `Step` of
         # its own, same shape as `context_symbols`/`citation`.
         "spec_resolution",
+        # Pure matcher of the `architecture_review` macro step: no `Step` of its own.
+        "architecture_boundary",
+        # Pure evidence filter of the architecture question pass: no `Step` of its own.
+        "architecture_evidence",
         # The `FindingJudge` seam and its judges: helper of the
         # `verification` macro step, no `Step` of its own.
         "finding_judge",

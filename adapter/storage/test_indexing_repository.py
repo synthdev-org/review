@@ -15,6 +15,8 @@ the other).
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -27,10 +29,19 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from adapter.storage.engine import create_session_factory, create_storage_engine
 from adapter.storage.indexing_repository import IndexingRepository
-from adapter.storage.models import IndexChunkRow, IndexGraphEdgeRow, IndexGraphNodeRow, Org, Repo
+from adapter.storage.models import (
+    IndexChunkRow,
+    IndexGraphEdgeRow,
+    IndexGraphNodeRow,
+    IndexModuleImportFileRow,
+    IndexModuleImportRow,
+    Org,
+    Repo,
+)
 from indexing.chunk import Chunk
 from indexing.embedding import EmbeddingVector
 from indexing.graph import GraphEdge, GraphNode
+from indexing.module_imports import ModuleImport
 from indexing.repository import IndexingRepositoryError
 
 pytestmark = pytest.mark.integration
@@ -777,3 +788,422 @@ async def test_upsert_file_rolls_back_chunk_write_when_graph_write_fails(
             .all()
         )
     assert rows == []
+
+
+# -- index_module_import (architecture review, Phase 4) -------------------------
+
+
+async def _import_rows(
+    session_factory: async_sessionmaker[Any], repo_id: uuid.UUID
+) -> list[tuple[int, str, str, str | None, int]]:
+    async with session_factory() as session:
+        rows = await session.execute(
+            select(
+                IndexModuleImportRow.pr_number,
+                IndexModuleImportRow.file_path,
+                IndexModuleImportRow.raw_specifier,
+                IndexModuleImportRow.resolved_path,
+                IndexModuleImportRow.line,
+            ).where(IndexModuleImportRow.repo_id == repo_id)
+        )
+        return sorted((tuple(r) for r in rows), key=str)
+
+
+async def _upsert_imports(
+    repository: IndexingRepository,
+    repo_id: uuid.UUID,
+    imports: list[ModuleImport],
+    *,
+    pr_number: int = 0,
+    file_path: str = "src/foo.ts",
+    chunks: list[Chunk] | None = None,
+    nodes: list[GraphNode] | None = None,
+) -> None:
+    chunks = [_chunk(file_path=file_path)] if chunks is None else chunks
+    await repository.upsert_file(
+        repo_id=repo_id,
+        pr_number=pr_number,
+        file_path=file_path,
+        chunks=chunks,
+        embeddings=[_vector() for _ in chunks],
+        nodes=nodes or [],
+        edges=(),
+        module_imports=imports,
+    )
+
+
+@pytest.mark.asyncio
+async def test_module_imports_reupsert_replaces_and_removed_import_disappears(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    both = [ModuleImport("./a", "src/a.ts", 1), ModuleImport("lodash", None, 2)]
+    await _upsert_imports(repository, repo_id, both)
+    await _upsert_imports(repository, repo_id, both)  # idempotent
+    assert len(await _import_rows(session_factory, repo_id)) == 2
+
+    await _upsert_imports(repository, repo_id, [ModuleImport("lodash", None, 2)])
+    assert await _import_rows(session_factory, repo_id) == [(0, "src/foo.ts", "lodash", None, 2)]
+
+
+@pytest.mark.asyncio
+async def test_module_imports_concurrent_and_duplicate_inserts_collapse(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    imports = [ModuleImport("./a", "src/a.ts", 1), ModuleImport("./a", "src/a.ts", 1)]
+    await asyncio.gather(*(_upsert_imports(repository, repo_id, imports) for _ in range(4)))
+    assert await _import_rows(session_factory, repo_id) == [(0, "src/foo.ts", "./a", "src/a.ts", 1)]
+
+
+@pytest.mark.asyncio
+async def test_module_imports_same_specifier_and_line_with_different_resolved_paths_both_persist(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    # `from domain import models, services`
+    imports = [
+        ModuleImport("domain", "domain/models.py", 1),
+        ModuleImport("domain", "domain/services.py", 1),
+    ]
+    await _upsert_imports(repository, repo_id, imports)
+    assert sorted(await _import_rows(session_factory, repo_id)) == [
+        (0, "src/foo.ts", "domain", "domain/models.py", 1),
+        (0, "src/foo.ts", "domain", "domain/services.py", 1),
+    ]
+
+
+def _never(_file_path: str, _specifier: str) -> str | None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_collapses_sibling_rows_when_all_targets_removed(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    # `from domain import models, services`, then both files are deleted.
+    await _upsert_imports(
+        repository,
+        repo_id,
+        [
+            ModuleImport("domain", "domain/models.py", 1),
+            ModuleImport("domain", "domain/services.py", 1),
+        ],
+    )
+    changed = await repository.reresolve_imports(
+        repo_id=repo_id, resolve=_never, removed=["domain/models.py", "domain/services.py"]
+    )
+    assert changed == 1
+    assert await _import_rows(session_factory, repo_id) == [(0, "src/foo.ts", "domain", None, 1)]
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_with_existing_null_sibling_keeps_one_null_row(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(
+        repository,
+        repo_id,
+        [
+            ModuleImport("domain", None, 1),
+            ModuleImport("domain", "domain/models.py", 1),
+            ModuleImport("domain", "domain/services.py", 1),
+        ],
+    )
+    await repository.reresolve_imports(
+        repo_id=repo_id, resolve=_never, removed=["domain/models.py"]
+    )
+    # models.py row collapsed into the NULL row; the still-present sibling is untouched.
+    assert await _import_rows(session_factory, repo_id) == [
+        (0, "src/foo.ts", "domain", "domain/services.py", 1),
+        (0, "src/foo.ts", "domain", None, 1),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_drops_a_null_row_whose_resolved_twin_already_exists(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(
+        repository,
+        repo_id,
+        [
+            ModuleImport("domain", None, 1),
+            ModuleImport("domain", "domain/models.py", 1),
+            ModuleImport("other", None, 2),
+        ],
+    )
+
+    def resolve(_file_path: str, specifier: str) -> str | None:
+        return "domain/models.py" if specifier == "domain" else f"{specifier}.py"
+
+    changed = await repository.reresolve_imports(repo_id=repo_id, resolve=resolve, removed=[])
+
+    assert changed == 1  # only the non-colliding row was updated; the redundant one was dropped
+    assert await _import_rows(session_factory, repo_id) == [
+        (0, "src/foo.ts", "domain", "domain/models.py", 1),
+        (0, "src/foo.ts", "other", "other.py", 2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_with_added_paths_only_retries_rows_an_added_path_could_satisfy(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(
+        repository,
+        repo_id,
+        [
+            ModuleImport("lodash", None, 1),
+            ModuleImport("./b", None, 2),
+            ModuleImport("pkg.b", None, 3),
+            ModuleImport(".", None, 4),
+            ModuleImport("super::x", None, 5),
+        ],
+    )
+    seen: list[str] = []
+
+    def resolve(_file_path: str, specifier: str) -> str | None:
+        seen.append(specifier)
+        return "src/b.ts" if specifier == "./b" else None
+
+    changed = await repository.reresolve_imports(
+        repo_id=repo_id, resolve=resolve, removed=[], added=["src/b.ts"]
+    )
+
+    assert changed == 1
+    assert sorted(seen) == [".", "./b", "pkg.b", "super::x"]  # "lodash" never scanned
+    rows = {r[2]: r[3] for r in await _import_rows(session_factory, repo_id)}
+    assert rows["./b"] == "src/b.ts"
+    assert rows["lodash"] is None
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_added_manifest_falls_back_to_scanning_every_row(
+    repository: IndexingRepository, repo_id: uuid.UUID
+) -> None:
+    await _upsert_imports(repository, repo_id, [ModuleImport("lodash", None, 1)])
+    seen: list[str] = []
+
+    def resolve(_file_path: str, specifier: str) -> str | None:
+        seen.append(specifier)
+        return None
+
+    await repository.reresolve_imports(
+        repo_id=repo_id, resolve=resolve, removed=[], added=["composer.json"]
+    )
+    assert seen == ["lodash"]
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_removal_does_not_touch_unrelated_null_rows(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(
+        repository,
+        repo_id,
+        [ModuleImport("lodash", None, 1), ModuleImport("lodash", None, 1)],
+    )
+    await _upsert_imports(
+        repository, repo_id, [ModuleImport("domain", "domain/m.py", 2)], file_path="src/b.ts"
+    )
+    changed = await repository.reresolve_imports(
+        repo_id=repo_id, resolve=_never, removed=["domain/m.py"], added=[]
+    )
+    assert changed == 1
+    assert len(await _import_rows(session_factory, repo_id)) == 2
+
+
+@pytest.mark.asyncio
+async def test_module_import_site_index_accepts_4000_char_path_and_specifier(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    # Incompressible, so a plain btree entry on these columns would exceed the size limit.
+    path = "d/" + hashlib.sha256(b"p").hexdigest() * 62  # 3970+ chars
+    spec = "s" + hashlib.sha256(b"s").hexdigest() * 15
+    imports = [ModuleImport(spec, path, 1), ModuleImport(spec, None, 1)]
+    await _upsert_imports(repository, repo_id, imports, file_path=path)
+    await _upsert_imports(repository, repo_id, imports, file_path=path)  # ON CONFLICT path
+    assert len(await _import_rows(session_factory, repo_id)) == 2
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_leaves_unrelated_sites_alone(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    # Two different lines with NULL resolution must not be collapsed together.
+    await _upsert_imports(
+        repository,
+        repo_id,
+        [
+            ModuleImport("x", None, 1),
+            ModuleImport("x", None, 2),
+            ModuleImport("y", "y.ts", 3),
+        ],
+    )
+    await repository.reresolve_imports(repo_id=repo_id, resolve=_never, removed=["y.ts"])
+    assert await _import_rows(session_factory, repo_id) == [
+        (0, "src/foo.ts", "x", None, 1),
+        (0, "src/foo.ts", "x", None, 2),
+        (0, "src/foo.ts", "y", None, 3),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_module_imports_none_keeps_rows_but_empty_clears_them(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(repository, repo_id, [ModuleImport("lodash", None, 2)])
+    await _upsert_imports(repository, repo_id, None)  # type: ignore[arg-type]
+    assert len(await _import_rows(session_factory, repo_id)) == 1
+
+    await _upsert_imports(repository, repo_id, [])
+    assert await _import_rows(session_factory, repo_id) == []
+
+
+async def _markers(session_factory: async_sessionmaker[Any], repo_id: uuid.UUID) -> list[str]:
+    async with session_factory() as session:
+        rows = await session.execute(
+            select(IndexModuleImportFileRow.file_path).where(
+                IndexModuleImportFileRow.repo_id == repo_id
+            )
+        )
+        return sorted(r[0] for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_extraction_marker_is_written_with_zero_imports_not_when_extraction_failed(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(repository, repo_id, [], file_path="src/empty.ts")
+    await _upsert_imports(repository, repo_id, None, file_path="src/failed.ts")  # type: ignore[arg-type]
+    assert await _markers(session_factory, repo_id) == ["src/empty.ts"]
+    await _upsert_imports(repository, repo_id, [], file_path="src/empty.ts")  # idempotent
+    await repository.delete_file(repo_id=repo_id, pr_number=0, file_path="src/empty.ts")
+    assert await _markers(session_factory, repo_id) == []
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_runs_the_resolver_off_the_event_loop_thread(
+    repository: IndexingRepository, repo_id: uuid.UUID
+) -> None:
+    import threading
+
+    await _upsert_imports(repository, repo_id, [ModuleImport("m1", None, 1)])
+    threads: list[int] = []
+
+    def resolve(_file_path: str, spec: str) -> str | None:
+        threads.append(threading.get_ident())
+        return f"{spec}.ts"
+
+    assert await repository.reresolve_imports(repo_id=repo_id, resolve=resolve, removed=[]) == 1
+    assert threads
+    assert threading.get_ident() not in threads
+
+
+@pytest.mark.asyncio
+async def test_module_imports_delete_file_removes_only_that_files_rows(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(repository, repo_id, [ModuleImport("./a", None, 1)])
+    await _upsert_imports(
+        repository, repo_id, [ModuleImport("./b", None, 1)], file_path="src/bar.ts"
+    )
+    await repository.delete_file(repo_id=repo_id, pr_number=0, file_path="src/foo.ts")
+    assert [r[1] for r in await _import_rows(session_factory, repo_id)] == ["src/bar.ts"]
+
+
+@pytest.mark.asyncio
+async def test_module_imports_not_written_for_a_pr_scoped_job(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(repository, repo_id, [ModuleImport("./a", None, 1)])
+    await _upsert_imports(repository, repo_id, [ModuleImport("./evil", None, 1)], pr_number=7)
+    assert [r[2] for r in await _import_rows(session_factory, repo_id)] == ["./a"]
+
+
+@pytest.mark.asyncio
+async def test_module_imports_roll_back_with_the_chunk_write(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    # Over-long file_path makes the import insert fail after chunks were queued.
+    long_path = "x/" * 3000
+    with pytest.raises(IndexingRepositoryError):
+        await _upsert_imports(
+            repository, repo_id, [ModuleImport("./a", None, 1)], file_path=long_path
+        )
+    assert await _import_rows(session_factory, repo_id) == []
+
+
+@pytest.mark.asyncio
+async def test_module_imports_cascade_when_repo_deleted(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await _upsert_imports(repository, repo_id, [ModuleImport("./a", None, 1)])
+    async with session_factory() as session, session.begin():
+        await session.execute(text("DELETE FROM repo WHERE id = :i"), {"i": repo_id})
+    assert await _import_rows(session_factory, repo_id) == []
+
+
+@pytest.mark.asyncio
+async def test_package_importers_finds_files_bound_to_a_package_init(
+    repository: IndexingRepository, repo_id: uuid.UUID
+) -> None:
+    await _upsert_imports(repository, repo_id, [ModuleImport("pkg", "pkg/__init__.py", 1)])
+    await _upsert_imports(
+        repository, repo_id, [ModuleImport("other", "other/__init__.py", 1)], file_path="src/bar.ts"
+    )
+    found = await repository.package_importers(repo_id=repo_id, init_paths=["pkg/__init__.py"])
+    assert found == ["src/foo.ts"]
+    assert await repository.package_importers(repo_id=repo_id, init_paths=[]) == []
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_resolves_unresolved_pairs_across_batches(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    # More pairs than one 2000-row VALUES batch; every third specifier stays unresolved.
+    n = 4500
+    await _upsert_imports(
+        repository, repo_id, [ModuleImport(f"m{i}", None, i + 1) for i in range(n)]
+    )
+
+    def resolve(_file_path: str, spec: str) -> str | None:
+        i = int(spec[1:])
+        return None if i % 3 == 0 else f"{spec}.ts"
+
+    changed = await repository.reresolve_imports(repo_id=repo_id, resolve=resolve, removed=[])
+    assert changed == n - len(range(0, n, 3))
+    rows = await _import_rows(session_factory, repo_id)
+    assert len(rows) == n
+    assert sum(1 for r in rows if r[3] is None) == len(range(0, n, 3))
+    assert all(r[3] == f"{r[2]}.ts" for r in rows if r[3] is not None)
+
+
+@pytest.mark.asyncio
+async def test_permanent_failure_writes_a_flagged_marker_keeps_rows_and_success_clears_the_flag(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    async def _flag() -> list[bool]:
+        async with session_factory() as session:
+            rows = await session.execute(
+                select(IndexModuleImportFileRow.failed).where(
+                    IndexModuleImportFileRow.repo_id == repo_id
+                )
+            )
+            return [r[0] for r in rows]
+
+    await _upsert_imports(repository, repo_id, [ModuleImport("lodash", None, 2)])
+    assert await _flag() == [False]
+    await repository.upsert_file(
+        repo_id=repo_id,
+        pr_number=0,
+        file_path="src/foo.ts",
+        chunks=[_chunk(file_path="src/foo.ts")],
+        embeddings=[_vector()],
+        nodes=[],
+        edges=(),
+        module_imports=None,
+        module_imports_failed=True,
+    )
+    assert await _flag() == [True]
+    assert len(await _import_rows(session_factory, repo_id)) == 1  # rows kept
+    await _upsert_imports(repository, repo_id, [])
+    assert await _flag() == [False]

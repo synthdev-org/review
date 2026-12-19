@@ -60,7 +60,9 @@ def downgrade() -> None:
     # this data is this downgrade's very definition, not a new data-loss bug
     # it introduces" reasoning `0006_memory_entry_signal_variant.py`'s own
     # downgrade already establishes for an analogous case.
-    op.execute("DELETE FROM job_queue WHERE job_type = 'MEMORY_REACTION_POLL'")
+    # Any type name longer than the narrow column: MEMORY_REACTION_POLL and the
+    # later ARCHITECTURE_RULE_INFERENCE.
+    op.execute("DELETE FROM job_queue WHERE length(job_type) > 6")
     op.alter_column(
         "job_queue",
         "job_type",

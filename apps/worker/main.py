@@ -124,6 +124,10 @@ from adapter.llm.litellm_client import LiteLLMClient
 from adapter.product_knowledge.client import ClientTimeouts
 from adapter.product_knowledge.factory import ProviderClientFactory
 from adapter.product_knowledge.provider_resolver import FailOpenProviderResolver
+from adapter.storage.architecture_rule_inference_repository import (
+    PostgresArchitectureRuleInferenceStore,
+)
+from adapter.storage.architecture_rule_repository import PostgresArchitectureRuleRepository
 from adapter.storage.context_query import PostgresGraphQuery, PostgresSimilarityQuery
 from adapter.storage.engine import create_session_factory, create_storage_engine
 from adapter.storage.indexing_repository import IndexingRepository
@@ -139,6 +143,7 @@ from adapter.telemetry.sdk import (
 )
 from apps.worker.dispatch import DispatchFlags, run_dispatch_loop
 from apps.worker.logging_config import configure_logging
+from apps.worker.rule_inventory import RuleInventoryGauge
 from apps.worker.settings import WorkerSettings
 from findings.redact import NoOpTextRedactor, TextRedactor
 from indexing.embedding import EmbeddingError
@@ -147,11 +152,14 @@ from llmgateway.client import LLMClient
 from llmgateway.exceptions import LLMError
 from llmgateway.routing import FallbackModelRoutingResolver
 from llmgateway.startup_check import check_llm_reachable
+from memory.architecture_rule_inference import ArchitectureRuleInferenceJobDependencies
 from memory.reaction_poll import MemoryReactionPollJobDependencies
+from review.architecture_review import ArchitectureReviewStep, ArchitectureRuleReader
 from review.config import (
     NoViableStepConfigurationError,
     StepEnablement,
     StepTimeouts,
+    architecture_review_can_produce_value,
     check_step_configuration_viable,
     context_builder_can_produce_value,
     intent_summary_can_produce_value,
@@ -469,10 +477,25 @@ def _build_memory_reaction_poll_deps(
     )
 
 
+def _build_architecture_rule_inference_deps(
+    settings: WorkerSettings, session_factory: async_sessionmaker[AsyncSession]
+) -> ArchitectureRuleInferenceJobDependencies:
+    """The rule-inference job's aggregation reader and proposal store (one adapter)."""
+    store = PostgresArchitectureRuleInferenceStore(session_factory)
+    return ArchitectureRuleInferenceJobDependencies(
+        reader=store,
+        store=store,
+        enabled=settings.architecture_rule_inference_enabled,
+        imports_enabled=settings.index_module_imports_enabled,
+    )
+
+
 def _build_indexing_deps(
     tree_fetcher: GitHubTreeFetcher,
     embedding_client: LocalONNXEmbeddingClient,
     index_repository: IndexingRepository,
+    *,
+    module_imports_enabled: bool = True,
 ) -> IndexingJobDependencies:
     """Bundle the indexing domain's four Protocol-typed dependencies
     — `IndexingRepository` implements both `IndexRepository` and
@@ -484,6 +507,8 @@ def _build_indexing_deps(
         embedding_client=embedding_client,
         index_repository=index_repository,
         commit_tracker=index_repository,
+        import_reresolver=index_repository,
+        module_imports_enabled=module_imports_enabled,
     )
 
 
@@ -752,6 +777,10 @@ def _build_step_enablement(settings: WorkerSettings) -> StepEnablement:
         context_builder_enabled=settings.context_builder_enabled,
         intent_summary_enabled=settings.intent_summary_enabled,
         spec_review_enabled=settings.spec_review_enabled,
+        architecture_review_enabled=settings.architecture_review_enabled,
+        architecture_review_question_pass_enabled=(
+            settings.architecture_review_question_pass_enabled
+        ),
         review_generation_enabled=settings.review_generation_enabled,
         verification_enabled=settings.verification_enabled,
         output_enabled=settings.output_enabled,
@@ -778,6 +807,9 @@ def _build_step_timeouts(settings: WorkerSettings) -> StepTimeouts:
         intent_summary_step_timeout_seconds=settings.intent_summary_step_timeout_seconds,
         review_generation_step_timeout_seconds=settings.review_generation_step_timeout_seconds,
         spec_review_step_timeout_seconds=settings.spec_review_step_timeout_seconds,
+        architecture_review_step_timeout_seconds=(
+            settings.architecture_review_step_timeout_seconds
+        ),
         verification_step_timeout_seconds=settings.verification_step_timeout_seconds,
         output_step_timeout_seconds=settings.output_step_timeout_seconds,
     )
@@ -817,6 +849,26 @@ def _check_step_configuration(
         },
     )
     return enablement, timeouts
+
+
+def architecture_question_pass_budget(settings: WorkerSettings) -> tuple[float, float]:
+    """``(llm_call_timeout, question_pass_deadline)`` for the architecture step: the
+    deadline is ``llm_timeout + 5s`` slack, clamped to what is left of the step timeout
+    after the boundary check (minus 1s), so the step degrades before the registry's
+    timeout. Floored at 1s; a clamp is logged."""
+    wanted = settings.llm_timeout_seconds + 5.0
+    room = (
+        settings.architecture_review_step_timeout_seconds
+        - settings.architecture_review_internal_timeout_seconds
+        - 1.0
+    )
+    deadline = max(1.0, min(wanted, room))
+    if deadline < wanted:
+        logging.getLogger(__name__).warning(
+            "architecture-review question-pass budget clamped to fit the step timeout",
+            extra={"wanted_seconds": wanted, "budget_seconds": deadline},
+        )
+    return min(settings.llm_timeout_seconds, deadline), deadline
 
 
 class _LLMStepKwargs(TypedDict):
@@ -874,6 +926,7 @@ def _build_review_registry(
     show_nits_resolver: ShowNitsResolver | None = None,
     classifier: ClassifierVerification | None = None,
     commit_source: GitHubCommitSource | None = None,
+    architecture_rule_reader: ArchitectureRuleReader | None = None,
 ) -> StepRegistry:
     """Construct the macro-step registry `REVIEW` jobs dispatch to.
 
@@ -963,7 +1016,16 @@ def _build_review_registry(
         "intent_summary": intent_summary_can_produce_value(enablement),
         # Needs verification too: spec findings are never posted unverified.
         "spec_review": spec_review_can_produce_value(enablement),
+        "architecture_review": architecture_review_can_produce_value(enablement),
     }
+
+    # Logs a clamp once; computed only when the step and its question pass will run.
+    question_pass_budget = (
+        architecture_question_pass_budget(settings)
+        if enabled_mapping["architecture_review"]
+        and enablement.architecture_review_question_pass_enabled
+        else (settings.llm_timeout_seconds, settings.llm_timeout_seconds)
+    )
 
     # The one shared chain-resolution function —
     # also used by `review.config.check_step_configuration_viable`'s own
@@ -1088,6 +1150,23 @@ def _build_review_registry(
                 depends_on=resolved["spec_review"],
                 shrink=review_context.shrink,
             ),
+            ArchitectureReviewStep(
+                architecture_rule_reader,
+                diff_fetcher,
+                tree_fetcher,
+                redactor=redactor,
+                internal_timeout_seconds=float(
+                    settings.architecture_review_internal_timeout_seconds
+                ),
+                depends_on=resolved["architecture_review"],
+                llm_client=llm_client,
+                model_resolver=model_resolver,
+                question_pass_enabled=enablement.architecture_review_question_pass_enabled,
+                model=settings.llm_model,
+                max_diff_bytes=settings.llm_max_diff_bytes,
+                timeout=question_pass_budget[0],
+                question_pass_deadline_seconds=question_pass_budget[1],
+            ),
             VerificationStep(
                 llm_client,
                 **llm_step_kwargs,
@@ -1128,6 +1207,7 @@ async def _run_dispatch_loop_forever(
     settings: WorkerSettings,
     worker_id: str,
     http_client: httpx.AsyncClient,
+    architecture_rule_inference_deps: ArchitectureRuleInferenceJobDependencies | None = None,
 ) -> None:
     """The one seam `main()` exposes for the dispatch loop itself — real in
     production, substituted with a no-op fake in
@@ -1156,6 +1236,7 @@ async def _run_dispatch_loop_forever(
                 dry_run=settings.dry_run,
                 review_quality_v2=settings.review_quality_v2_enabled,
             ),
+            architecture_rule_inference_deps=architecture_rule_inference_deps,
         )
     finally:
         await http_client.aclose()
@@ -1301,6 +1382,7 @@ def _build_registry_wiring(
         FailClosedShowNitsResolver(setting_repository),
         _build_classifier_verification(settings, setting_repository, redactor),
         _build_commit_source(settings, github.token_provider, github.http_client),
+        PostgresArchitectureRuleRepository(session_factory),
     )
     return registry, memory_repository
 
@@ -1315,8 +1397,15 @@ def _build_job_dependencies(
     memory_repository: PostgresMemoryRepository,
 ) -> tuple[IndexingJobDependencies, MemoryReactionPollJobDependencies]:
     """Build the non-review job dependencies (indexing, memory reaction polling)."""
-    index_repository = IndexingRepository(session_factory)
-    indexing_deps = _build_indexing_deps(tree_fetcher, embedding_client, index_repository)
+    index_repository = IndexingRepository(
+        session_factory, module_imports_enabled=settings.index_module_imports_enabled
+    )
+    indexing_deps = _build_indexing_deps(
+        tree_fetcher,
+        embedding_client,
+        index_repository,
+        module_imports_enabled=settings.index_module_imports_enabled,
+    )
     # Reuses `token_provider`/`github_http_client`/`memory_repository`, no second
     # token cache, no second connection pool.
     reaction_fetcher = _build_reaction_fetcher(settings, token_provider, github_http_client)
@@ -1381,12 +1470,26 @@ async def _run(
         settings,
         worker_id,
         github_http_client,
+        _build_architecture_rule_inference_deps(settings, session_factory),
     )
     # The heartbeat task is started only when telemetry is configured,
     # per US10 — see `heartbeat_task_scope`'s own docstring for the
     # create/cancel sequencing shared with `apps/webhook_api/main.py`.
-    async with heartbeat_task_scope(telemetry_enabled):
-        await dispatch_loop_forever
+    inventory_task = (
+        asyncio.create_task(
+            RuleInventoryGauge(
+                PostgresArchitectureRuleRepository(session_factory).count_by_status_and_kind
+            ).run_forever()
+        )
+        if telemetry_enabled
+        else None
+    )
+    try:
+        async with heartbeat_task_scope(telemetry_enabled):
+            await dispatch_loop_forever
+    finally:
+        if inventory_task is not None:
+            inventory_task.cancel()
 
 
 def main() -> None:

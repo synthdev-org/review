@@ -274,6 +274,7 @@ def _build_registry(
         context_builder_enabled=False,
         intent_summary_enabled=False,
         spec_review_enabled=False,
+        architecture_review_enabled=False,  # no rule store in the local CLI
     )
     resolved = resolve_review_pipeline_depends_on(enablement)
 

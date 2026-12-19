@@ -31,6 +31,10 @@ describe("Layout", () => {
     );
     expect(screen.getByRole("link", { name: /users/i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /single sign-on/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /architecture rules/i })).toHaveAttribute(
+      "href",
+      "/architecture-rules"
+    );
   });
 
   it("Viewer: hides the Users nav link entirely", () => {

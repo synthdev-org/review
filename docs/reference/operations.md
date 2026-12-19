@@ -450,9 +450,22 @@ because spec findings are never posted unverified.
 **Timeouts.** `REVIEW_WORKER_SPEC_REVIEW_INTERNAL_TIMEOUT_SECONDS` (default 45)
 must stay below `REVIEW_WORKER_SPEC_REVIEW_STEP_TIMEOUT_SECONDS` (default 60),
 or the Worker refuses to start. The step timeout is part of the stuck-job
-threshold sum, now 575 seconds, so
-`REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS` defaults to 660 (it was
-600); a custom value below the sum also fails startup.
+threshold sum, now 695 seconds (it includes the `architecture_review` step's
+60-second timeout), so `REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS`
+defaults to 720 (it was 660); a custom value below the sum without the architecture step also fails startup,
+and the error names the value to set. The `architecture_review` timeout counts
+only while `REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED=true` (the default). A
+deployment that pins the threshold at 660 (or any value from 635 up to 694)
+starts with a warning and an effective threshold of 695; raise it to 720 to
+silence the warning. A value below 635 still fails startup.
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS` (default 20) bounds
+the boundary check. The question pass then gets its own `REVIEW_WORKER_LLM_TIMEOUT_SECONDS`
+budget, so internal timeout + LLM timeout + 5 must stay below
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_STEP_TIMEOUT_SECONDS` (default 60).
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_QUESTION_PASS_ENABLED=false` (restart) turns off
+only the architecture LLM question pass; boundary-rule findings keep running.
+Watch `review.architecture_review.question_pass_total` and
+`dropped_no_evidence_total` for noise before and after.
 
 ## Switching the review-quality v2 bundle on or off, and watching for empty reviews
 
@@ -614,3 +627,93 @@ first org and again for any later org the owner chooses.
    report link in your own change records.
 5. Back out at any time by setting the mode back to `shadow` or deleting the
    setting; it takes effect on the next job.
+
+## Architecture review: flags, upgrade and alerts
+
+(Spec: [`spec-architecture-review.md`](../specs/spec-architecture-review.md),
+[ADR-0017](../adr/0017-architecture-rules-as-a-memory-sibling-table.md).)
+
+**Four flags** (Worker, restart to change, all default `true`):
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED` (the whole step),
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_QUESTION_PASS_ENABLED` (only the LLM question pass),
+`REVIEW_WORKER_ARCHITECTURE_RULE_INFERENCE_ENABLED` (the inference job) and
+`REVIEW_WORKER_INDEX_MODULE_IMPORTS_ENABLED` (recording imports at index time). With no approved
+rules the boundary check does nothing. The new job type is `ARCHITECTURE_RULE_INFERENCE`. The
+stuck-job threshold must be at least 695 seconds; its default is 720.
+
+**Upgrade order.** Run migrations `0012` (`architecture_rule`) and `0013` (`index_module_import`)
+first, then the Admin API, then the Worker. Compose does this through its `migrate` service. **Helm
+users must run `alembic upgrade head` before `helm upgrade`** (see the Helm section above): the
+chart has no migrate hook, and a new Worker against the old schema fails every index job.
+
+**One-time full re-index.** `index_module_import` fills only as files are indexed. Until a repo has
+had one full default-branch re-index, inference reports `skipped_no_data`. To check a repo:
+
+```sql
+SELECT count(*) FROM index_module_import i JOIN repo r ON r.id = i.repo_id
+WHERE r.full_name = 'acme/widgets' AND i.pr_number = 0;  -- expect > 0 after the re-index
+```
+
+**Skipped inference runs.** A run that did nothing (`skipped_no_data` and similar) is flagged
+`run_skipped` so the next enqueue is throttled for one hour instead of 24. The flag is a separate
+write after the job finishes, retried once. If both attempts fail (a warning, "could not mark
+no-op inference job as skipped"), the run is throttled for the full 24 hours. Nothing is lost.
+
+**Alert on these counters.** `review.architecture_review.degraded_total` by `reason` (a steady
+`rule_store`, `fetch` or `timeout` is a fault), a rising `reason="tree_truncated"` share (the repo is
+too large to list; imports stay raw), `review.architecture_rule_inference.runs_total{outcome="failed"}`,
+the resolved-import rate (`review.architecture_review.imports_total` with `resolved` over all; a
+low rate means rules match on raw specifiers only), and `rules_evaluated_total` against
+`boundary_findings_total` (many rules and no matches for weeks means the rules are wrong or stale).
+`review.findings.deduped_total{kind="smell_architecture"}` counts a smell and an architecture
+finding folded on one line.
+
+**Rollback.** Turn the four flags off and restart. Migrations stay applied and inert. To downgrade
+`0013`, set `INDEX_MODULE_IMPORTS_ENABLED=false` and deploy first; to downgrade `0012`, turn the review
+and inference flags off and deploy first. Inferred-rule cleanup is in the next section.
+
+**Turning `INDEX_MODULE_IMPORTS_ENABLED` off and on again.** While it is off, import rows stop
+updating and go stale. After you turn it on, re-index each repo before you rely on inference or on
+resolved imports. Inference skips a repo whose import coverage is below 90% of its indexed files,
+but that check only counts rows; it cannot tell that they are out of date.
+
+**Question-pass timeout.** The question pass gets `REVIEW_WORKER_LLM_TIMEOUT_SECONDS` plus 5
+seconds, cut at startup to `architecture_review_step_timeout_seconds` minus the internal timeout
+minus 1 second. The worker logs a warning when it cuts the budget. It never refuses to start for this.
+
+**Turning `INDEX_MODULE_IMPORTS_ENABLED` off and on again.** While it is off, import rows stop
+updating and go stale. After you turn it on, re-index each repo before you rely on inference or on
+resolved imports. Inference skips a repo whose import coverage is below 90% of its indexed files,
+but that check does not detect rows that are out of date; it only counts them.
+
+**Question-pass timeout.** The question pass gets `REVIEW_WORKER_LLM_TIMEOUT_SECONDS` plus 5
+seconds, cut at startup to `architecture_review_step_timeout_seconds` minus the internal timeout
+minus 1 second. The worker logs a warning when it cuts the budget. It never refuses to start for this.
+
+## Architecture rule inference (proposed boundary rules)
+
+After a default-branch `INDEX` job succeeds, the Worker enqueues one
+`ARCHITECTURE_RULE_INFERENCE` job per repo per 24 hours. The job reads the
+repo's default-branch `index_module_import` rows and creates `pending`,
+`inferred` boundary rules (at most 20 per run) for an Admin to approve. A
+pending rule has no effect on any review. A repo indexed before this release
+reports `skipped_no_data`, or `skipped_low_coverage` while fewer than 90% of its indexed
+supported-language files have import rows, until one full default-branch re-index has filled
+`index_module_import`.
+
+**Rollback.** Set `REVIEW_WORKER_ARCHITECTURE_RULE_INFERENCE_ENABLED=false` and
+restart: no job is enqueued and a queued one does nothing. Proposals already
+created stay `pending` and harmless. The Admin screen and API cannot delete inferred rules
+(409; disable them instead, or reject pending ones), so to remove them run:
+
+```sql
+DELETE FROM architecture_rule WHERE source = 'inferred' AND status = 'pending';
+-- verify: expect 0
+SELECT count(*) FROM architecture_rule WHERE source = 'inferred' AND status = 'pending';
+```
+
+A rejected inferred rule records "do not propose this again" (an Admin can re-enable it from the screen), so deleting any inferred rule is
+refused in the Admin screen and API (409). Delete it in SQL only if you want inference to propose that pair again.
+
+Watch `review.architecture_rule_inference.runs_total{outcome}` (a steady
+`failed` means the aggregation is timing out) and `enqueue_total{outcome}`.

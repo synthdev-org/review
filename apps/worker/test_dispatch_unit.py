@@ -258,3 +258,46 @@ async def test_dispatch_loop_survives_claim_errors_idle_polls_and_job_bugs() -> 
 
     assert q.failed == [bad.id]  # the claimed job the bug hit is marked FAILED, not left CLAIMED
     assert q.done == []
+
+
+class _SkipQueue:
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.calls = 0
+
+    async def mark_run_skipped(self, job_id: uuid.UUID) -> None:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RuntimeError("db blip")
+
+
+async def _dispatch_skipped_inference(monkeypatch: pytest.MonkeyPatch, queue: _SkipQueue) -> None:
+    async def runner(*_: Any, **__: Any) -> str:
+        return "skipped_no_data"
+
+    monkeypatch.setattr(dispatch, "run_architecture_rule_inference_job", runner)
+    await dispatch._dispatch_claimed_job(
+        _job(JobType.ARCHITECTURE_RULE_INFERENCE),
+        review_registry=cast(StepRegistry, _Registry()),
+        indexing_deps=_INDEXING,
+        memory_reaction_poll_deps=_MEMORY,
+        dry_run=True,
+        architecture_rule_inference_deps=cast(Any, object()),
+        job_queue=cast(JobQueueRepository, queue),
+    )
+
+
+async def test_skip_marker_failure_is_retried_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    queue = _SkipQueue(failures=1)
+    await _dispatch_skipped_inference(monkeypatch, queue)
+    assert queue.calls == 2
+
+
+async def test_skip_marker_failing_twice_is_swallowed_after_one_retry(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    queue = _SkipQueue(failures=5)
+    with caplog.at_level(logging.WARNING):
+        await _dispatch_skipped_inference(monkeypatch, queue)  # must not raise
+    assert queue.calls == 2
+    assert "could not mark no-op inference job as skipped" in caplog.text

@@ -48,11 +48,12 @@ from typing import Literal
 import tree_sitter_go as _tsgo
 import tree_sitter_php as _tsphp
 import tree_sitter_python as _tspython
+import tree_sitter_rust as _tsrust
 import tree_sitter_typescript as _tstypescript
 from pydantic import BaseModel, ConfigDict
 from tree_sitter import Language, Node, Parser, Tree
 
-ChunkLanguage = Literal["typescript", "tsx", "php", "go", "python"]
+ChunkLanguage = Literal["typescript", "tsx", "php", "go", "python", "rust"]
 
 # From spec-indexing.md's "Open assumptions pending validation" #2 — not tuned against real
 # retrieval quality yet, a starting default.
@@ -143,7 +144,14 @@ _LANGUAGES: dict[ChunkLanguage, Language] = {
     "php": Language(_tsphp.language_php()),
     "go": Language(_tsgo.language()),
     "python": Language(_tspython.language()),
+    "rust": Language(_tsrust.language()),
 }
+
+
+def tree_sitter_language(language: ChunkLanguage) -> Language:
+    """The compiled Tree-sitter grammar for ``language`` (shared with ``module_imports``)."""
+    return _LANGUAGES[language]
+
 
 _EXTENSION_LANGUAGE: dict[str, ChunkLanguage] = {
     ".ts": "typescript",
@@ -151,13 +159,14 @@ _EXTENSION_LANGUAGE: dict[str, ChunkLanguage] = {
     ".php": "php",
     ".go": "go",
     ".py": "python",
+    ".rs": "rust",
 }
 
 
 def language_for_path(path: str) -> ChunkLanguage | None:
     """Map a file's extension to the ``ChunkLanguage`` ``chunk_file``
     expects, or ``None`` if the extension isn't in scope
-    (``.ts``/``.tsx``/``.php``/``.go``/``.py``, per US9). Shared by
+    (``.ts``/``.tsx``/``.php``/``.go``/``.py``/``.rs``, per US9). Shared by
     ``indexing/prefilter.py``'s extension filter and the pipeline,
     which both need the same extension→language mapping.
     """
@@ -203,6 +212,7 @@ _LEAF_TYPES: dict[ChunkLanguage, frozenset[str]] = {
     # an entire multi-type group as a single, mis-labeled unit).
     "go": frozenset({"function_declaration", "method_declaration"}),
     "python": frozenset({"function_definition"}),
+    "rust": frozenset({"function_item", "struct_item", "enum_item", "union_item", "type_item"}),
 }
 
 _CONTAINER_TYPES: dict[ChunkLanguage, frozenset[str]] = {
@@ -211,6 +221,9 @@ _CONTAINER_TYPES: dict[ChunkLanguage, frozenset[str]] = {
     "php": frozenset({"class_declaration", "interface_declaration", "trait_declaration"}),
     "go": frozenset(),
     "python": frozenset({"class_definition"}),
+    # `mod_item` is not a container: it is walked through, so its functions
+    # chunk like top-level ones.
+    "rust": frozenset({"impl_item", "trait_item"}),
 }
 
 # `const Button = (): string => {...}` / `const helper = function() {...}` —
@@ -234,6 +247,7 @@ _IMPORT_TYPES: dict[ChunkLanguage, frozenset[str]] = {
     "php": frozenset({"namespace_use_declaration"}),
     "go": frozenset({"import_declaration"}),
     "python": frozenset({"import_statement", "import_from_statement"}),
+    "rust": frozenset({"use_declaration"}),
 }
 
 
@@ -270,7 +284,7 @@ def chunk_file(language: ChunkLanguage, path: str, content: bytes) -> ChunkResul
         ) from exc
 
     try:
-        parser = Parser(_LANGUAGES[language])
+        parser = Parser(tree_sitter_language(language))
         tree = parser.parse(content)
         chunks = _build_chunks(tree.root_node, language=language, path=path, content=content)
     except ChunkParseError:
@@ -425,6 +439,13 @@ def _symbol_name(node: Node) -> str | None:
     name_node = node.child_by_field_name("name")
     if name_node is not None and name_node.text is not None:
         return name_node.text.decode("utf-8", errors="replace")
+
+    # Rust `impl` blocks have no `name`; the implemented type names them.
+    type_node = node.child_by_field_name("type") if node.type == "impl_item" else None
+    if type_node is not None and type_node.type == "generic_type":  # `Foo<T>` -> `Foo`
+        type_node = type_node.child_by_field_name("type") or type_node
+    if type_node is not None and type_node.text is not None:
+        return type_node.text.decode("utf-8", errors="replace")
 
     return None
 

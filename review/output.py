@@ -150,6 +150,8 @@ def _record_findings_metrics(merge_result: MergeResult) -> None:
         )
         for category, count in dropped.items():
             _findings_dropped_by_ceiling_total.add(count, {"category": category})
+        for winner, count in Counter(merge_result.smell_architecture_winners).items():
+            _findings_deduped_total.add(count, {"kind": "smell_architecture", "winner": winner})
         if not dropped:
             # Zero is still recorded, so "no drops" differs from "not recorded".
             _findings_dropped_by_ceiling_total.add(0, {"category": "none"})

@@ -62,8 +62,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from opentelemetry import metrics
@@ -73,6 +74,13 @@ from adapter.storage.queue import JobQueueRepository
 from adapter.storage.schemas import ClaimedJob
 from adapter.telemetry.sdk import clamp_clock_skew_duration_seconds, suppress_telemetry_errors
 from indexing.pipeline import IndexingJobDependencies, IndexingJobFailedError, run_indexing_job
+from indexing.repository import IndexCommitTracker
+from memory.architecture_rule_inference import (
+    ArchitectureRuleInferenceJobDependencies,
+    ArchitectureRuleInferenceJobFailedError,
+    ArchitectureRuleInferenceJobPayload,
+    run_architecture_rule_inference_job,
+)
 from memory.reaction_poll import (
     MemoryReactionPollJobDependencies,
     MemoryReactionPollJobFailedError,
@@ -95,6 +103,23 @@ meter = metrics.get_meter("review.queue")
 
 _completed_counter = meter.create_counter(
     "review.queue.completed_total", description="Jobs that reached a terminal DONE/FAILED status."
+)
+_inference_enqueue_counter = metrics.get_meter("review.architecture_rule_inference").create_counter(
+    "review.architecture_rule_inference.enqueue_total",
+    description="Rule-inference enqueue attempts after a default-branch index job, by outcome.",
+)
+_backfill_reindex_counter = metrics.get_meter("review.architecture_rule_inference").create_counter(
+    "review.architecture_rule_inference.backfill_reindex_total",
+    description="Full re-index requests after a low-import-coverage inference skip, by outcome.",
+)
+BACKFILL_REINDEX_INTERVAL = timedelta(hours=24)
+# At most one inference job per repo per interval (assumption pending validation).
+INFERENCE_ENQUEUE_INTERVAL = timedelta(hours=24)
+# A skipped run (no data, low coverage, imports disabled) does nothing, so it throttles
+# re-enqueue for a shorter time; still bounded so every push does not enqueue one.
+INFERENCE_SKIPPED_ENQUEUE_INTERVAL = timedelta(hours=1)
+_INFERENCE_NO_OP_OUTCOMES = frozenset(
+    {"skipped_low_coverage", "skipped_no_data", "skipped_imports_disabled"}
 )
 _job_duration_histogram = meter.create_histogram(
     "review.job.duration_seconds",
@@ -191,6 +216,95 @@ async def _run_memory_reaction_poll(
     )
 
 
+async def _enqueue_rule_inference_after_index(
+    job: ClaimedJob, job_queue: JobQueueRepository
+) -> None:
+    """Enqueue the rule-inference job after a default-branch (``pr_number == 0``)
+    ``INDEX`` job. Never raises: an enqueue error is logged and counted and must
+    not fail or retry the ``INDEX`` job."""
+    if job.payload.get("pr_number") != 0:
+        return
+    outcome = "error"
+    try:
+        org_id = uuid.UUID(str(job.payload["org_id"]))
+        repo_id = uuid.UUID(str(job.payload["repo_id"]))
+        enqueued = await job_queue.enqueue_if_none_within(
+            JobType.ARCHITECTURE_RULE_INFERENCE,
+            {
+                "org_id": str(org_id),
+                "repo_id": str(repo_id),
+                **{
+                    k: job.payload[k]
+                    for k in ("installation_id", "repo_full_name", "commit_sha")
+                    if k in job.payload
+                },
+            },
+            org_id=org_id,
+            repo_id=repo_id,
+            interval=INFERENCE_ENQUEUE_INTERVAL,
+            # A backfill re-index exists to give a just-skipped inference run its data: do not
+            # let that run's short skip window swallow the follow-up.
+            skipped_interval=(
+                timedelta(0)
+                if job.payload.get("reindex_all")
+                else INFERENCE_SKIPPED_ENQUEUE_INTERVAL
+            ),
+        )
+        outcome = "enqueued" if enqueued is not None else "skipped_interval"
+    except Exception:
+        logger.warning(
+            "rule inference enqueue failed (index job unaffected)",
+            extra={"job_id": str(job.id)},
+            exc_info=True,
+        )
+    with suppress_telemetry_errors(logger, "rule inference enqueue telemetry failed"):
+        _inference_enqueue_counter.add(1, {"outcome": outcome})
+
+
+async def _enqueue_backfill_reindex(
+    job: ClaimedJob, job_queue: JobQueueRepository, commit_tracker: IndexCommitTracker
+) -> None:
+    """Repos indexed before import extraction shipped have no import rows, so inference stays
+    at low coverage. Request one full re-index of the default branch, at most once per 24h per
+    repo and once per commit. Skipped as stale when the repo has been indexed past the
+    inference job's commit (a re-index of it would overwrite newer data). Never raises."""
+    outcome = "error"
+    try:
+        payload = ArchitectureRuleInferenceJobPayload.model_validate(job.payload)
+        if payload.installation_id is None or not payload.repo_full_name or not payload.commit_sha:
+            outcome = "skipped_no_source"
+        elif (
+            await commit_tracker.get_last_indexed_commit(repo_id=payload.repo_id)
+            != payload.commit_sha
+        ):
+            outcome = "skipped_stale"
+        else:
+            enqueued = await job_queue.enqueue_if_none_within(
+                JobType.INDEX,
+                {
+                    "org_id": str(payload.org_id),
+                    "repo_id": str(payload.repo_id),
+                    "installation_id": payload.installation_id,
+                    "repo_full_name": payload.repo_full_name,
+                    "pr_number": 0,
+                    "commit_sha": payload.commit_sha,
+                    "force_full_tree_fallback": True,
+                    "reindex_all": True,
+                },
+                org_id=payload.org_id,
+                repo_id=payload.repo_id,
+                interval=BACKFILL_REINDEX_INTERVAL,
+                marker_key="reindex_all",
+                once_per_payload_key="commit_sha",
+            )
+            outcome = "enqueued" if enqueued is not None else "skipped_interval"
+    except Exception:
+        logger.warning("backfill re-index enqueue failed", exc_info=True)
+    logger.info("backfill re-index requested", extra={"outcome": outcome})
+    with suppress_telemetry_errors(logger, "backfill re-index telemetry failed"):
+        _backfill_reindex_counter.add(1, {"outcome": outcome})
+
+
 # Dispatch one claimed job by its ``job_type``.
 #
 # ``INDEX`` jobs run through ``indexing.pipeline.run_indexing_job``
@@ -219,11 +333,45 @@ async def _dispatch_claimed_job(
     memory_reaction_poll_deps: MemoryReactionPollJobDependencies,
     dry_run: bool,
     review_quality_v2: bool = False,
+    architecture_rule_inference_deps: ArchitectureRuleInferenceJobDependencies | None = None,
+    job_queue: JobQueueRepository | None = None,
 ) -> None:
     logger.info("job dispatched", extra={"job_id": str(job.id), "job_type": job.job_type.value})
 
     if job.job_type == JobType.INDEX:
         await run_indexing_job(job.payload, indexing_deps, job_id=str(job.id))
+        if (
+            job_queue is not None
+            and architecture_rule_inference_deps is not None
+            and architecture_rule_inference_deps.enabled
+        ):
+            await _enqueue_rule_inference_after_index(job, job_queue)
+        return
+
+    if job.job_type == JobType.ARCHITECTURE_RULE_INFERENCE:
+        if architecture_rule_inference_deps is None:
+            raise ArchitectureRuleInferenceJobFailedError(detail="dependencies not configured")
+        outcome = await run_architecture_rule_inference_job(
+            job.payload, architecture_rule_inference_deps
+        )
+        if job_queue is not None and outcome in _INFERENCE_NO_OP_OUTCOMES:
+            # A skipped run did nothing: it throttles re-enqueue only for the shorter interval.
+            # The marker is a separate write from the caller's mark_done (sharing one
+            # transaction would mean threading the session through _run_claimed_job), so
+            # retry once. If both fail, the run is throttled for the full interval (24h)
+            # instead of the short skipped one: harmless, documented in operations.md.
+            for attempt in (1, 2):
+                try:
+                    await job_queue.mark_run_skipped(job.id)
+                    break
+                except Exception:  # bookkeeping only: must not fail a job that already finished
+                    logger.warning(
+                        "could not mark no-op inference job as skipped",
+                        extra={"attempt": attempt},
+                        exc_info=True,
+                    )
+        if job_queue is not None and outcome == "skipped_low_coverage":
+            await _enqueue_backfill_reindex(job, job_queue, indexing_deps.commit_tracker)
         return
 
     if job.job_type == JobType.MEMORY_REACTION_POLL:
@@ -287,6 +435,7 @@ async def _run_claimed_job(
     stuck_job_warning_threshold_seconds: float,
     dry_run: bool,
     review_quality_v2: bool = False,
+    architecture_rule_inference_deps: ArchitectureRuleInferenceJobDependencies | None = None,
 ) -> None:
     task: asyncio.Task[None] = asyncio.create_task(
         _dispatch_claimed_job(
@@ -296,13 +445,20 @@ async def _run_claimed_job(
             memory_reaction_poll_deps=memory_reaction_poll_deps,
             dry_run=dry_run,
             review_quality_v2=review_quality_v2,
+            architecture_rule_inference_deps=architecture_rule_inference_deps,
+            job_queue=job_queue,
         )
     )
     await _await_task_warning_if_stuck(task, job, stuck_job_warning_threshold_seconds)
 
     try:
         task.result()
-    except (PipelineFailedError, IndexingJobFailedError, MemoryReactionPollJobFailedError) as exc:
+    except (
+        PipelineFailedError,
+        IndexingJobFailedError,
+        MemoryReactionPollJobFailedError,
+        ArchitectureRuleInferenceJobFailedError,
+    ) as exc:
         transitioned = await _mark_terminal_and_record(job_queue, job, outcome="failed")
         logger.error(
             "job failed",
@@ -358,6 +514,7 @@ async def run_dispatch_loop(
     poll_interval_seconds: float,
     stuck_job_warning_threshold_seconds: float,
     flags: DispatchFlags = DispatchFlags(),  # frozen, safe as a default
+    architecture_rule_inference_deps: ArchitectureRuleInferenceJobDependencies | None = None,
 ) -> None:
     while True:
         try:
@@ -382,6 +539,7 @@ async def run_dispatch_loop(
                 stuck_job_warning_threshold_seconds=stuck_job_warning_threshold_seconds,
                 dry_run=flags.dry_run,
                 review_quality_v2=flags.review_quality_v2,
+                architecture_rule_inference_deps=architecture_rule_inference_deps,
             )
         except Exception as exc:
             logger.error(

@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
@@ -35,10 +35,19 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 import indexing.pipeline as pipeline_module
 from adapter.storage.engine import create_session_factory, create_storage_engine
 from adapter.storage.indexing_repository import IndexingRepository
-from adapter.storage.models import IndexChunkRow, IndexGraphEdgeRow, IndexGraphNodeRow, Org, Repo
+from adapter.storage.models import (
+    IndexChunkRow,
+    IndexGraphEdgeRow,
+    IndexGraphNodeRow,
+    IndexModuleImportFileRow,
+    IndexModuleImportRow,
+    Org,
+    Repo,
+)
 from indexing.chunk import Chunk, chunk_file
 from indexing.conftest import FakeEmbeddingClient
 from indexing.graph import GraphExtractionError, GraphResult
+from indexing.import_manifests import ImportManifests
 from indexing.pipeline import IndexingJobDependencies, IndexingJobFailedError, run_indexing_job
 from indexing.repository import IndexingRepositoryError
 from indexing.tree import (
@@ -53,6 +62,7 @@ pytestmark = pytest.mark.integration
 
 _COMMIT_1 = "1" * 40
 _COMMIT_2 = "2" * 40
+_COMMIT_3 = "3" * 40
 
 _HELPER_TS = b"function helper(): void {}\n"
 _CALLER_TS = b"function caller(): void {\n  helper();\n}\n"
@@ -527,6 +537,35 @@ async def test_full_tree_fallback_diffs_against_last_indexed_tree(
     a_chunk = next(row for row in chunks if row.file_path == "a.ts")
     assert "v2" in a_chunk.content
     assert await repository.get_last_indexed_commit(repo_id=repo_id) == _COMMIT_2
+
+
+@pytest.mark.asyncio
+async def test_reindex_all_reprocesses_every_file_of_an_already_indexed_commit(
+    repository: IndexingRepository, repo_id: uuid.UUID
+) -> None:
+    content = b"function a(): void {}\n"
+    deps = IndexingJobDependencies(
+        tree_fetcher=_MultiCommitTreeFetcher(
+            trees={_COMMIT_1: (_entry("a.ts", content, blob_sha="sha-a-1"),)},
+            content={"a.ts": content},
+        ),
+        embedding_client=FakeEmbeddingClient(),
+        index_repository=repository,
+        commit_tracker=repository,
+    )
+    await run_indexing_job(_payload(repo_id=repo_id, added=["a.ts"]), deps, job_id="job-1")
+
+    plain = await run_indexing_job(
+        _payload(repo_id=repo_id, force_full_tree_fallback=True), deps, job_id="job-2"
+    )
+    backfill = await run_indexing_job(
+        {**_payload(repo_id=repo_id, force_full_tree_fallback=True), "reindex_all": True},
+        deps,
+        job_id="job-3",
+    )
+
+    assert plain.files_processed == 0  # same commit: the tree diff is empty
+    assert backfill.files_processed == 1
 
 
 @pytest.mark.asyncio
@@ -1158,3 +1197,491 @@ async def test_whole_job_postgres_failure_leaves_cursor_untouched_and_retry_repr
     assert result.files_processed == 1
     assert await repository.get_last_indexed_commit(repo_id=repo_id) == _COMMIT_1
     assert len(await _chunk_rows(session_factory, repo_id)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Rust (spec Unit B): a Rust file indexes end to end like any other language.
+# ---------------------------------------------------------------------------
+
+_LIB_RS = b"use crate::util::helper;\n\npub fn caller() {\n    helper();\n}\n"
+_UTIL_RS = b"pub fn helper() {}\n"
+
+
+@pytest.mark.asyncio
+async def test_rust_files_are_chunked_embedded_and_graphed(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    tree_fetcher = _MultiCommitTreeFetcher(
+        trees={_COMMIT_1: (_entry("src/lib.rs", _LIB_RS), _entry("src/util.rs", _UTIL_RS))},
+        content={"src/lib.rs": _LIB_RS, "src/util.rs": _UTIL_RS},
+    )
+    deps = IndexingJobDependencies(
+        tree_fetcher=tree_fetcher,
+        embedding_client=FakeEmbeddingClient(),
+        index_repository=repository,
+        commit_tracker=repository,
+    )
+
+    result = await run_indexing_job(
+        _payload(repo_id=repo_id, added=["src/lib.rs", "src/util.rs"]), deps, job_id="job-rs"
+    )
+
+    assert (result.files_processed, result.files_failed) == (2, 0)
+    chunks = await _chunk_rows(session_factory, repo_id)
+    assert {row.file_path for row in chunks} == {"src/lib.rs", "src/util.rs"}
+    assert all(row.language == "rust" and len(row.embedding) == 384 for row in chunks)
+    nodes = await _node_rows(session_factory, repo_id)
+    assert {"caller", "helper"} <= {row.symbol_name for row in nodes}
+
+
+# ---------------------------------------------------------------------------
+# Architecture review, Phase 4: module imports persisted at index time.
+# ---------------------------------------------------------------------------
+
+_IMPORT_FILES: dict[str, bytes] = {
+    "app/main.py": b"from app import util\nimport os\n",
+    "app/util.py": b"X = 1\n",
+    "app/__init__.py": b"",
+    "web/a.ts": b"import { b } from './b';\nimport 'lodash';\n",
+    "web/b.ts": b"export const b = 1;\n",
+    "src/Svc/Handler.php": b"<?php\nuse App\\Svc\\Other;\n",
+    "src/Svc/Other.php": b"<?php\nclass Other {}\n",
+    "composer.json": b'{"autoload": {"psr-4": {"App\\\\": "src/"}}}',
+    "go.mod": b"module example.com/proj\n",
+    "cmd/main.go": b'package main\n\nimport "example.com/proj/pkg/x"\n',
+    "pkg/x/x.go": b"package x\n",
+    "src/lib.rs": b"use crate::util::thing;\nmod util;\n",
+    "src/util.rs": b"pub fn thing() {}\n",
+}
+
+
+async def _import_rows(
+    session_factory: async_sessionmaker[Any], repo_id: uuid.UUID
+) -> dict[tuple[str, str], str | None]:
+    async with session_factory() as session:
+        rows = await session.execute(
+            select(
+                IndexModuleImportRow.file_path,
+                IndexModuleImportRow.raw_specifier,
+                IndexModuleImportRow.resolved_path,
+            ).where(IndexModuleImportRow.repo_id == repo_id)
+        )
+        return {(r[0], r[1]): r[2] for r in rows}
+
+
+def _import_deps(
+    repository: IndexingRepository, files: dict[str, bytes], **kwargs: Any
+) -> IndexingJobDependencies:
+    return IndexingJobDependencies(
+        tree_fetcher=_MultiCommitTreeFetcher(
+            trees={_COMMIT_1: tuple(_entry(p, c) for p, c in files.items())}, content=dict(files)
+        ),
+        embedding_client=FakeEmbeddingClient(),
+        index_repository=repository,
+        commit_tracker=repository,
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_us_phase4_five_language_repo_persists_resolved_default_branch_imports(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    deps = _import_deps(repository, _IMPORT_FILES)
+    result = await run_indexing_job(
+        _payload(repo_id=repo_id, added=list(_IMPORT_FILES)), deps, job_id="job-1"
+    )
+    assert result.files_failed == 0
+    rows = await _import_rows(session_factory, repo_id)
+    assert rows[("web/a.ts", "./b")] == "web/b.ts"
+    assert rows[("web/a.ts", "lodash")] is None
+    assert any(f == "app/main.py" and r == "app/util.py" for (f, _), r in rows.items())
+    assert any(
+        f == "src/Svc/Handler.php" and r == "src/Svc/Other.php" for (f, _), r in rows.items()
+    )
+    assert any(f == "cmd/main.go" and r == "pkg/x" for (f, _), r in rows.items())
+    assert any(f == "src/lib.rs" and r == "src/util.rs" for (f, _), r in rows.items())
+
+
+@pytest.mark.asyncio
+async def test_us_phase4_reindex_replaces_and_removal_deletes_import_rows(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    deps = _import_deps(repository, {"web/a.ts": b"import 'x';\nimport 'y';\n"})
+    await run_indexing_job(_payload(repo_id=repo_id, added=["web/a.ts"]), deps, job_id="j1")
+    assert {s for (_, s) in await _import_rows(session_factory, repo_id)} == {"x", "y"}
+
+    deps2 = _import_deps(repository, {"web/a.ts": b"import 'y';\n"})
+    await run_indexing_job(_payload(repo_id=repo_id, modified=["web/a.ts"]), deps2, job_id="j2")
+    assert {s for (_, s) in await _import_rows(session_factory, repo_id)} == {"y"}
+
+    deps3 = IndexingJobDependencies(
+        tree_fetcher=_MultiCommitTreeFetcher(trees={_COMMIT_2: ()}),
+        embedding_client=FakeEmbeddingClient(),
+        index_repository=repository,
+        commit_tracker=repository,
+    )
+    await run_indexing_job(
+        _payload(repo_id=repo_id, commit_sha=_COMMIT_2, removed=["web/a.ts"]), deps3, job_id="j3"
+    )
+    assert await _import_rows(session_factory, repo_id) == {}
+
+
+@pytest.mark.asyncio
+async def test_us_phase4_pr_scoped_job_and_flag_off_write_no_import_rows(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    files = {"web/a.ts": b"import 'x';\n"}
+    await run_indexing_job(
+        _payload(repo_id=repo_id, pr_number=5, added=["web/a.ts"]),
+        _import_deps(repository, files),
+        job_id="j1",
+    )
+    await run_indexing_job(
+        _payload(repo_id=repo_id, added=["web/a.ts"]),
+        _import_deps(repository, files, module_imports_enabled=False),
+        job_id="j2",
+    )
+    assert await _import_rows(session_factory, repo_id) == {}
+    assert len(await _chunk_rows(session_factory, repo_id)) > 0  # indexing itself unaffected
+
+
+@pytest.mark.asyncio
+async def test_us_phase4_extraction_failure_never_fails_the_file_or_job(
+    repository: IndexingRepository,
+    repo_id: uuid.UUID,
+    session_factory: async_sessionmaker[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from indexing.module_imports import ImportParseError
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise ImportParseError("forced")
+
+    monkeypatch.setattr(pipeline_module, "extract_module_imports", boom)
+    deps = _import_deps(repository, {"web/a.ts": b"import 'x';\n"})
+    result = await run_indexing_job(_payload(repo_id=repo_id, added=["web/a.ts"]), deps, job_id="j")
+    assert result.files_failed == 0
+    assert result.files_processed == 1
+    assert len(await _chunk_rows(session_factory, repo_id)) > 0
+    assert await _import_rows(session_factory, repo_id) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_extraction_keeps_the_files_existing_import_rows(
+    repository: IndexingRepository,
+    repo_id: uuid.UUID,
+    session_factory: async_sessionmaker[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from indexing.module_imports import ParseTimeoutError
+
+    deps = _import_deps(repository, {"web/a.ts": b"import 'x';\n"})
+    await run_indexing_job(_payload(repo_id=repo_id, added=["web/a.ts"]), deps, job_id="j1")
+
+    def timeout(*_a: Any, **_k: Any) -> Any:
+        raise ParseTimeoutError("forced")
+
+    monkeypatch.setattr(pipeline_module, "extract_module_imports", timeout)
+    await run_indexing_job(_payload(repo_id=repo_id, modified=["web/a.ts"]), deps, job_id="j2")
+
+    assert {s for (_, s) in await _import_rows(session_factory, repo_id)} == {"x"}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_manifest_fetch_keeps_resolved_php_and_go_import_rows(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    await run_indexing_job(
+        _payload(repo_id=repo_id, added=list(_IMPORT_FILES)),
+        _import_deps(repository, _IMPORT_FILES),
+        job_id="j1",
+    )
+    before = await _import_rows(session_factory, repo_id)
+    assert before[("cmd/main.go", "example.com/proj/pkg/x")] == "pkg/x"
+
+    class _ManifestsDown(_MultiCommitTreeFetcher):
+        async def fetch_content(self, *, paths_with_blob_sha: Sequence[RepoTreeEntry], **kw: Any):  # type: ignore[no-untyped-def]
+            if any(e.path in ("composer.json", "go.mod") for e in paths_with_blob_sha):
+                raise RepoTreeContentFetchError(repo_full_name="o/r", detail="forced failure")
+            return await super().fetch_content(paths_with_blob_sha=paths_with_blob_sha, **kw)
+
+    deps = _import_deps(repository, _IMPORT_FILES)
+    deps = IndexingJobDependencies(
+        tree_fetcher=_ManifestsDown(
+            trees={_COMMIT_1: tuple(_entry(p, c) for p, c in _IMPORT_FILES.items())},
+            content=dict(_IMPORT_FILES),
+        ),
+        embedding_client=FakeEmbeddingClient(),
+        index_repository=repository,
+        commit_tracker=repository,
+    )
+    await run_indexing_job(
+        _payload(repo_id=repo_id, modified=["cmd/main.go", "src/Svc/Handler.php", "web/a.ts"]),
+        deps,
+        job_id="j2",
+    )
+
+    assert await _import_rows(session_factory, repo_id) == before
+
+
+@pytest.mark.asyncio
+async def test_adding_and_removing_a_file_refreshes_stored_import_resolutions(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    a_ts, b_ts = b"import { b } from './b';\n", b"export const b = 1;\n"
+
+    def deps(commit: str, files: dict[str, bytes]) -> IndexingJobDependencies:
+        return IndexingJobDependencies(
+            tree_fetcher=_MultiCommitTreeFetcher(
+                trees={commit: tuple(_entry(p, c) for p, c in files.items())}, content=dict(files)
+            ),
+            embedding_client=FakeEmbeddingClient(),
+            index_repository=repository,
+            commit_tracker=repository,
+            import_reresolver=repository,
+        )
+
+    await run_indexing_job(
+        _payload(repo_id=repo_id, added=["web/a.ts"]),
+        deps(_COMMIT_1, {"web/a.ts": a_ts}),
+        job_id="1",
+    )
+    assert (await _import_rows(session_factory, repo_id))[("web/a.ts", "./b")] is None
+
+    # a.ts is untouched by this job; only b.ts is added
+    both = {"web/a.ts": a_ts, "web/b.ts": b_ts}
+    await run_indexing_job(
+        _payload(repo_id=repo_id, commit_sha=_COMMIT_2, added=["web/b.ts"]),
+        deps(_COMMIT_2, both),
+        job_id="2",
+    )
+    assert (await _import_rows(session_factory, repo_id))[("web/a.ts", "./b")] == "web/b.ts"
+
+    await run_indexing_job(
+        _payload(repo_id=repo_id, commit_sha=_COMMIT_3, removed=["web/b.ts"]),
+        deps(_COMMIT_3, {"web/a.ts": a_ts}),
+        job_id="3",
+    )
+    assert (await _import_rows(session_factory, repo_id))[("web/a.ts", "./b")] is None
+
+
+@pytest.mark.asyncio
+async def test_removing_a_non_indexable_js_import_target_nulls_stored_resolution(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    a_ts = b"import { b } from './b';\n"
+
+    def deps(commit: str, files: dict[str, bytes]) -> IndexingJobDependencies:
+        return IndexingJobDependencies(
+            tree_fetcher=_MultiCommitTreeFetcher(
+                trees={commit: tuple(_entry(p, c) for p, c in files.items())}, content=dict(files)
+            ),
+            embedding_client=FakeEmbeddingClient(),
+            index_repository=repository,
+            commit_tracker=repository,
+            import_reresolver=repository,
+        )
+
+    both = {"web/a.ts": a_ts, "web/b.js": b"export const b = 1;\n"}
+    await run_indexing_job(
+        _payload(repo_id=repo_id, added=["web/a.ts", "web/b.js"]), deps(_COMMIT_1, both), job_id="1"
+    )
+    assert (await _import_rows(session_factory, repo_id))[("web/a.ts", "./b")] == "web/b.js"
+
+    # .js is not an indexable extension, so it is absent from the filtered `removed` list.
+    await run_indexing_job(
+        _payload(repo_id=repo_id, commit_sha=_COMMIT_2, removed=["web/b.js"]),
+        deps(_COMMIT_2, {"web/a.ts": a_ts}),
+        job_id="2",
+    )
+    assert (await _import_rows(session_factory, repo_id))[("web/a.ts", "./b")] is None
+
+
+@pytest.mark.asyncio
+async def test_a_failing_reresolver_does_not_fail_the_index_job(
+    repository: IndexingRepository, repo_id: uuid.UUID
+) -> None:
+    class _Boom:
+        async def reresolve_imports(self, **_: Any) -> int:
+            raise RuntimeError("db down")
+
+    deps = _import_deps(repository, {"web/a.ts": b"import 'x';\n"}, import_reresolver=_Boom())
+    result = await run_indexing_job(_payload(repo_id=repo_id, added=["web/a.ts"]), deps, job_id="1")
+    assert result.files_failed == 0
+
+
+@pytest.mark.asyncio
+async def test_adding_a_submodule_moves_from_pkg_import_off_the_package_init(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    app_py, init_py = b"from pkg import a\n", b"\n"
+
+    def deps(commit: str, files: dict[str, bytes]) -> IndexingJobDependencies:
+        return IndexingJobDependencies(
+            tree_fetcher=_MultiCommitTreeFetcher(
+                trees={commit: tuple(_entry(p, c) for p, c in files.items())}, content=dict(files)
+            ),
+            embedding_client=FakeEmbeddingClient(),
+            index_repository=repository,
+            commit_tracker=repository,
+            import_reresolver=repository,
+        )
+
+    first = {"app.py": app_py, "pkg/__init__.py": init_py}
+    await run_indexing_job(
+        _payload(repo_id=repo_id, added=list(first)), deps(_COMMIT_1, first), job_id="1"
+    )
+    assert (await _import_rows(session_factory, repo_id))[("app.py", "pkg")] == "pkg/__init__.py"
+
+    both = {**first, "pkg/a.py": b"x = 1\n"}
+    await run_indexing_job(
+        _payload(repo_id=repo_id, commit_sha=_COMMIT_2, added=["pkg/a.py"]),
+        deps(_COMMIT_2, both),
+        job_id="2",
+    )
+    assert (await _import_rows(session_factory, repo_id))[("app.py", "pkg")] == "pkg/a.py"
+
+
+@pytest.mark.asyncio
+async def test_adding_a_subpackage_init_moves_from_parent_import_off_the_parent_init(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    def deps(commit: str, files: dict[str, bytes]) -> IndexingJobDependencies:
+        return IndexingJobDependencies(
+            tree_fetcher=_MultiCommitTreeFetcher(
+                trees={commit: tuple(_entry(p, c) for p, c in files.items())}, content=dict(files)
+            ),
+            embedding_client=FakeEmbeddingClient(),
+            index_repository=repository,
+            commit_tracker=repository,
+            import_reresolver=repository,
+        )
+
+    first = {"app.py": b"from top import pkg\n", "top/__init__.py": b"\n"}
+    await run_indexing_job(
+        _payload(repo_id=repo_id, added=list(first)), deps(_COMMIT_1, first), job_id="1"
+    )
+    assert (await _import_rows(session_factory, repo_id))[("app.py", "top")] == "top/__init__.py"
+
+    both = {**first, "top/pkg/__init__.py": b"\n"}
+    await run_indexing_job(
+        _payload(repo_id=repo_id, commit_sha=_COMMIT_2, added=["top/pkg/__init__.py"]),
+        deps(_COMMIT_2, both),
+        job_id="2",
+    )
+    assert (await _import_rows(session_factory, repo_id))[("app.py", "top")] == (
+        "top/pkg/__init__.py"
+    )
+
+
+def test_extract_imports_returns_none_not_empty_when_the_feature_is_off() -> None:
+    # () would make the repository delete the file's rows and write a marker.
+    assert pipeline_module._extract_imports("a.ts", "typescript", b"", None, job_id="j") == (
+        None,
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("error_name", "permanent"),
+    [("ContentTooLargeError", True), ("ParseTimeoutError", True), ("ImportParseError", True)],
+)
+def test_extract_imports_flags_permanent_failures(
+    monkeypatch: pytest.MonkeyPatch, error_name: str, permanent: bool
+) -> None:
+    import indexing.module_imports as mi
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise getattr(mi, error_name)("forced")
+
+    monkeypatch.setattr(pipeline_module, "extract_module_imports", boom)
+    ctx = pipeline_module._ImportContext(frozenset(), ImportManifests())
+    assert pipeline_module._extract_imports("a.ts", "typescript", b"", ctx, job_id="j") == (
+        None,
+        permanent,
+    )
+
+
+def test_extract_imports_manifest_failure_is_transient_not_flagged() -> None:
+    ctx = pipeline_module._ImportContext(frozenset(), ImportManifests(), manifest_failed=True)
+    assert pipeline_module._extract_imports("a.go", "go", b"", ctx, job_id="j") == (None, False)
+
+
+async def _markers(session_factory: async_sessionmaker[Any], repo_id: uuid.UUID) -> dict[str, bool]:
+    async with session_factory() as session:
+        rows = await session.execute(
+            select(IndexModuleImportFileRow.file_path, IndexModuleImportFileRow.failed).where(
+                IndexModuleImportFileRow.repo_id == repo_id
+            )
+        )
+        return {r[0]: r[1] for r in rows}
+
+
+@pytest.mark.asyncio
+async def test_a_permanently_failed_extraction_still_gets_a_flagged_coverage_marker(
+    repository: IndexingRepository,
+    repo_id: uuid.UUID,
+    session_factory: async_sessionmaker[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from indexing.module_imports import ContentTooLargeError
+
+    def too_large(*_a: Any, **_k: Any) -> Any:
+        raise ContentTooLargeError("forced")
+
+    monkeypatch.setattr(pipeline_module, "extract_module_imports", too_large)
+    deps = _import_deps(repository, {"web/a.ts": b"import 'x';\n"})
+    await run_indexing_job(_payload(repo_id=repo_id, added=["web/a.ts"]), deps, job_id="j")
+    assert await _markers(session_factory, repo_id) == {"web/a.ts": True}
+
+
+@pytest.mark.asyncio
+async def test_a_transient_failure_writes_no_marker_so_the_file_is_retried(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    from indexing.tree import RepoTreeContentFetchError
+
+    class _ManifestFails(_MultiCommitTreeFetcher):
+        async def fetch_content(self, **kw: Any) -> Any:
+            if any(e.path == "go.mod" for e in kw["paths_with_blob_sha"]):
+                raise RepoTreeContentFetchError(repo_full_name="a/b", detail="forced")
+            return await super().fetch_content(**kw)
+
+    files = {"cmd/main.go": b'package main\nimport "fmt"\n', "go.mod": b"module x\n"}
+    deps = _import_deps(repository, files)
+    deps = replace(
+        deps,
+        tree_fetcher=_ManifestFails(
+            trees={_COMMIT_1: tuple(_entry(p, c) for p, c in files.items())}, content=dict(files)
+        ),
+    )
+    await run_indexing_job(_payload(repo_id=repo_id, added=list(files)), deps, job_id="j")
+    assert "cmd/main.go" not in await _markers(session_factory, repo_id)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_reindex_all_neither_rewrites_the_index_nor_moves_the_cursor_back(
+    repository: IndexingRepository, repo_id: uuid.UUID, session_factory: async_sessionmaker[Any]
+) -> None:
+    content = b"function a(): void {}\n"
+    deps = IndexingJobDependencies(
+        tree_fetcher=_MultiCommitTreeFetcher(
+            trees={_COMMIT_1: (_entry("a.ts", content),), _COMMIT_2: (_entry("a.ts", content),)},
+            content={"a.ts": content},
+        ),
+        embedding_client=FakeEmbeddingClient(),
+        index_repository=repository,
+        commit_tracker=repository,
+    )
+    await repository.set_last_indexed_commit(repo_id=repo_id, commit_sha=_COMMIT_2)
+
+    result = await run_indexing_job(
+        {**_payload(repo_id=repo_id, force_full_tree_fallback=True), "reindex_all": True},
+        deps,
+        job_id="job-stale",
+    )
+
+    assert result.files_processed == 0
+    assert await repository.get_last_indexed_commit(repo_id=repo_id) == _COMMIT_2
+    assert await _chunk_rows(session_factory, repo_id) == []
