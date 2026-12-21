@@ -1,0 +1,26 @@
+# Managed by Ansible (infra/ansible/roles/review) - do not edit by hand.
+[Unit]
+Description=review - docker compose stack (postgres, migrate, webhook_api, admin_api, worker)
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+# `compose up -d` backgrounds and exits 0, so oneshot + RemainAfterExit keeps the unit active.
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory={{ review_install_dir }}
+EnvironmentFile={{ review_environment_file_path }}
+User={{ review_service_user }}
+Group={{ review_service_user }}
+TimeoutStartSec={{ review_start_timeout_sec }}
+# Build before up, joined with &&: a failed build aborts before touching running containers.
+ExecStart=/bin/sh -c 'doppler run --token "$DOPPLER_TOKEN" -- docker compose --project-name {{ review_compose_project }} -f docker-compose.yml -f infra/docker-compose.prod.yml build && doppler run --token "$DOPPLER_TOKEN" -- docker compose --project-name {{ review_compose_project }} -f docker-compose.yml -f infra/docker-compose.prod.yml up -d'
+# `down` without -v: the pgdata volume survives stop, restart and redeploy.
+ExecStop=/bin/sh -c 'docker compose --project-name {{ review_compose_project }} down'
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

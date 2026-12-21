@@ -76,3 +76,4 @@ apps/admin_api/frontend/CLAUDE.md
 
 # Design-system tooling receipts
 .ds-receipts/
+infra/ansible/review-src.tar.gz

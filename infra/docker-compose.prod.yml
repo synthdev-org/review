@@ -1,0 +1,43 @@
+# Production overlay for the VM deployment (infra/ansible). Applied on top of
+# the repo's docker-compose.yml: `-f docker-compose.yml -f infra/docker-compose.prod.yml`.
+#
+# What it changes from the dev stack:
+#   - Postgres keeps its data in a named volume and publishes no port.
+#   - webhook_api and admin_api bind 127.0.0.1 only; Caddy on the host is the one ingress.
+#   - Services restart unless stopped, and run in production mode with secure cookies.
+# Everything else (GitHub App, LLM, bootstrap admin, secrets) comes from the environment
+# that `doppler run` injects; see infra/README.md for the full list.
+name: review
+
+services:
+  postgres:
+    restart: unless-stopped
+    ports: !reset []
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  migrate:
+    restart: "no"
+
+  webhook_api:
+    restart: unless-stopped
+    ports: !override
+      - "127.0.0.1:${WEBHOOK_API_PORT:-8000}:8000"
+    environment:
+      REVIEW_WEBHOOK_API_ENVIRONMENT: production
+
+  admin_api:
+    restart: unless-stopped
+    ports: !override
+      - "127.0.0.1:${ADMIN_API_PORT:-8001}:8001"
+    environment:
+      REVIEW_ADMIN_API_ENVIRONMENT: production
+      REVIEW_ADMIN_API_SESSION_COOKIE_SECURE: "true"
+
+  worker:
+    restart: unless-stopped
+    environment:
+      REVIEW_WORKER_ENVIRONMENT: production
+
+volumes:
+  pgdata:

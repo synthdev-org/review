@@ -1,0 +1,10 @@
+---
+# No secrets here: the Doppler service token is passed per run (-e @file), never committed.
+all:
+  children:
+    review_vm:
+      hosts:
+        # The Proxmox VM built by ~/projects/mystery-infra (VM 105), shared with knowhow.
+        review:
+          ansible_host: 192.168.1.131
+          ansible_user: root
