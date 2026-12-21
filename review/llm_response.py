@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -60,6 +61,30 @@ class EnvelopeLabels:
     item_index_field: str
 
 
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
+_CODE_FENCE = re.compile(r"```[A-Za-z0-9_-]*[ \t]*\n?(.*?)```", re.DOTALL)
+
+
+def _load_json(content: str) -> object:
+    """``json.loads`` that also accepts what chat models routinely wrap JSON in: a ``<think>``
+    reasoning block, a markdown code fence, or a sentence before or after the object. Tried in
+    that order, strictest first; when none parses, the error is the one for the raw content."""
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError as original:
+        text = _THINK_BLOCK.sub("", content).strip()
+        candidates = [text, *(m.strip() for m in _CODE_FENCE.findall(text))]
+        start, end = text.find("{"), text.rfind("}")
+        if 0 <= start < end:
+            candidates.append(text[start : end + 1])
+        for candidate in candidates:
+            try:
+                return json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+        raise original
+
+
 def parse_llm_json_envelope[ItemT: BaseModel](
     content: str,
     *,
@@ -81,7 +106,7 @@ def parse_llm_json_envelope[ItemT: BaseModel](
     when every item of a non-empty list failed validation.
     """
     try:
-        raw = json.loads(content)
+        raw = _load_json(content)
     except json.JSONDecodeError as exc:
         raise make_parse_error(str(exc)) from exc
 

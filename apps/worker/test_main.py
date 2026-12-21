@@ -73,6 +73,7 @@ from indexing.tree import RepoTreeEntry
 from ingestion.diff import Diff
 from llmgateway.client import LLMClient
 from llmgateway.models import CompletionRequest, CompletionResponse
+from llmgateway.retrying import RetryingLLMClient
 from llmgateway.routing import FallbackModelRoutingResolver
 from memory.reaction_poll import MemoryReactionPollJobDependencies
 from review.config import StepEnablement, StepTimeouts
@@ -1628,3 +1629,19 @@ def test_main_wires_the_fail_closed_knowledge_resolver_into_the_architecture_ste
     step = registries[0]._by_name["architecture_review"]
     assert isinstance(step, ArchitectureReviewStep)
     assert isinstance(step._knowledge_gate, FailClosedArchitectureKnowledgeResolver)
+
+
+def test_the_llm_client_is_the_retrying_wrapper_built_from_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_LLM_MAX_CONCURRENCY", "1")
+    monkeypatch.setenv("REVIEW_WORKER_LLM_ATTEMPT_TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("REVIEW_WORKER_REVIEW_GENERATION_STEP_TIMEOUT_SECONDS", "300")
+    monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "300")
+    monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "3000")
+    settings = _wiring_test_settings(monkeypatch)
+
+    client = worker_main._build_llm_client(settings)
+
+    assert isinstance(client, RetryingLLMClient)
+    assert client._gate is not None and client._attempt_timeout == 90.0

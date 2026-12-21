@@ -279,6 +279,10 @@ services:
       REVIEW_WORKER_LLM_API_KEY: ${REVIEW_WORKER_LLM_API_KEY:-not-needed}
       REVIEW_WORKER_LLM_MODEL: ${REVIEW_WORKER_LLM_MODEL:-local-model}
       REVIEW_WORKER_LLM_TIMEOUT_SECONDS: ${REVIEW_WORKER_LLM_TIMEOUT_SECONDS:-30}
+      # Passed through only when set in the environment (blank value = unset, which means
+      # unlimited / no per-attempt cap). See .env.example.
+      REVIEW_WORKER_LLM_MAX_CONCURRENCY:
+      REVIEW_WORKER_LLM_ATTEMPT_TIMEOUT_SECONDS:
       REVIEW_WORKER_POLL_INTERVAL_SECONDS: ${REVIEW_WORKER_POLL_INTERVAL_SECONDS:-2}
       # Minimum 695 while architecture review is enabled (default); 660 only works
       # with REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED=false.

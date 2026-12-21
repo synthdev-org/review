@@ -702,6 +702,7 @@ directly (see "Resolved decisions").
 Names follow the existing `review.indexing.*` instruments of `indexing/pipeline.py`.
 
 - `review.indexing.module_imports_total{language, resolved}`: module imports extracted from default-branch files; `resolved` is whether the import mapped to an in-repo path.
+- `review.llm.retries_total{reason}`: LLM calls retried after a refusal (`rate_limited`) or a dropped or timed-out attempt (`unreachable`). A rising rate means the provider is busy; see `docs/specs/spec-llm-resilience.md`.
 - `review.indexing.module_imports_skipped_total{reason}`: files whose extraction was skipped; `reason` is `unsupported_language`, `size`, `parse_failure` or `parse_timeout`.
 
 ## Architecture rule inference (architecture review, Phase 7)

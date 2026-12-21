@@ -35,6 +35,9 @@ class CompletionRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     max_tokens: int | None = None
     temperature: float | None = None
+    # One value per logical call, resent on every retry so a queueing provider never runs
+    # (or bills) the same request twice. Set by the retry layer; callers leave it unset.
+    idempotency_key: str | None = None
 
 
 class TokenUsage(BaseModel):

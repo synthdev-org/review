@@ -117,3 +117,17 @@ def test_classifier_is_off_without_a_jev_key() -> None:
     )
 
     assert _build_classifier(settings) is None
+
+
+def test_a_one_call_gate_widens_the_step_timeouts_to_one_wave_per_call() -> None:
+    default = _settings(max_diff_chunks=8, diff_batch_concurrency=4, llm_timeout_seconds=100)
+    gated = _settings(
+        max_diff_chunks=8, diff_batch_concurrency=4, llm_timeout_seconds=100, llm_max_concurrency=1
+    )
+    context = local_main._build_review_context(default, None)
+
+    two_waves = local_main._build_timeouts(default, context, None)
+    eight_waves = local_main._build_timeouts(gated, context, None)
+
+    assert two_waves["review_generation"] == 15 + 2 * 100 + 30
+    assert eight_waves["review_generation"] == 15 + 8 * 100 + 30

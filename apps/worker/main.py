@@ -150,6 +150,7 @@ from indexing.embedding import EmbeddingError
 from indexing.pipeline import IndexingJobDependencies
 from llmgateway.client import LLMClient
 from llmgateway.exceptions import LLMError
+from llmgateway.retrying import RetryingLLMClient
 from llmgateway.routing import FallbackModelRoutingResolver
 from llmgateway.startup_check import check_llm_reachable
 from memory.architecture_rule_inference import ArchitectureRuleInferenceJobDependencies
@@ -199,9 +200,13 @@ def _build_llm_client(settings: WorkerSettings) -> LLMClient:
     fake at, so `main()`'s config-parsing/logging behavior stays testable
     without a real LLM endpoint.
     """
-    return LiteLLMClient(
-        endpoint=str(settings.llm_endpoint),
-        api_key=settings.llm_api_key.get_secret_value(),
+    return RetryingLLMClient(
+        LiteLLMClient(
+            endpoint=str(settings.llm_endpoint),
+            api_key=settings.llm_api_key.get_secret_value(),
+        ),
+        max_concurrency=settings.llm_max_concurrency,
+        attempt_timeout=settings.llm_attempt_timeout_seconds,
     )
 
 

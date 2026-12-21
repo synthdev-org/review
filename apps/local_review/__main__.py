@@ -29,6 +29,8 @@ from adapter.localgit.diff import LocalGitDiffFetcher
 from findings.models import Finding
 from findings.redact import NoOpTextRedactor
 from llmgateway.classifier import ClassificationRequest, ClassificationResponse, Classifier
+from llmgateway.client import LLMClient
+from llmgateway.retrying import RetryingLLMClient
 from review.config import StepEnablement, StepTimeouts, resolve_review_pipeline_depends_on
 from review.diff_classify import ShrinkConfig
 from review.diff_expand import ExpandConfig
@@ -55,6 +57,8 @@ class LocalSettings(BaseSettings):
     llm_model: str
     llm_api_key: SecretStr
     llm_timeout_seconds: float = 120
+    llm_max_concurrency: int | None = None  # 1 for a one-generation-per-account provider
+    llm_attempt_timeout_seconds: float | None = None
     llm_max_diff_bytes: int = 200_000
     max_diff_chunks: int = 8
     diff_batch_concurrency: int = 4
@@ -223,8 +227,10 @@ def _build_timeouts(
     context: ReviewContextConfig,
     file_context: VerificationFileContext | None,
 ) -> Mapping[str, float]:
+    in_flight = min(settings.diff_batch_concurrency, settings.llm_max_concurrency or math.inf)
+
     def waves(calls: int) -> int:
-        return math.ceil(calls / settings.diff_batch_concurrency)
+        return math.ceil(calls / in_flight)
 
     return StepTimeouts(
         review_generation_step_timeout_seconds=settings.diff_batch_link_timeout_seconds
@@ -240,7 +246,7 @@ def _build_timeouts(
 
 def _build_generation_step(
     settings: LocalSettings,
-    llm: LiteLLMClient,
+    llm: LLMClient,
     fetcher: LocalGitDiffFetcher,
     resolved: Mapping[str, str],
     context: ReviewContextConfig,
@@ -280,8 +286,12 @@ def _build_registry(
 
     context = _build_review_context(settings, commits)
     file_context = _build_file_context(settings, fetcher)
-    llm = LiteLLMClient(
-        endpoint=settings.llm_endpoint, api_key=settings.llm_api_key.get_secret_value()
+    llm = RetryingLLMClient(
+        LiteLLMClient(
+            endpoint=settings.llm_endpoint, api_key=settings.llm_api_key.get_secret_value()
+        ),
+        max_concurrency=settings.llm_max_concurrency,
+        attempt_timeout=settings.llm_attempt_timeout_seconds,
     )
     return StepRegistry(
         steps=[

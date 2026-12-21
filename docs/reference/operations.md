@@ -852,3 +852,21 @@ Watch `review.architecture_rule_inference.runs_total{outcome}` (a steady
 On 2026-12-20 the product-knowledge client (discovery, mapped search, write-risk guard) was driven through the loopback test seam against `@modelcontextprotocol/server-everything` (streamable HTTP, not a RAG server) and `mcp-server-qdrant` (local Qdrant, `qdrant-find` / `qdrant-store`). Discovery proposed `qdrant-find` / `query` and flagged `qdrant-store`; the guard refused a mapped write tool and stored nothing. Known gaps: qdrant serves `/mcp/` and answers `/mcp` with a 307 that the guard refuses (`blocked_egress`), so configure the endpoint with the trailing slash; and qdrant's text results are parsed into items whose content keeps the raw `<entry>` markup.
 
 Mapped-mode limits found in that run. A mapped tool must return JSON (a list or an object holding one); a tool that returns prose, such as a plain-text echo, is refused as `malformed` (fail closed, nothing from it reaches a prompt). `mcp-server-qdrant` returns a list of strings, a `Results for the query ...` header first and then `<entry><content>..</content><metadata>{json}</metadata></entry>` per hit; review drops the header and reads title and url from the metadata. A mapping that leaves `top_k_arg` out sends no result count (qdrant-find rejects an unknown argument). A 3xx from the endpoint (for example `/mcp` answered with a redirect to `/mcp/`) is never followed; Test connection names the Location path only, so set the endpoint URL to it.
+
+## Using a queueing LLM provider (Feihoa)
+
+Feihoa is a best-effort queue: expect many `429` answers, one generation per account, and the
+odd dropped connection. Set these on the worker:
+
+- `REVIEW_WORKER_LLM_MAX_CONCURRENCY=1`, so parallel diff batches take turns.
+- `REVIEW_WORKER_LLM_TIMEOUT_SECONDS` to the longest you will wait for one call, waits included
+  (for example `300`). Every wait and retry happens inside it.
+- `REVIEW_WORKER_LLM_ATTEMPT_TIMEOUT_SECONDS` (for example `120`) so a hung connection is retried
+  instead of using the whole deadline.
+- Step timeouts and `REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS` large enough for the calls
+  to run one after another. The worker refuses to start with values that are too small and
+  prints the minimum it needs.
+
+Watch `review.llm.retries_total`: a rising `rate_limited` rate means the queue is busy. A call that
+cannot finish in its deadline fails with the last refusal, and the step then fails as it does for
+any other LLM error.

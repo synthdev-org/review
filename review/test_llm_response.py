@@ -84,6 +84,49 @@ def test_raises_make_parse_error_on_invalid_json() -> None:
         _parse("not json")
 
 
+_ENVELOPE = json.dumps({"items": [{"index": 0, "value": "a"}]})
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        f"```json\n{_ENVELOPE}\n```",
+        f"```\n{_ENVELOPE}\n```",
+        f"```JSON {_ENVELOPE}```",
+        f"<think>let me see {{not json}}</think>\n{_ENVELOPE}",
+        f"<think>hmm</think>\n```json\n{_ENVELOPE}\n```",
+        f"Here is my answer:\n{_ENVELOPE}\nHope that helps.",
+        f"  \n{_ENVELOPE}\n\n",
+    ],
+    ids=["json-fence", "bare-fence", "inline-fence", "think", "think+fence", "prose", "whitespace"],
+)
+def test_us_l5_accepts_json_a_chat_model_wrapped(content: str) -> None:
+    assert [item.value for item in _parse(content)] == ["a"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "   ",
+        "```json\n```",
+        "<think>only thinking</think>",
+        "I cannot help with that.",
+        "{not json}",
+    ],
+)
+def test_us_l5_a_reply_with_no_json_object_still_fails_with_the_original_error(
+    content: str,
+) -> None:
+    with pytest.raises(_ParseError):
+        _parse(content)
+
+
+def test_us_l5_a_wrapped_reply_with_the_wrong_envelope_still_fails() -> None:
+    with pytest.raises(_ParseError, match="top-level 'items' list"):
+        _parse('```json\n{"other": []}\n```')
+
+
 def test_raises_make_parse_error_when_envelope_key_missing() -> None:
     with pytest.raises(_ParseError):
         _parse(json.dumps({"wrong_key": []}))

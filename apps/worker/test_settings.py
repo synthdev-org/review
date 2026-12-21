@@ -877,3 +877,44 @@ def test_file_context_verification_timeout_must_cover_the_fetch(
         WorkerSettings(_env_file=None)
     monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "100")
     WorkerSettings(_env_file=None)
+
+
+def test_llm_concurrency_and_attempt_cap_default_to_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    settings = WorkerSettings(_env_file=None)
+    assert settings.llm_max_concurrency is None
+    assert settings.llm_attempt_timeout_seconds is None
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("LLM_MAX_CONCURRENCY", "0"), ("LLM_ATTEMPT_TIMEOUT_SECONDS", "0")],
+)
+def test_llm_concurrency_and_attempt_cap_reject_zero(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setenv(f"REVIEW_WORKER_{name}", value)
+    with pytest.raises(ValidationError, match=name.lower()):
+        WorkerSettings(_env_file=None)
+
+
+def test_a_one_call_gate_serialises_the_waves_the_step_timeouts_must_cover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setenv("REVIEW_WORKER_LLM_MAX_CONCURRENCY", "1")
+    # The chain-sum check on the stuck-job threshold also sees the wider step timeouts.
+    monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "3000")
+    # 8 chunks, one at a time = 8 waves of 30s + 15s link = 255s needed (4 concurrent needed 75).
+    monkeypatch.setenv("REVIEW_WORKER_REVIEW_GENERATION_STEP_TIMEOUT_SECONDS", "254")
+    monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "270")
+    with pytest.raises(ValidationError, match="review_generation_step_timeout_seconds"):
+        WorkerSettings(_env_file=None)
+    monkeypatch.setenv("REVIEW_WORKER_REVIEW_GENERATION_STEP_TIMEOUT_SECONDS", "255")
+    # 9 groups, one at a time = 9 waves of 30s = 270s.
+    monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "269")
+    with pytest.raises(ValidationError, match="verification_step_timeout_seconds"):
+        WorkerSettings(_env_file=None)
+    monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "270")
+    WorkerSettings(_env_file=None)

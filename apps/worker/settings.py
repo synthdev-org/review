@@ -135,7 +135,14 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
     llm_endpoint: AnyHttpUrl = AnyHttpUrl("http://host.docker.internal:1234/v1")
     llm_api_key: SecretStr = SecretStr("not-needed")
     llm_model: str = "local-model"
+    # The deadline for one LLM call, covering every attempt and wait (see
+    # llmgateway.retrying): a queueing provider that answers 429 "retry after N" is waited out
+    # inside it, so raise it (and the step timeouts the validator below names) for such a provider.
     llm_timeout_seconds: float = 30.0
+    # Calls in flight at once; None = unlimited. Feihoa allows one generation per account, so 1.
+    llm_max_concurrency: int | None = Field(default=None, ge=1)
+    # Cap on one attempt, so a hung connection is retried instead of eating the whole deadline.
+    llm_attempt_timeout_seconds: float | None = Field(default=None, gt=0)
 
     # Pipeline step framework:
     # one enable/disable boolean per macro step, mirroring `review.config.StepEnablement`'s
@@ -505,8 +512,11 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
         (plus link building for generation), so each step timeout must cover it.
         """
 
+        # The LLM gate (llm_max_concurrency) can serialise calls below the batch concurrency.
+        in_flight = min(self.diff_batch_concurrency, self.llm_max_concurrency or math.inf)
+
         def waves(calls: int) -> int:
-            return math.ceil(calls / self.diff_batch_concurrency)
+            return math.ceil(calls / in_flight)
 
         generation_needed = (
             self.diff_batch_link_timeout_seconds
@@ -526,14 +536,16 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
                 f"review_generation_step_timeout_seconds "
                 f"({self.review_generation_step_timeout_seconds}) must be at least "
                 f"{generation_needed}: diff_batch_link_timeout_seconds + "
-                "ceil(max_diff_chunks / diff_batch_concurrency) * llm_timeout_seconds"
+                "ceil(max_diff_chunks / min(diff_batch_concurrency, llm_max_concurrency)) "
+                "* llm_timeout_seconds"
                 f"{commit_term}"
             )
         if self.verification_step_timeout_seconds < verification_needed:
             raise ValueError(
                 f"verification_step_timeout_seconds ({self.verification_step_timeout_seconds}) "
                 f"must be at least {verification_needed}: "
-                "ceil((max_diff_chunks + 1) / diff_batch_concurrency) * llm_timeout_seconds"
+                "ceil((max_diff_chunks + 1) / min(diff_batch_concurrency, llm_max_concurrency)) "
+                "* llm_timeout_seconds"
                 f"{context_term}"
             )
         return self
