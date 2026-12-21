@@ -352,7 +352,11 @@ _MANIFEST_TIMEOUT_SECONDS = 15.0
 
 
 async def _build_import_context(
-    file_set: _ResolvedFileSet, *, parsed: IndexingJobPayload, deps: IndexingJobDependencies
+    file_set: _ResolvedFileSet,
+    *,
+    parsed: IndexingJobPayload,
+    deps: IndexingJobDependencies,
+    job_id: str,
 ) -> _ImportContext | None:
     if not deps.module_imports_enabled or parsed.pr_number != 0:
         return None
@@ -363,7 +367,13 @@ async def _build_import_context(
             if p.rsplit("/", 1)[-1] in _MANIFEST_NAMES and (e.size or 0) <= MAX_MANIFEST_BYTES
         ),
         key=lambda e: (e.path.count("/"), e.path),
-    )[:_MAX_MANIFESTS]
+    )
+    if len(candidates) > _MAX_MANIFESTS:  # deeper packages stay unresolved: make that visible
+        logger.warning(
+            "index job: manifest limit reached; deeper PHP/Go imports stay unresolved",
+            extra={"job_id": job_id, "manifests": len(candidates), "used": _MAX_MANIFESTS},
+        )
+        candidates = candidates[:_MAX_MANIFESTS]
     manifests = ImportManifests()
     manifest_failed = False
     if candidates:
@@ -1307,7 +1317,7 @@ async def run_indexing_job(
             entries, parsed=parsed, deps=deps, job_id=job_id
         )
 
-        import_ctx = await _build_import_context(file_set, parsed=parsed, deps=deps)
+        import_ctx = await _build_import_context(file_set, parsed=parsed, deps=deps, job_id=job_id)
 
         tally = _Tally(files_skipped=files_skipped)
         with _start_span("review.indexing.stage.process_files"):

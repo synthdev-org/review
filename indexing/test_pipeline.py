@@ -1776,3 +1776,23 @@ async def test_a_cursor_read_failure_on_reindex_all_fails_the_job_with_a_typed_e
         await run_indexing_job(
             {**_payload(repo_id=repo_id, added=["a.ts"]), "reindex_all": True}, deps, job_id="j"
         )
+
+
+@pytest.mark.asyncio
+async def test_more_manifests_than_the_limit_is_logged_and_the_job_still_completes(
+    repository: IndexingRepository,
+    repo_id: uuid.UUID,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    files = {f"m{i}/go.mod": b"module example.com/m\n" for i in range(5)}
+    files["m0/main.go"] = b'package main\nimport "example.com/m/x"\n'
+
+    with caplog.at_level("WARNING", logger="indexing.pipeline"):
+        await run_indexing_job(
+            _payload(repo_id=repo_id, added=list(files)),
+            _import_deps(repository, files),
+            job_id="j-manifests",
+        )
+
+    record = next(r for r in caplog.records if "manifest limit reached" in r.getMessage())
+    assert (record.job_id, record.manifests, record.used) == ("j-manifests", 5, 3)  # type: ignore[attr-defined]
