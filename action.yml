@@ -1,15 +1,24 @@
 name: review
 description: AI code review of a pull request, posted as one sticky PR comment. Bring your own OpenAI-compatible LLM endpoint.
 inputs:
+  server-url:
+    description: Base URL of a deployed review server the runner can reach (e.g. https://review.mystery.digital). When set, the PR event is sent there and the server reviews it; the llm-* inputs are unused.
+    default: ""
+  webhook-secret:
+    description: The server's GitHub webhook secret (pass a secret). Server mode only.
+    default: ""
+  installation-id:
+    description: The review GitHub App's installation id for the repository's owner. Server mode only.
+    default: ""
   llm-endpoint:
-    description: OpenAI-compatible base URL.
-    required: true
+    description: OpenAI-compatible base URL. Local mode only.
+    default: ""
   llm-api-key:
-    description: API key for the endpoint (pass a secret).
-    required: true
+    description: API key for the endpoint (pass a secret). Local mode only.
+    default: ""
   llm-model:
-    description: Model name.
-    required: true
+    description: Model name. Local mode only.
+    default: ""
   llm-max-concurrency:
     description: Max parallel LLM calls (1 for one-generation-per-account providers such as Feihoa).
     default: ""
@@ -28,12 +37,24 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+    - name: Send the PR to the review server
+      if: inputs.server-url != ''
+      shell: bash
+      env:
+        SERVER_URL: ${{ inputs.server-url }}
+        WEBHOOK_SECRET: ${{ inputs.webhook-secret }}
+        INSTALLATION_ID: ${{ inputs.installation-id }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: python3 "$ACTION_PATH/scripts/trigger_review.py" "$GITHUB_EVENT_PATH" "$SERVER_URL" "$WEBHOOK_SECRET" "$INSTALLATION_ID"
+    - if: inputs.server-url == ''
+      uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
     - name: Install review
+      if: inputs.server-url == ''
       shell: bash
       working-directory: ${{ github.action_path }}
       run: uv sync --locked --no-dev --no-install-project --no-build
     - name: Review the pull request
+      if: inputs.server-url == ''
       shell: bash
       env:
         REVIEW_LOCAL_LLM_ENDPOINT: ${{ inputs.llm-endpoint }}

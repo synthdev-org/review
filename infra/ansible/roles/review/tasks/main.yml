@@ -134,7 +134,12 @@
       notify: Reload Caddy
     - name: Validate the whole Caddy config
       become: true
-      ansible.builtin.command: caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      # Caddy's DNS-01 token lives in its service environment file; without it validate fails.
+      ansible.builtin.shell: |
+        set -a; . {{ review_caddy_environment_file }}; set +a
+        caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      args:
+        executable: /bin/bash
       changed_when: false
   rescue:
     - name: Remove the invalid snippet

@@ -1,0 +1,54 @@
+"""Send the running workflow's pull_request event to a review server, signed like a GitHub webhook.
+
+For CI jobs on a runner that can reach the server (e.g. over the tailnet) but where GitHub cannot.
+Stdlib only, so the job needs no install. The server fetches the diff and posts the review itself
+through its GitHub App. Actions events carry no `installation`, so the id is added here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import sys
+import urllib.request
+import uuid
+
+
+def build_request(
+    event: dict,
+    *,
+    server_url: str,
+    secret: str,
+    installation_id: int,
+    delivery_id: str | None = None,
+) -> urllib.request.Request:
+    body = json.dumps({**event, "installation": {"id": installation_id}}).encode()
+    signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return urllib.request.Request(
+        server_url.rstrip("/") + "/webhooks/github",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "pull_request",
+            "X-GitHub-Delivery": delivery_id or str(uuid.uuid4()),
+            "X-Hub-Signature-256": signature,
+        },
+    )
+
+
+def main(argv: list[str]) -> int:
+    event_path, server_url, secret, installation_id = argv[1:5]
+    with open(event_path, encoding="utf-8") as fh:
+        event = json.load(fh)
+    request = build_request(
+        event, server_url=server_url, secret=secret, installation_id=int(installation_id)
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        print(f"review server answered {response.status}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

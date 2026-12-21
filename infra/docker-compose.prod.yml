@@ -25,6 +25,8 @@ services:
       - "127.0.0.1:${WEBHOOK_API_PORT:-8000}:8000"
     environment:
       REVIEW_WEBHOOK_API_ENVIRONMENT: production
+      # Host Caddy fronts this over loopback; trust its X-Forwarded-Proto so URLs come out https.
+      FORWARDED_ALLOW_IPS: "*"
 
   admin_api:
     restart: unless-stopped
@@ -32,6 +34,8 @@ services:
       - "127.0.0.1:${ADMIN_API_PORT:-8001}:8001"
     environment:
       REVIEW_ADMIN_API_ENVIRONMENT: production
+      # Host Caddy fronts this over loopback; trust its X-Forwarded-Proto so URLs come out https.
+      FORWARDED_ALLOW_IPS: "*"
       REVIEW_ADMIN_API_SESSION_COOKIE_SECURE: "true"
 
   worker:
