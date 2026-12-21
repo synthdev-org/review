@@ -16,6 +16,11 @@ const navLink =
 // every other screen here where Viewers retain read access.
 export function Layout({ children }: { children: ReactNode }): JSX.Element {
   const { username, role, isAdmin, logout } = useAuth();
+  const groups = [
+    { id: "nav-review", label: "Review", links: [["/dashboard", "Dashboard"], ["/memory", "Memory review"], ["/architecture-rules", "Architecture rules"]] },
+    { id: "nav-config", label: "Configuration", links: [["/config/platform", "Platform settings"], ["/config/organizations", "Organizations"], ["/model-routing", "Model routing"]] },
+    ...(isAdmin ? [{ id: "nav-admin", label: "Administration", links: [["/users", "Users"], ["/sso", "Single sign-on"]] }] : []),
+  ];
 
   return (
     <div className="flex min-h-screen narrow:flex-col">
@@ -24,37 +29,21 @@ export function Layout({ children }: { children: ReactNode }): JSX.Element {
       </a>
       <header className="sticky top-0 flex h-screen w-56 shrink-0 flex-col self-start overflow-y-auto narrow:static narrow:h-auto gap-6 border-r border-border bg-surface px-4 py-6 narrow:w-auto narrow:border-r-0 narrow:border-b narrow:gap-3 narrow:py-3">
         <span className="px-0.5 text-lg font-semibold">Review</span>
-        <nav aria-label="Primary">
-          <ul className="flex flex-col gap-1 narrow:flex-row narrow:flex-wrap narrow:gap-4">
-            <li>
-              <NavLink className={navLink} to="/dashboard">Dashboard</NavLink>
-            </li>
-            <li>
-              <NavLink className={navLink} to="/memory">Memory review</NavLink>
-            </li>
-            <li>
-              <NavLink className={navLink} to="/architecture-rules">Architecture rules</NavLink>
-            </li>
-            <li>
-              <NavLink className={navLink} to="/config/platform">Platform settings</NavLink>
-            </li>
-            <li>
-              <NavLink className={navLink} to="/config/organizations">Organizations</NavLink>
-            </li>
-            <li>
-              <NavLink className={navLink} to="/model-routing">Model routing</NavLink>
-            </li>
-            {isAdmin && (
-              <li>
-                <NavLink className={navLink} to="/users">Users</NavLink>
-              </li>
-            )}
-            {isAdmin && (
-              <li>
-                <NavLink className={navLink} to="/sso">Single sign-on</NavLink>
-              </li>
-            )}
-          </ul>
+        <nav aria-label="Primary" className="flex flex-col gap-4 narrow:flex-row narrow:flex-wrap narrow:gap-x-6">
+          {groups.map((group) => (
+            <div key={group.label}>
+              <span id={group.id} className="px-0.5 text-xs font-semibold uppercase tracking-wide text-muted">
+                {group.label}
+              </span>
+              <ul aria-labelledby={group.id} className="mt-1 flex flex-col gap-1 narrow:flex-row narrow:flex-wrap narrow:gap-4">
+                {group.links.map(([to, name]) => (
+                  <li key={to}>
+                    <NavLink className={navLink} to={to}>{name}</NavLink>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
         </nav>
         <div className="mt-auto flex flex-col items-start gap-3 narrow:mt-0">
           <span className="px-0.5">

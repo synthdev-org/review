@@ -310,6 +310,12 @@ without querying the database directly.
   screen, Then I see the org → repo → team hierarchy and, for each scope,
   its current `OrgRepoTeamSetting` key/value entries (empty scopes show
   clearly as "using platform defaults," not as an error).
+- Layout: `/config/organizations` lists the orgs; each org has its own pages
+  (`/config/organizations/:orgId/settings`, `/product-knowledge`,
+  `/classifier`, `/repositories`, `/teams`) behind an "Organization" tab bar,
+  and each repo and team has its own page
+  (`/repositories/:repoId`, `/teams/:teamId`). The bare org URL redirects to
+  `/settings`. Large orgs therefore never produce one very long page.
 
 **US-A13 — Update a setting at a chosen scope**
 As a platform admin, I want to set a configuration value at the
@@ -684,6 +690,7 @@ Per `testing.md`'s pyramid.
 | US-A23 | Same scenario, against the real queue-screen bulk-select UI and the real built stack | `tests/e2e/test_admin_ui.py` | E2E |
 | US-A12 | Config screen shows org → repo → team hierarchy with current `OrgRepoTeamSetting` values, empty scopes shown as "using defaults" | `apps/admin_api/test_config_routes.py` (new) | Integration |
 | US-A13 | Setting a value at a scope writes/updates `OrgRepoTeamSetting`; invalid value rejected (422); narrower scope overrides broader at read time | `apps/admin_api/test_config_routes.py` | Integration |
+| US-A12, US-A13 | The org/repo/team screens: org URL redirects to `/settings`, tab bar marks the current page, repo and team lists link to detail pages, team pages have no product-knowledge panel, unknown ids show a not-found state, a save on any sub-page shows the notice | `apps/admin_api/frontend/src/screens/Organization.test.tsx`, `Config.test.tsx` | Component |
 | US-A14 | Model routing screen shows effective model per stage with its source (org/platform/static default) | `apps/admin_api/test_model_routing_routes.py` (new) | Integration |
 | US-A15 | Setting a model for a stage/org writes/updates `ModelRoutingConfig` | `apps/admin_api/test_model_routing_routes.py` | Integration |
 | US-A16 | A routing change changes which model a real Worker job requests, with no restart, following the org → platform → static fallback chain | `apps/worker/test_model_routing_integration.py` (new) | Integration |

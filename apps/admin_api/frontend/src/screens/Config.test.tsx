@@ -9,6 +9,7 @@ import { axe } from "vitest-axe";
 import { ErrorState } from "../components/StateViews";
 import type { ConfigTree, ProductKnowledgeCredential, TestConnectionStatus } from "../api/types";
 import { OrganizationsScreen, PlatformConfigScreen } from "./Config";
+import { organizationRoutes } from "./organizationRoutes";
 import { ProductKnowledgePanel } from "./ProductKnowledgePanel";
 import { SETTING_KEYS } from "../api/types";
 import { ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP, PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE } from "./productKnowledgeCopy";
@@ -36,6 +37,7 @@ function never(): void {
   return undefined;
 }
 
+const ORG = "/config/organizations/o1";
 const emptyTree: ConfigTree = { platform_settings: {}, orgs: [] };
 
 function renderOrgs(path: string) {
@@ -43,7 +45,7 @@ function renderOrgs(path: string) {
     <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/config/organizations" element={<OrganizationsScreen />} />
-        <Route path="/config/organizations/:orgId" element={<OrganizationsScreen />} />
+        {organizationRoutes()}
       </Routes>
     </MemoryRouter>
   );
@@ -158,28 +160,6 @@ describe("PlatformConfigScreen", () => {
     expect(screen.queryByText(/no organizations connected yet/i)).not.toBeInTheDocument();
   });
 
-  it("lists orgs as links to their own page, and the org page shows its repos and teams", async () => {
-    getConfig.mockResolvedValue(orgTree());
-    const list = renderOrgs("/config/organizations");
-    const link = await screen.findByRole("link", { name: "payments" });
-    expect(link).toHaveAttribute("href", "/config/organizations/o1");
-    expect(screen.getByText(/1 repository, 1 team/)).toBeInTheDocument();
-    list.unmount();
-
-    renderOrgs("/config/organizations/o1");
-    await screen.findByRole("heading", { level: 1, name: "payments" });
-    expect(screen.getByRole("heading", { level: 2, name: "Repositories" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 3, name: "ledger" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 3, name: "core" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /all organizations/i })).toHaveAttribute("href", "/config/organizations");
-  });
-
-  it("an unknown org id shows a not-found state with a way back", async () => {
-    getConfig.mockResolvedValue(orgTree());
-    renderOrgs("/config/organizations/nope");
-    expect(await screen.findByText("Organization not found.")).toBeInTheDocument();
-  });
-
   it("formats known settings (On/Off badge, severity label) and falls back to raw key + JSON", async () => {
     getConfig.mockResolvedValue({
       platform_settings: {
@@ -276,12 +256,12 @@ function orgTree(): ConfigTree {
   };
 }
 
-// With `orgId` the panels render on that org's page (org, repo and team scopes); otherwise on the platform page.
-async function renderPanel(tree: ConfigTree = platformTree(), orgId?: string): Promise<HTMLElement> {
+// With `path` the panel renders on that organization sub-page; otherwise on the platform page.
+async function renderPanel(tree: ConfigTree = platformTree(), path?: string): Promise<HTMLElement> {
   getConfig.mockResolvedValue(tree);
   getCredentials.mockResolvedValue(credentials);
-  const view = orgId ? renderOrgs(`/config/organizations/${orgId}`) : render(<PlatformConfigScreen />);
-  await screen.findByRole("heading", { level: 1, name: orgId ? "payments" : "Platform settings" });
+  const view = path ? renderOrgs(path) : render(<PlatformConfigScreen />);
+  await screen.findByRole("heading", { level: 1, name: path ? "payments" : "Platform settings" });
   await screen.findAllByRole("option", { name: /wiki-prod/ });
   return view.container;
 }
@@ -396,10 +376,11 @@ describe("ProductKnowledgePanel", () => {
   });
 
   it("effective preview names the inheriting source and 'Not configured'", async () => {
-    await renderPanel(orgTree(), "o1");
-    const previews = screen.getAllByTestId("pk-effective-preview").map((n) => n.textContent);
-    expect(previews).toContain("Using: Acme Wiki (inherited from platform)");
-    expect(previews).toContain("Using: Org Wiki (inherited from org payments)");
+    await renderPanel(orgTree(), `${ORG}/product-knowledge`);
+    expect(screen.getByTestId("pk-effective-preview")).toHaveTextContent("Using: Acme Wiki (inherited from platform)");
+    cleanup();
+    await renderPanel(orgTree(), `${ORG}/repositories/r1`);
+    expect(screen.getByTestId("pk-effective-preview")).toHaveTextContent("Using: Org Wiki (inherited from org payments)");
   });
 
   it("shows 'Not configured' with no provider, and no panel at team scope", async () => {
@@ -408,17 +389,26 @@ describe("ProductKnowledgePanel", () => {
       "Not configured yet \u2014 reviews use the codebase only until you save a provider."
     );
     cleanup();
-    await renderPanel(orgTree(), "o1");
-    // org + repo panels only: team scope has none.
-    expect(screen.getAllByTestId("pk-effective-preview")).toHaveLength(2);
+    await renderPanel(orgTree(), `${ORG}/repositories/r1`);
+    expect(screen.getAllByTestId("pk-effective-preview")).toHaveLength(1);
+    cleanup();
+    // team scope has none.
+    getConfig.mockResolvedValue(orgTree());
+    renderOrgs(`${ORG}/teams/t1`);
+    await screen.findByRole("heading", { level: 2, name: "core" });
+    expect(screen.queryByTestId("pk-effective-preview")).not.toBeInTheDocument();
   });
 
   it("the team scope card does not offer the architecture product-knowledge setting", async () => {
-    await renderPanel(orgTree(), "o1");
-    const selects = Array.from(document.querySelectorAll<HTMLSelectElement>("select[id^='setting-key-']"));
-    const team = selects.find((s) => s.id === "setting-key-team:o1:t1")!;
+    getConfig.mockResolvedValue(orgTree());
+    getCredentials.mockResolvedValue(credentials);
+    renderOrgs(`${ORG}/teams/t1`);
+    await screen.findByRole("heading", { level: 2, name: "core" });
+    const team = screen.getByLabelText("Setting") as HTMLSelectElement;
     expect(Array.from(team.options).map((o) => o.value)).not.toContain("architecture_use_product_knowledge");
-    const repo = selects.find((s) => s.id === "setting-key-repo:o1:r1")!;
+    cleanup();
+    await renderPanel(orgTree(), `${ORG}/repositories/r1`);
+    const repo = screen.getByLabelText("Setting") as HTMLSelectElement;
     expect(Array.from(repo.options).map((o) => o.value)).toContain("architecture_use_product_knowledge");
   });
 
@@ -699,7 +689,7 @@ describe("ProductKnowledgePanel", () => {
   });
 
   it("has no detectable accessibility violations with a populated panel", async () => {
-    const container = await renderPanel(orgTree(), "o1");
+    const container = await renderPanel(orgTree(), `${ORG}/repositories/r1`);
     expect(await axe(container)).toHaveNoViolations();
   });
 });

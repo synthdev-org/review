@@ -5,6 +5,7 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AuthProvider } from "./auth/AuthContext";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 import { OrganizationsScreen, PlatformConfigScreen } from "./screens/Config";
+import { organizationRoutes } from "./screens/organizationRoutes";
 import { DashboardScreen } from "./screens/Dashboard";
 import { LoginScreen } from "./screens/Login";
 import { ArchitectureRulesScreen } from "./screens/ArchitectureRules";
@@ -33,10 +34,23 @@ const TITLES: Readonly<Record<string, string>> = {
   "/sso": "Single sign-on",
 };
 
+const ORG_TABS: Readonly<Record<string, string>> = {
+  settings: "Organization settings",
+  "product-knowledge": "Product knowledge",
+  classifier: "Classifier",
+  repositories: "Repositories",
+  teams: "Teams",
+};
+
+function titleFor(pathname: string): string | undefined {
+  const m = /^\/config\/organizations\/[^/]+\/([^/]+)/.exec(pathname);
+  return m ? ORG_TABS[m[1]] : TITLES[pathname];
+}
+
 export function App(): JSX.Element {
   const { pathname } = useLocation();
   useEffect(() => {
-    const screen = new Map(Object.entries(TITLES)).get(pathname);
+    const screen = titleFor(pathname);
     document.title = screen ? `${screen} - review Admin` : "review Admin";
   }, [pathname]);
 
@@ -85,14 +99,9 @@ export function App(): JSX.Element {
             </ProtectedRoute>
           }
         />
-        <Route
-          path="/config/organizations/:orgId"
-          element={
-            <ProtectedRoute>
-              <OrganizationsScreen />
-            </ProtectedRoute>
-          }
-        />
+        {organizationRoutes((page) => (
+          <ProtectedRoute>{page}</ProtectedRoute>
+        ))}
         <Route
           path="/model-routing"
           element={

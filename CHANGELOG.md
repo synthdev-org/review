@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 
 ### Changed
 
+- The Admin UI organization page is split into smaller pages. `/config/organizations/:orgId` now redirects to `/settings`, and the org has tabs for Settings, Product knowledge, Classifier, Repositories and Teams. Each repository and team has its own page (`.../repositories/:repoId`, `.../teams/:teamId`).
 - SSO sign-in is bound to the provider's account id and needs a verified email. It no longer matches the `preferred_username` claim to a local user name, and it no longer needs the user to exist first.
 
 ### Removed

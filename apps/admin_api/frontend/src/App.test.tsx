@@ -15,3 +15,14 @@ describe("App", () => {
     expect(document.title).toBe("Sign in - review Admin");
   });
 });
+
+describe("App organization page titles", () => {
+  it.each([
+    ["/config/organizations/o1/teams", "Teams - review Admin"],
+    ["/config/organizations/o1/repositories/r1", "Repositories - review Admin"],
+    ["/config/organizations/o1/settings", "Organization settings - review Admin"],
+  ])("titles %s", (path, title) => {
+    render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
+    expect(document.title).toBe(title);
+  });
+});

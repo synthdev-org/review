@@ -56,11 +56,15 @@ export function ClassifierPanel({
   node,
   support,
   onSaved,
+  headingLevel = 4,
 }: {
   node: ScopeSettings;
   support: ProductKnowledgeSupport;
   onSaved: (...saved: [scope: string, key: string]) => void;
+  /** Heading level of the panel title, so it nests under the page's own headings. */
+  headingLevel?: 2 | 3 | 4;
 }): JSX.Element {
+  const Heading = `h${headingLevel}` as const;
   const { isAdmin, handleSessionExpired } = useAuth();
   const saved = new Map(Object.entries(node.settings)).get(CLASSIFIER_PROVIDER_KEY);
   const savedKey = JSON.stringify(saved ?? null);
@@ -142,7 +146,7 @@ export function ClassifierPanel({
 
   return (
     <div className="mb-4 flex flex-col gap-2 ds-card p-4" role="group" aria-labelledby={`${id}-heading`}>
-      <h4 id={`${id}-heading`}>Classifier</h4>
+      <Heading id={`${id}-heading`}>Classifier</Heading>
       {readOnly && <p className="text-muted">Viewers can see configuration but not change it.</p>}
 
       <p id={`${id}-disclosure`} className="text-muted">

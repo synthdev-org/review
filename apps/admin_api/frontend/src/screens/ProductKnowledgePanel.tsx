@@ -237,11 +237,15 @@ export function ProductKnowledgePanel({
   node,
   support,
   onSaved,
+  headingLevel = 4,
 }: {
   node: ScopeSettings;
   support: ProductKnowledgeSupport;
   onSaved: (...saved: [scope: string, key: string]) => void;
+  /** Heading level of the panel title, so it nests under the page's own headings. */
+  headingLevel?: 2 | 3 | 4;
 }): JSX.Element {
+  const Heading = `h${headingLevel}` as const;
   const { isAdmin, handleSessionExpired } = useAuth();
   const saved = lookup(node.settings, PRODUCT_KNOWLEDGE_PROVIDER_KEY);
   const savedKey = JSON.stringify(saved ?? null);
@@ -470,7 +474,7 @@ export function ProductKnowledgePanel({
 
   return (
     <div className="mb-4 flex flex-col gap-2 ds-card p-4" aria-labelledby={`${id}-heading`} role="group">
-      <h4 id={`${id}-heading`}>Product knowledge</h4>
+      <Heading id={`${id}-heading`}>Product knowledge</Heading>
       <p data-testid="pk-effective-preview" className="text-muted">
         {preview}
       </p>
