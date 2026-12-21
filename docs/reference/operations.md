@@ -900,3 +900,23 @@ jobs:
 
 A failed review (provider down, 429s outlasting the deadline) warns and passes by default;
 set `fail-on-error: "true"` to gate on it. Add `FEIHOA_API_KEY` as an org secret to cover every project.
+
+### Runner mode: CI job calls the server
+
+When the runner can reach a deployed server but GitHub cannot (tailnet-only), set `server-url`
+instead of the `llm-*` inputs. The job sends the real `pull_request` event, signed with the
+webhook secret and with the App's installation id added, to `<server-url>/webhooks/github`.
+The server then runs the full pipeline and posts the review through its GitHub App. The job
+returns as soon as the server accepts the event (it does not wait for the review).
+
+```yaml
+    runs-on: self-hosted
+    steps:
+      - uses: synthdev-org/review@main
+        with:
+          server-url: https://review.mystery.digital
+          webhook-secret: ${{ secrets.REVIEW_WEBHOOK_SECRET }}
+          installation-id: ${{ vars.REVIEW_INSTALLATION_ID }}
+```
+
+No checkout is needed in this mode. Deployment: `infra/README.md`.
