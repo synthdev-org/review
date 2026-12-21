@@ -214,13 +214,13 @@ export function ToolDiscoverySection({
             />
           </div>
         )}
-        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Tool list">
+        <div className="overflow-x-auto" role="region" aria-label="Tool list">
           {top.length > 0 ? table(top) : <p className="text-muted">No tool matches this filter.</p>}
         </div>
         {rest.length > 0 && (
           <details>
             <summary className="min-h-11 cursor-pointer">Show {rest.length} more tools</summary>
-            <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="More tools">
+            <div className="overflow-x-auto" role="region" aria-label="More tools">
               {table(rest)}
             </div>
           </details>

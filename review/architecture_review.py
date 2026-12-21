@@ -157,8 +157,8 @@ _SYSTEM_PROMPT_WITH_KNOWLEDGE = (
 )
 _KNOWLEDGE_GATE_TIMEOUT_SECONDS = 5.0
 
-_MD_LINK = re.compile(r"(!?)\[([^\]]*)\]\(\s*<?((?:[^()\s>]|\([^()\s]*\))*)>?[^)]*\)")
-_MD_REF_DEF = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*<?(\S+)>?.*$", re.MULTILINE)
+_MD_LINK = re.compile(r"(!?)\[([^\]]*)\]\(\s*+<?+((?:[^()\s>]|\([^()\s]*\))*+)>?+[^)]*+\)")
+_MD_REF_DEF = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*<?+(\S++)>?+.*+$", re.MULTILINE)
 _HTML_TAG = re.compile(r"</?[A-Za-z!][^>]*>")
 _BARE_URL = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.|mailto:|//[A-Za-z0-9])[^\s<>()\[\]]*")
 _LINK_TARGET = re.compile(r"\]\(([^)]*)\)")

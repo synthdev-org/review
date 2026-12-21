@@ -59,7 +59,7 @@ function validate(values: FormValues, editing: boolean): FormErrors {
         errors[field] = `${label} must be at most ${MAX_PATTERN_LENGTH} characters.`;
     }
     // Mirrors the server's normalisation (memory/architecture_rule.py normalize_pattern).
-    const norm = (v: string) => v.trim().replace(/^(\.\/)+/, "").replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+    const norm = (v: string) => v.trim().replace(/^(\.\/)+/, "").replace(/\/{2,}/g, "/").replace(/\/$/, "");
     if (!errors.source && !errors.target && norm(values.source) === norm(values.target))
       errors.target = "Target prefix must differ from the source prefix.";
   } else if (values.guidance.trim() === "") {

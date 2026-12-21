@@ -62,7 +62,7 @@
     state: directory
     owner: "{{ review_service_user }}"
     group: "{{ review_service_user }}"
-    mode: "0755"
+    mode: "0750"
 
 - name: Ship the source
   become: true
@@ -89,7 +89,7 @@
     state: directory
     owner: root
     group: root
-    mode: "0755"
+    mode: "0750"
 
 - name: Write the environment file (Doppler token only)
   become: true
@@ -109,7 +109,7 @@
     dest: /etc/systemd/system/review.service
     owner: root
     group: root
-    mode: "0644"
+    mode: "0640"
   notify: Restart review service
 
 - name: Ensure Caddy's conf.d directory exists
@@ -117,7 +117,8 @@
   ansible.builtin.file:
     path: /etc/caddy/conf.d
     state: directory
-    mode: "0755"
+    mode: "0750"
+    group: caddy
 
 # A bad snippet must never leave the shared Caddy unable to restart (it also fronts knowhow):
 # validate the whole config after writing, and remove the snippet again if it fails.

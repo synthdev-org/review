@@ -62,7 +62,7 @@ class EnvelopeLabels:
 
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
-_CODE_FENCE = re.compile(r"```[A-Za-z0-9_-]*[ \t]*\n?(.*?)```", re.DOTALL)
+_CODE_FENCE = re.compile(r"```[A-Za-z0-9_-]*+[ \t]*+\n?+(.*?)```", re.DOTALL)
 
 
 def _load_json(content: str) -> object:
