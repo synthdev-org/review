@@ -42,6 +42,13 @@ _rate_limited_total = metrics.get_meter("review.auth").create_counter(
     "out every SSO user on that pod.",
 )
 
+_probe_rejected_total = metrics.get_meter("review.admin").create_counter(
+    "review.admin.probe_rejected_total",
+    description="Test-connection probes refused with 429 before running, by the window that "
+    "tripped first (session, user, global, org). Shared by the product-knowledge and "
+    "classifier probe routes.",
+)
+
 SESSION_LIMIT_PER_MINUTE: Final = 6
 GLOBAL_LIMIT_PER_MINUTE: Final = 30
 
@@ -108,14 +115,16 @@ class ProbeRateLimiter:
     ) -> None:
         """Take one slot from every window or raise 429 without taking any."""
         windows = [
-            (self._session, str(authenticated.session_id)),
-            (self._user, str(authenticated.user.id)),
-            (self._global, "global"),
+            ("session", self._session, str(authenticated.session_id)),
+            ("user", self._user, str(authenticated.user.id)),
+            ("global", self._global, "global"),
         ]
         if org_id is not None:
-            windows.append((self._org, org_id))
-        if not all(window.has_room(key) for window, key in windows):
+            windows.append(("org", self._org, org_id))
+        full = next((scope for scope, window, key in windows if not window.has_room(key)), None)
+        if full is not None:
+            _probe_rejected_total.add(1, {"scope": full})
             response.headers["Retry-After"] = "60"
             raise HTTPException(status_code=429, detail="rate_limited")
-        for window, key in windows:
+        for _, window, key in windows:
             window.record(key)

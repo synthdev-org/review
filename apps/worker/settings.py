@@ -83,6 +83,7 @@ side-effecting step can reuse for free, not a one-off escape hatch.
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Literal
 
@@ -134,7 +135,14 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
     llm_endpoint: AnyHttpUrl = AnyHttpUrl("http://host.docker.internal:1234/v1")
     llm_api_key: SecretStr = SecretStr("not-needed")
     llm_model: str = "local-model"
+    # The deadline for one LLM call, covering every attempt and wait (see
+    # llmgateway.retrying): a queueing provider that answers 429 "retry after N" is waited out
+    # inside it, so raise it (and the step timeouts the validator below names) for such a provider.
     llm_timeout_seconds: float = 30.0
+    # Calls in flight at once; None = unlimited. Feihoa allows one generation per account, so 1.
+    llm_max_concurrency: int | None = Field(default=None, ge=1)
+    # Cap on one attempt, so a hung connection is retried instead of eating the whole deadline.
+    llm_attempt_timeout_seconds: float | None = Field(default=None, gt=0)
 
     # Pipeline step framework:
     # one enable/disable boolean per macro step, mirroring `review.config.StepEnablement`'s
@@ -158,6 +166,10 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
     review_quality_v2_enabled: bool = False
     # The spec_review step's own kill switch (US-S9), default `True`.
     spec_review_enabled: bool = True
+    # The architecture_review step's own kill switch, default `True`.
+    architecture_review_enabled: bool = True
+    # Switches off only the architecture LLM question pass (boundary findings stay).
+    architecture_review_question_pass_enabled: bool = True
     # Renamed from `llm_review_enabled`:
     # this step is now specifically one of three review-generation-stage
     # steps (intent_summary, review_generation, verification), so the old
@@ -208,6 +220,10 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
     # wait_for can fail the whole review (US-S10).
     spec_review_step_timeout_seconds: int = 60
     spec_review_internal_timeout_seconds: int = 45
+    # architecture_review: boundary check (one base-tree fetch, a few manifests)
+    # plus, later, one LLM call. Same internal-below-outer rule as spec_review.
+    architecture_review_step_timeout_seconds: int = 60
+    architecture_review_internal_timeout_seconds: int = 20
     # Two
     # distinct settings with an enforced, validated margin, never the same
     # value: `context_builder_step_timeout_seconds` is the value the outer
@@ -235,11 +251,11 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
     # (prefilter) + 240 (static_analysis) + 35 (context_builder) + 30
     # (intent_summary) + 90 (review_generation) + 60 (verification) + 30
     # (output) = 515 seconds. spec_review adds 60
-    # seconds: 515 + 60 = 575 seconds, and 660 gives that sum roughly 15%
-    # headroom (575 * 1.15 ~= 661, rounded to 660) without leaving a
-    # genuinely stuck job unwarned for an unreasonable stretch. Diff batching
-    # raised verification 60 -> 120: 635 seconds, still under 660.
-    stuck_job_warning_threshold_seconds: float = 660.0
+    # seconds: 515 + 60 = 575 seconds. Diff batching raised verification
+    # 60 -> 120: 635 seconds. architecture_review adds 60 more: 695 seconds,
+    # and 720 gives that sum a little headroom without leaving a genuinely
+    # stuck job unwarned for an unreasonable stretch.
+    stuck_job_warning_threshold_seconds: float = 720.0
 
     # --- GitHub App auth / diff fetch (adapter/github/auth.py + diff.py) ---
     # Required, no default: adapter/github/auth.py's JWT signing (the
@@ -277,6 +293,16 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
     # static_analysis_gitleaks_enabled above on purpose — see this file's
     # own module docstring.
     secret_redaction_enabled: bool = True
+
+    # Kill switch for persisting module imports at index time (architecture
+    # review, Phase 4). Off: no extraction and no `index_module_import` writes.
+    # Set this off and deploy BEFORE downgrading migration 0013.
+    index_module_imports_enabled: bool = True
+
+    # Rule-inference job (architecture review, Phase 7): proposes `pending`
+    # boundary rules after a default-branch index job. Off: nothing is enqueued
+    # or proposed; existing pending proposals stay inert.
+    architecture_rule_inference_enabled: bool = True
 
     # --- Review-generation step (review/review_generation.py) ---
     # A fixed byte ceiling on the diff text included in the LLM prompt —
@@ -437,13 +463,46 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
             + self.verification_step_timeout_seconds
             + self.output_step_timeout_seconds
         )
+        architecture_seconds = (
+            self.architecture_review_step_timeout_seconds if self.architecture_review_enabled else 0
+        )
+        if (
+            architecture_seconds
+            and worst_case_chain_seconds
+            <= self.stuck_job_warning_threshold_seconds
+            < worst_case_chain_seconds + architecture_seconds
+        ):
+            # Only the new architecture step puts an old explicit value (e.g. 660)
+            # below the sum: boot, and raise the effective value, instead of crash-looping.
+            worst_case_chain_seconds += architecture_seconds
+            logging.getLogger(__name__).warning(
+                "stuck_job_warning_threshold_seconds (%s) is below the chain sum %s that "
+                "now includes the architecture_review step; using %s. Set "
+                "REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS to at least %s to "
+                "silence this.",
+                self.stuck_job_warning_threshold_seconds,
+                worst_case_chain_seconds,
+                worst_case_chain_seconds,
+                math.ceil(worst_case_chain_seconds),
+            )
+            self.stuck_job_warning_threshold_seconds = worst_case_chain_seconds
+            return self
+        worst_case_chain_seconds += architecture_seconds
         if self.stuck_job_warning_threshold_seconds < worst_case_chain_seconds:
             raise ValueError(
                 "stuck_job_warning_threshold_seconds "
                 f"({self.stuck_job_warning_threshold_seconds}) must be at least the sum of "
                 f"every macro step's own timeout ({worst_case_chain_seconds}) - the steps run "
                 "strictly sequentially, so a threshold below their worst-case sum would flag "
-                "a still-healthy job as stuck before it could possibly finish"
+                "a still-healthy job as stuck before it could possibly finish. Set "
+                f"REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS to at least "
+                f"{math.ceil(worst_case_chain_seconds)} (the default is 720)"
+                + (
+                    ", or set REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED=false to drop the "
+                    "architecture_review step from the sum"
+                    if self.architecture_review_enabled
+                    else ""
+                )
             )
         return self
 
@@ -453,8 +512,11 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
         (plus link building for generation), so each step timeout must cover it.
         """
 
+        # The LLM gate (llm_max_concurrency) can serialise calls below the batch concurrency.
+        in_flight = min(self.diff_batch_concurrency, self.llm_max_concurrency or math.inf)
+
         def waves(calls: int) -> int:
-            return math.ceil(calls / self.diff_batch_concurrency)
+            return math.ceil(calls / in_flight)
 
         generation_needed = (
             self.diff_batch_link_timeout_seconds
@@ -474,14 +536,16 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
                 f"review_generation_step_timeout_seconds "
                 f"({self.review_generation_step_timeout_seconds}) must be at least "
                 f"{generation_needed}: diff_batch_link_timeout_seconds + "
-                "ceil(max_diff_chunks / diff_batch_concurrency) * llm_timeout_seconds"
+                "ceil(max_diff_chunks / min(diff_batch_concurrency, llm_max_concurrency)) "
+                "* llm_timeout_seconds"
                 f"{commit_term}"
             )
         if self.verification_step_timeout_seconds < verification_needed:
             raise ValueError(
                 f"verification_step_timeout_seconds ({self.verification_step_timeout_seconds}) "
                 f"must be at least {verification_needed}: "
-                "ceil((max_diff_chunks + 1) / diff_batch_concurrency) * llm_timeout_seconds"
+                "ceil((max_diff_chunks + 1) / min(diff_batch_concurrency, llm_max_concurrency)) "
+                "* llm_timeout_seconds"
                 f"{context_term}"
             )
         return self
@@ -535,6 +599,25 @@ class WorkerSettings(OtelSettingsMixin, ProductKnowledgeSettingsMixin):
                 f"({self.spec_review_internal_timeout_seconds}) must exceed llm_timeout_seconds "
                 f"({self.llm_timeout_seconds}) - otherwise every slow completion is cut off by "
                 "the internal deadline and misreported as a degradation"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _architecture_review_internal_timeout_below_step_timeout(self) -> WorkerSettings:
+        """The boundary deadline fires before the registry's. The question-pass budget is clamped
+        at wiring time (``apps.worker.main``), so a large ``llm_timeout_seconds`` is not refused."""
+        if not self.architecture_review_enabled:
+            return self  # a disabled step must not reject a config that was valid before it existed
+        if (
+            self.architecture_review_internal_timeout_seconds + 2
+            > self.architecture_review_step_timeout_seconds
+        ):
+            raise ValueError(
+                "architecture_review_internal_timeout_seconds "
+                f"({self.architecture_review_internal_timeout_seconds}) must be at least 2 seconds "
+                "less than architecture_review_step_timeout_seconds "
+                f"({self.architecture_review_step_timeout_seconds}) - otherwise the registry's "
+                "step timeout could fail the review before the step degrades gracefully"
             )
         return self
 

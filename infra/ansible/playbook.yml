@@ -1,0 +1,8 @@
+---
+# Deploys review onto the knowhow VM next to knowhow. Docker, the Doppler CLI and Caddy
+# already exist there (knowhow/infra/ansible installs them), so this play only adds review.
+- name: Deploy review
+  hosts: review_vm
+  gather_facts: false
+  roles:
+    - review

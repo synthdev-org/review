@@ -149,6 +149,11 @@ def base_compose_env(**overrides: str) -> dict[str, str]:
             "REVIEW_ADMIN_API_ENVIRONMENT": "development",
             "REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_USERNAME": "e2e-test-admin",
             "REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_PASSWORD": "e2e-test-admin-password-0123",
+            # Off by default: the stage adds an LLM call, and most e2e stubs script the call
+            # sequence by position. The architecture tests turn it on explicitly.
+            "REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED": "false",
+            # The e2e tests log in as the bootstrap admin and call other routes directly.
+            "REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_FORCE_PASSWORD_CHANGE": "false",
             "REVIEW_ADMIN_API_ADMIN_CSRF_SECRET": "e2e-test-admin-csrf-secret",
         }
     )

@@ -133,6 +133,7 @@ rate by outcome. Config-class outcomes are also logged at `warning`
 `credential_unavailable` (credential ref missing or not bound to the endpoint
 host), `blocked_egress` (the egress guard refused the address),
 `unsupported_version` (no contract major in common), `auth_failed`,
+`write_risk_blocked` and `tool_definition_changed` (see below),
 `redaction_disabled` (see below). Transient outcomes (`timeout`,
 `unreachable`, `provider_error`, `malformed`, `oversized`) and the benign ones
 (`empty`, `no_query`, `skipped_public_repo`, `skipped_fork`, `disabled`) are
@@ -158,7 +159,7 @@ No alert rules ship (this repo ships none by convention). A starting point to
 watch for config-class breakage:
 
 ```promql
-sum by (outcome) (rate(review_product_knowledge_call_total{operation="job",origin="worker",outcome=~"credential_unavailable|blocked_egress|unsupported_version|auth_failed|redaction_disabled"}[15m])) > 0
+sum by (outcome) (rate(review_product_knowledge_call_total{operation="job",origin="worker",outcome=~"credential_unavailable|blocked_egress|unsupported_version|auth_failed|write_risk_blocked|tool_definition_changed|redaction_disabled"}[15m])) > 0
 ```
 
 **Why is it skipped?** `skipped_public_repo` / `skipped_fork` is the
@@ -316,6 +317,35 @@ rollout that rolled only one of them), or the endpoint host was changed
 without updating `allowed_hosts`. Update the Secret and roll **both** the
 Worker and the Admin API.
 
+## Provider outcome `write_risk_blocked`? The mapped search tool now looks like it changes data
+
+At job time the Worker reads the provider's current tool list before every mapped
+call. If the mapped tool looks like a write (a write word in its name or description,
+`destructiveHint` true, or `readOnlyHint` false) and the mapping's
+`acknowledged_write_risk_tool` is not this tool, the tool is not called and the review runs without provider
+text. The warning log line holds the `job_id` and `reasons` codes only. Typical cause:
+the provider changed the tool after you saved the mapping. Open the provider panel,
+press **Test connection**, and either choose a read-only tool or accept the risk
+(see "A search tool that looks like a write is refused" above).
+
+## Provider outcome `tool_definition_changed`? The mapped tool is not the one you pinned
+
+The mapping carries `pinned_definition_sha256` (a hash of the tool's name, description,
+hints and inputs, taken when you pressed Test connection and saved). At job time the Worker
+reads the provider's current tool list, hashes the mapped tool, and when the hash differs it
+does not call the tool: the provider branch ends with outcome `tool_definition_changed`
+(warning, a config-class outcome), the review runs without provider text, and the log line
+holds the `job_id` and the outcome only. Typical causes: the provider was upgraded, or its
+tool text was changed (a changed description is also how a hostile server tries to steer a
+model). Check what changed on the provider, then press **Test connection**: it shows the new
+definition and pre-fills the new pin. Save to accept it, or **Remove pin** to stop checking.
+A pin detects change between sessions. It cannot stop a server that answers one session
+differently from the next within that session. The hash covers the full description and
+hints, so a provider whose description carries volatile text (a version, a date, a counter)
+fails every job with this outcome: remove the pin for such a provider, or fix the provider.
+A write-risk acknowledgement needs a pin: save answers `422 acknowledgement_requires_pin`
+without one, and the worker ignores an acknowledgement stored without a pin.
+
 ## Provider outcome `auth_failed`? The provider rejected the token
 
 The provider answered 401/403. The token in the map is wrong, expired or
@@ -450,9 +480,22 @@ because spec findings are never posted unverified.
 **Timeouts.** `REVIEW_WORKER_SPEC_REVIEW_INTERNAL_TIMEOUT_SECONDS` (default 45)
 must stay below `REVIEW_WORKER_SPEC_REVIEW_STEP_TIMEOUT_SECONDS` (default 60),
 or the Worker refuses to start. The step timeout is part of the stuck-job
-threshold sum, now 575 seconds, so
-`REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS` defaults to 660 (it was
-600); a custom value below the sum also fails startup.
+threshold sum, now 695 seconds (it includes the `architecture_review` step's
+60-second timeout), so `REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS`
+defaults to 720 (it was 660); a custom value below the sum without the architecture step also fails startup,
+and the error names the value to set. The `architecture_review` timeout counts
+only while `REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED=true` (the default). A
+deployment that pins the threshold at 660 (or any value from 635 up to 694)
+starts with a warning and an effective threshold of 695; raise it to 720 to
+silence the warning. A value below 635 still fails startup.
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS` (default 20) bounds
+the boundary check. The question pass then gets its own `REVIEW_WORKER_LLM_TIMEOUT_SECONDS`
+budget, so internal timeout + LLM timeout + 5 must stay below
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_STEP_TIMEOUT_SECONDS` (default 60).
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_QUESTION_PASS_ENABLED=false` (restart) turns off
+only the architecture LLM question pass; boundary-rule findings keep running.
+Watch `review.architecture_review.question_pass_total` and
+`dropped_no_evidence_total` for noise before and after.
 
 ## Switching the review-quality v2 bundle on or off, and watching for empty reviews
 
@@ -484,6 +527,105 @@ also logs `findings-merge: root-cause duplicate folded` with the two locations.
 set through the config API) makes nit-tier findings appear in the collapsed
 summary, never inline. Absent or invalid means hidden. A settings-store error
 also means hidden, logged as `findings_show_nits lookup failed`.
+
+**Product knowledge in architecture review.** The setting
+`architecture_use_product_knowledge` (`{"enabled": true}`, default off) lets the
+architecture review's question pass show the configured product-knowledge
+provider's results to the review LLM as a labelled, fenced, advisory section
+(ADR-0018). Set it through the config API or the **Configuration** screen at
+platform, org or repo scope (the narrowest wins); a team-scope write returns 422
+`team_scope_not_supported`. Absent, invalid, a store error or a timeout all mean
+off. It makes no new provider call: it reuses the Context Builder's call, and
+the text goes to the LLM endpoint you already configured. Provider text is never
+evidence, so a finding that cites only a provider item is dropped.
+
+The switch can be on and still do nothing. The Context Builder fetches no
+provider text when: no provider is configured or its setting is `enabled: false`;
+`REVIEW_WORKER_PRODUCT_KNOWLEDGE_ENABLED` is false; the `context_builder` or
+`review_generation` step is off; the repo is public or the PR is from a fork
+(unless `allow_public_repos`); redaction is disabled; there is no query (no PR
+title, or `issue_key_prefixes` is set and no key matches); the credential or
+egress policy blocks the call; or the provider times out, fails auth, has no
+supported version or returns nothing. Check the `outcome` of
+`review.product_knowledge.call_total` (see the product-knowledge section above).
+When the switch is on and no section is added, the architecture step logs
+`architecture-review: knowledge gate on but no section` with the job id and a
+`reason` (`no_product_knowledge` or `over_cap`); a switch read that fails logs
+`knowledge gate failed; section closed`. Neither log carries provider text.
+
+**Pointing at a provider that is not a v1 contract server.** Add `tool_mapping`
+to the `product_knowledge_provider` setting, or fill the collapsed "tool mapping"
+section on the provider panel: `search_tool` (the provider's search tool name),
+`query_arg` (default `query`) and `top_k_arg` (default `top_k`; `null` if the tool
+takes no count). Review then makes one search call with only those arguments, no
+negotiation and no fetch, and reads `structuredContent` or the first JSON text
+block (a list, or an object with a list under `results`, `items`, `documents`,
+`chunks`, `hits`, `matches`, `records` or `data`; common field names such as
+`text`, `content`, `uri` are mapped). Use **Test connection**, or run the
+conformance CLI with `--search-tool <name> [--query-arg ...] [--top-k-arg ...]`
+and `--pk-query <a term the endpoint knows>`. Streamable HTTP and a bearer token
+only; remove the mapping to return to the contract mode.
+
+**Finding the tool names.** **Test connection** also reads the server's tool list
+(one extra `tools/list`, no tool is called) and the panel shows each tool with its
+description and parameters, ranked by how much it looks like a search tool. It
+proposes a mapping only when one tool is clearly the best; you apply it into the
+form and still press **Save**. Tools whose name or description suggests writing or
+deleting are marked and never proposed. The list comes from the provider, so treat
+it as untrusted text. The call is recorded as metric operation `tools` (origin
+`test_connection`), and the audit row `product_knowledge_connection_tested` gains
+`discover_tools`, `tools_found` and `suggested_tool`.
+
+The tool list response is capped at 64 KiB of JSON. When a server lists more
+(for example 120 tools with 25 short parameters each), review drops the
+lowest-ranked tools first (down to 10), then removes descriptions and all but the
+first 5 parameters from the tail, and sets `truncated`; `total_tools` still shows
+the real count. A server whose raw `tools/list` is over 256 KiB (the egress response cap,
+for example 120 tools with 25 maximum-length parameters) is refused by the transport before
+that cut: discovery is `failed` and the probe ends `malformed`; shorten the descriptions or
+map the tool by name. The text is sanitised (control and bidi characters removed, length
+capped) but not run through the secret redactor: that redactor is a gitleaks
+subprocess wired only into the Worker and Webhook API, and the text is shown to an
+Admin as plain text, never logged, audited or sent to a model. This is a deliberate
+decision (ADR-0018, follow-up of 2026-12-20): do not put a secret in a tool description. Discovery is skipped
+(`discovery` is `null`, no second `tools/list`) when the probe ends `timeout`,
+`unreachable`, `auth_failed` or `blocked_by_policy`. It costs no extra rate-limit
+charge.
+
+**Known limits of mapped-result parsing.** These are accepted, and each one makes a
+result unusable rather than unsafe: (1) the list must be the payload itself or sit
+directly under one of the container keys; `{"data": {"results": [...]}}` (one level
+deeper) is `malformed`, and a FastMCP `{"result": ...}` wrapper is unwrapped once;
+(2) a text field that is itself a list of content parts
+(`[{"type": "text", "text": "..."}]`) is not read, so that item is dropped, and if
+every item is dropped the outcome is `malformed`; only the first text block that
+holds a JSON object or array is used; (3) duplicate provider ids are kept as
+separate items (review numbers its own ids); (4) a numeric `id` is ignored and the
+item is named `item-<position>` (a string `uri`/`url` is used first when present),
+which is harmless because mapped mode never fetches. Fix the server's output shape
+or add a thin adapter in front of it.
+
+**A search tool that looks like a write is refused.** Save and Test connection
+return `422 mapped_tool_looks_like_write` when the mapped search tool looks like
+it changes data. Save sees only the tool name, by design: Save does no network I/O, so
+a name that looks safe is checked again by Test connection and on every review, and
+those are the authoritative checks. Test connection and every review
+job also read the tool's current description and its MCP hints (`destructiveHint`
+true, or `readOnlyHint` false, is a risk; `readOnlyHint` true clears only an
+ambiguous word in the name such as `run` or `post`, never `destructiveHint`).
+The tool is not called when it is refused. To accept the risk, tick **I accept
+that this tool may change data** (it appears after a refusal) and save; this sets
+`tool_mapping.acknowledged_write_risk_tool` (set to the search tool; the server rejects a different tool with `422 acknowledgement_tool_mismatch`) and the setting-write audit row records the
+tool name and the name-based reason codes under `write_risk_acknowledged`. A
+probe refusal or an acknowledged probe is audited on
+`product_knowledge_connection_tested` as `write_risk_reasons` (closed codes:
+`write_word_in_name`, `write_word_in_description`, `destructive_hint`,
+`not_read_only_hint`). **At review time** a tool that becomes write-like after
+you saved the mapping (for example the server changed its description or hints)
+is not called: the provider branch ends with outcome `write_risk_blocked`
+(warning, a config-class outcome), the review runs without provider text, and the
+log line carries `job_id` and `reasons` only. Fix it by choosing another tool or
+by acknowledging the risk.
 
 **Alert (starting value).** An empty review otherwise looks like a clean
 PR. Alert when, over one hour,
@@ -614,3 +756,167 @@ first org and again for any later org the owner chooses.
    report link in your own change records.
 5. Back out at any time by setting the mode back to `shadow` or deleting the
    setting; it takes effect on the next job.
+
+## Architecture review: flags, upgrade and alerts
+
+(Spec: [`spec-architecture-review.md`](../specs/spec-architecture-review.md),
+[ADR-0017](../adr/0017-architecture-rules-as-a-memory-sibling-table.md).)
+
+**Four flags** (Worker, restart to change, all default `true`):
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED` (the whole step),
+`REVIEW_WORKER_ARCHITECTURE_REVIEW_QUESTION_PASS_ENABLED` (only the LLM question pass),
+`REVIEW_WORKER_ARCHITECTURE_RULE_INFERENCE_ENABLED` (the inference job) and
+`REVIEW_WORKER_INDEX_MODULE_IMPORTS_ENABLED` (recording imports at index time). With no approved
+rules the boundary check does nothing. The new job type is `ARCHITECTURE_RULE_INFERENCE`. The
+stuck-job threshold must be at least 695 seconds; its default is 720.
+
+**Upgrade order.** Run migrations `0012` (`architecture_rule`) and `0013` (`index_module_import`)
+first, then the Admin API, then the Worker. Compose does this through its `migrate` service. **Helm
+users must run `alembic upgrade head` before `helm upgrade`** (see the Helm section above): the
+chart has no migrate hook, and a new Worker against the old schema fails every index job.
+
+**One-time full re-index.** `index_module_import` fills only as files are indexed. Until a repo has
+had one full default-branch re-index, inference reports `skipped_no_data`. To check a repo:
+
+```sql
+SELECT count(*) FROM index_module_import i JOIN repo r ON r.id = i.repo_id
+WHERE r.full_name = 'acme/widgets' AND i.pr_number = 0;  -- expect > 0 after the re-index
+```
+
+**Skipped inference runs.** A run that did nothing (`skipped_no_data` and similar) is flagged
+`run_skipped` so the next enqueue is throttled for one hour instead of 24. The flag is a separate
+write after the job finishes, retried once. If both attempts fail (a warning, "could not mark
+no-op inference job as skipped"), the run is throttled for the full 24 hours. Nothing is lost.
+
+**Alert on these counters.** `review.architecture_review.degraded_total` by `reason` (a steady
+`rule_store`, `fetch` or `timeout` is a fault), a rising `reason="tree_truncated"` share (the repo is
+too large to list; imports stay raw), `review.architecture_rule_inference.runs_total{outcome="failed"}`,
+the resolved-import rate (`review.architecture_review.imports_total` with `resolved` over all; a
+low rate means rules match on raw specifiers only), and `rules_evaluated_total` against
+`boundary_findings_total` (many rules and no matches for weeks means the rules are wrong or stale).
+`review.findings.deduped_total{kind="smell_architecture"}` counts a smell and an architecture
+finding folded on one line.
+
+**Rollback.** Turn the four flags off and restart. Migrations stay applied and inert. To downgrade
+`0013`, set `INDEX_MODULE_IMPORTS_ENABLED=false` and deploy first; to downgrade `0012`, turn the review
+and inference flags off and deploy first. Inferred-rule cleanup is in the next section.
+
+**Turning `INDEX_MODULE_IMPORTS_ENABLED` off and on again.** While it is off, import rows stop
+updating and go stale. After you turn it on, re-index each repo before you rely on inference or on
+resolved imports. Inference skips a repo whose import coverage is below 90% of its indexed files,
+but that check only counts rows; it cannot tell that they are out of date.
+
+**Question-pass timeout.** The question pass gets `REVIEW_WORKER_LLM_TIMEOUT_SECONDS` plus 5
+seconds, cut at startup to `architecture_review_step_timeout_seconds` minus the internal timeout
+minus 1 second. The worker logs a warning when it cuts the budget. It never refuses to start for this.
+
+**Turning `INDEX_MODULE_IMPORTS_ENABLED` off and on again.** While it is off, import rows stop
+updating and go stale. After you turn it on, re-index each repo before you rely on inference or on
+resolved imports. Inference skips a repo whose import coverage is below 90% of its indexed files,
+but that check does not detect rows that are out of date; it only counts them.
+
+**Question-pass timeout.** The question pass gets `REVIEW_WORKER_LLM_TIMEOUT_SECONDS` plus 5
+seconds, cut at startup to `architecture_review_step_timeout_seconds` minus the internal timeout
+minus 1 second. The worker logs a warning when it cuts the budget. It never refuses to start for this.
+
+## Architecture rule inference (proposed boundary rules)
+
+After a default-branch `INDEX` job succeeds, the Worker enqueues one
+`ARCHITECTURE_RULE_INFERENCE` job per repo per 24 hours. The job reads the
+repo's default-branch `index_module_import` rows and creates `pending`,
+`inferred` boundary rules (at most 20 per run) for an Admin to approve. A
+pending rule has no effect on any review. A repo indexed before this release
+reports `skipped_no_data`, or `skipped_low_coverage` while fewer than 90% of its indexed
+supported-language files have import rows, until one full default-branch re-index has filled
+`index_module_import`.
+
+**Rollback.** Set `REVIEW_WORKER_ARCHITECTURE_RULE_INFERENCE_ENABLED=false` and
+restart: no job is enqueued and a queued one does nothing. Proposals already
+created stay `pending` and harmless. The Admin screen and API cannot delete inferred rules
+(409; disable them instead, or reject pending ones), so to remove them run:
+
+```sql
+DELETE FROM architecture_rule WHERE source = 'inferred' AND status = 'pending';
+-- verify: expect 0
+SELECT count(*) FROM architecture_rule WHERE source = 'inferred' AND status = 'pending';
+```
+
+A rejected inferred rule records "do not propose this again" (an Admin can re-enable it from the screen), so deleting any inferred rule is
+refused in the Admin screen and API (409). Delete it in SQL only if you want inference to propose that pair again.
+
+Watch `review.architecture_rule_inference.runs_total{outcome}` (a steady
+`failed` means the aggregation is timing out) and `enqueue_total{outcome}`.
+
+### Verified against third-party MCP servers
+
+On 2026-12-20 the product-knowledge client (discovery, mapped search, write-risk guard) was driven through the loopback test seam against `@modelcontextprotocol/server-everything` (streamable HTTP, not a RAG server) and `mcp-server-qdrant` (local Qdrant, `qdrant-find` / `qdrant-store`). Discovery proposed `qdrant-find` / `query` and flagged `qdrant-store`; the guard refused a mapped write tool and stored nothing. Known gaps: qdrant serves `/mcp/` and answers `/mcp` with a 307 that the guard refuses (`blocked_egress`), so configure the endpoint with the trailing slash; and qdrant's text results are parsed into items whose content keeps the raw `<entry>` markup.
+
+Mapped-mode limits found in that run. A mapped tool must return JSON (a list or an object holding one); a tool that returns prose, such as a plain-text echo, is refused as `malformed` (fail closed, nothing from it reaches a prompt). `mcp-server-qdrant` returns a list of strings, a `Results for the query ...` header first and then `<entry><content>..</content><metadata>{json}</metadata></entry>` per hit; review drops the header and reads title and url from the metadata. A mapping that leaves `top_k_arg` out sends no result count (qdrant-find rejects an unknown argument). A 3xx from the endpoint (for example `/mcp` answered with a redirect to `/mcp/`) is never followed; Test connection names the Location path only, so set the endpoint URL to it.
+
+## Using a queueing LLM provider (Feihoa)
+
+Feihoa is a best-effort queue: expect many `429` answers, one generation per account, and the
+odd dropped connection. Set these on the worker:
+
+- `REVIEW_WORKER_LLM_MAX_CONCURRENCY=1`, so parallel diff batches take turns.
+- `REVIEW_WORKER_LLM_TIMEOUT_SECONDS` to the longest you will wait for one call, waits included
+  (for example `300`). Every wait and retry happens inside it.
+- `REVIEW_WORKER_LLM_ATTEMPT_TIMEOUT_SECONDS` (for example `120`) so a hung connection is retried
+  instead of using the whole deadline.
+- Step timeouts and `REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS` large enough for the calls
+  to run one after another. The worker refuses to start with values that are too small and
+  prints the minimum it needs.
+
+Watch `review.llm.retries_total`: a rising `rate_limited` rate means the queue is busy. A call that
+cannot finish in its deadline fails with the last refusal, and the step then fails as it does for
+any other LLM error.
+
+## Running review in CI (GitHub Action)
+
+`action.yml` at the repo root runs the local runner on a pull request and keeps one sticky
+comment up to date. It needs no GitHub App, webhook or server. It runs prefilter, review
+generation, verification and output only (no static analysis, context builder or architecture
+review; see `apps/local_review`). The diff goes to the LLM endpoint you configure.
+
+```yaml
+# .github/workflows/review.yml in the project being reviewed
+on: { pull_request: { types: [opened, synchronize, reopened] } }
+permissions: {}
+jobs:
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository  # forks get no secrets
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pull-requests: write }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }          # the runner diffs base..head locally
+      - uses: synthdev-org/review@main    # pin a tag or SHA
+        with:
+          llm-endpoint: https://api.feihoa.com/v1
+          llm-model: Qwen3.8-27B-Uncensored
+          llm-api-key: ${{ secrets.FEIHOA_API_KEY }}
+          llm-max-concurrency: "1"
+```
+
+A failed review (provider down, 429s outlasting the deadline) warns and passes by default;
+set `fail-on-error: "true"` to gate on it. Add `FEIHOA_API_KEY` as an org secret to cover every project.
+
+### Runner mode: CI job calls the server
+
+When the runner can reach a deployed server but GitHub cannot (tailnet-only), set `server-url`
+instead of the `llm-*` inputs. The job sends the real `pull_request` event, signed with the
+webhook secret and with the App's installation id added, to `<server-url>/webhooks/github`.
+The server then runs the full pipeline and posts the review through its GitHub App. The job
+returns as soon as the server accepts the event (it does not wait for the review).
+
+```yaml
+    runs-on: self-hosted
+    steps:
+      - uses: synthdev-org/review@main
+        with:
+          server-url: https://review.mystery.digital
+          webhook-secret: ${{ secrets.REVIEW_WEBHOOK_SECRET }}
+          installation-id: ${{ vars.REVIEW_INSTALLATION_ID }}
+```
+
+No checkout is needed in this mode. Deployment: `infra/README.md`.

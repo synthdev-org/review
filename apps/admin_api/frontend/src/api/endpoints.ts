@@ -9,7 +9,10 @@ import type {
   AdminStatsView,
   AdminUser,
   BulkOperationResponse,
+  ArchitectureRule,
+  ArchitectureRuleInput,
   ConfigTree,
+  ListArchitectureRulesResponse,
   DeleteMemoryEntryResponse,
   Invitation,
   ListMemoryEntriesResponse,
@@ -66,6 +69,17 @@ export function deactivateUser(userId: string): Promise<AdminUser> {
   return apiRequest<AdminUser>(`/users/${encodeURIComponent(userId)}/deactivate`, {
     method: "PATCH",
   });
+}
+
+export function setUserRole(userId: string, role: Role): Promise<AdminUser> {
+  return apiRequest<AdminUser>(`/users/${encodeURIComponent(userId)}/role`, {
+    method: "PATCH",
+    body: { role },
+  });
+}
+
+export function reactivateUser(userId: string): Promise<AdminUser> {
+  return apiRequest<AdminUser>(`/users/${encodeURIComponent(userId)}/reactivate`, { method: "POST" });
 }
 
 export function setUserEmail(userId: string, email: string | null): Promise<AdminUser> {
@@ -157,10 +171,66 @@ export function bulkRejectMemoryEntries(entryIds: string[]): Promise<BulkOperati
   });
 }
 
+// --- Architecture rules ---
+
+export function listArchitectureRules(
+  params: { status?: string; limit?: number; offset?: number } = {}
+): Promise<ListArchitectureRulesResponse> {
+  const query = new URLSearchParams();
+  if (params.status) query.set("status", params.status);
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.offset) query.set("offset", String(params.offset));
+  const qs = query.toString();
+  return apiRequest<ListArchitectureRulesResponse>(`/architecture-rules${qs ? `?${qs}` : ""}`);
+}
+
+export function createArchitectureRule(
+  repoId: string,
+  rule: ArchitectureRuleInput
+): Promise<ArchitectureRule> {
+  return apiRequest<ArchitectureRule>("/architecture-rules", {
+    method: "POST",
+    body: { repo_id: repoId, ...rule },
+  });
+}
+
+export function editArchitectureRule(
+  ruleId: string,
+  rule: Omit<ArchitectureRuleInput, "kind">
+): Promise<ArchitectureRule> {
+  return apiRequest<ArchitectureRule>(`/architecture-rules/${encodeURIComponent(ruleId)}`, {
+    method: "PATCH",
+    body: rule,
+  });
+}
+
+export function setArchitectureRuleStatus(
+  ruleId: string,
+  action: "enable" | "disable" | "approve" | "reject"
+): Promise<ArchitectureRule> {
+  return apiRequest<ArchitectureRule>(
+    `/architecture-rules/${encodeURIComponent(ruleId)}/${action}`,
+    { method: "POST" }
+  );
+}
+
+export function deleteArchitectureRule(ruleId: string): Promise<{ deleted: boolean }> {
+  return apiRequest<{ deleted: boolean }>(
+    `/architecture-rules/${encodeURIComponent(ruleId)}?confirm=true`,
+    { method: "DELETE" }
+  );
+}
+
 // --- Org/repo/team configuration ---
 
 export function getConfig(): Promise<ConfigTree> {
   return apiRequest<ConfigTree>("/config");
+}
+
+export function deleteConfig(scope: string, key: string): Promise<void> {
+  return apiRequest<void>(`/config/${encodeURIComponent(scope)}/${encodeURIComponent(key)}`, {
+    method: "DELETE",
+  });
 }
 
 export function setConfig(
@@ -183,11 +253,18 @@ export function getProductKnowledgeCredentials(): Promise<ProductKnowledgeCreden
 export function testProductKnowledgeConnection(
   endpointUrl: string,
   credentialRef: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  toolMapping?: Record<string, unknown>,
+  opts?: { discoverTools?: boolean }
 ): Promise<TestConnectionResult> {
   return apiRequest<TestConnectionResult>("/product-knowledge/test-connection", {
     method: "POST",
-    body: { endpoint_url: endpointUrl, credential_ref: credentialRef },
+    body: {
+      endpoint_url: endpointUrl,
+      credential_ref: credentialRef,
+      ...(toolMapping ? { tool_mapping: toolMapping } : {}),
+      ...(opts?.discoverTools ? { discover_tools: true } : {}),
+    },
     signal,
   });
 }

@@ -266,7 +266,7 @@ class VerificationFileContext:
 
 @dataclass
 class _Tally:
-    """Per-category (closed set smell/spec/none) judged/rejected/unmatched
+    """Per-category (closed set smell/spec/architecture/none) judged/rejected/unmatched
     counts, so a noisy check is visible instead of averaged away."""
 
     judged: Counter[str] = field(default_factory=Counter)

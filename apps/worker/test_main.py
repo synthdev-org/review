@@ -73,6 +73,7 @@ from indexing.tree import RepoTreeEntry
 from ingestion.diff import Diff
 from llmgateway.client import LLMClient
 from llmgateway.models import CompletionRequest, CompletionResponse
+from llmgateway.retrying import RetryingLLMClient
 from llmgateway.routing import FallbackModelRoutingResolver
 from memory.reaction_poll import MemoryReactionPollJobDependencies
 from review.config import StepEnablement, StepTimeouts
@@ -108,6 +109,7 @@ async def _noop_dispatch_loop_forever(
     settings: WorkerSettings,
     worker_id: str,
     http_client: httpx.AsyncClient,
+    architecture_rule_inference_deps: object = None,
 ) -> None:
     """The fake substituted for `_run_dispatch_loop_forever` in every test
     below that reaches it — returns immediately instead of looping forever,
@@ -644,6 +646,44 @@ async def _run_review_registry(registry: StepRegistry) -> dict[str, object]:
 
 
 @pytest.mark.parametrize(
+    ("step_enabled", "question_pass_enabled", "warns"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_question_pass_budget_clamp_is_only_logged_when_it_will_be_used(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    step_enabled: bool,
+    question_pass_enabled: bool,
+    warns: bool,
+) -> None:
+    monkeypatch.setattr(worker_main, "GitleaksAnalyzer", _NoOpGitleaksAnalyzer)
+    monkeypatch.setattr(worker_main, "SemgrepAnalyzer", _NoOpSemgrepAnalyzer)
+    monkeypatch.setenv("REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS", "30")  # clamps
+    settings = _wiring_test_settings(monkeypatch)
+    enablement = StepEnablement(
+        architecture_review_enabled=step_enabled,
+        architecture_review_question_pass_enabled=question_pass_enabled,
+    )
+    with caplog.at_level("WARNING"):
+        worker_main._build_review_registry(
+            enablement,
+            StepTimeouts(),
+            cast("GitHubDiffFetcher", _EmptyDiffFetcher()),
+            cast("GitHubTreeFetcher", _EmptyTreeFetcher()),
+            cast("PostgresGraphQuery", _UnusedGraphQuery()),
+            cast("PostgresSimilarityQuery", _UnusedSimilarityQuery()),
+            cast("LocalONNXEmbeddingClient", _UnusedEmbeddingClient()),
+            NoOpTextRedactor(),
+            _EmptyFindingsLLMClient(),
+            cast("GitHubFindingsPublisher", _NoOpPublisher()),
+            settings,
+            cast("PostgresMemoryRepository", _UnusedMemoryMatcher()),
+            None,
+        )
+    assert any("question-pass budget clamped" in r.message for r in caplog.records) is warns
+
+
+@pytest.mark.parametrize(
     ("context_builder_enabled", "sa_can_produce_findings", "expected_context_builder_depends_on"),
     [
         (True, True, "static_analysis"),
@@ -707,7 +747,8 @@ async def test_all_four_context_builder_enablement_combinations_complete_success
     # spec_review sits between
     # review_generation and verification, and is effectively enabled here.
     assert registry._by_name["spec_review"].depends_on == ("review_generation",)
-    assert verification_step.depends_on == ("spec_review",)
+    assert registry._by_name["architecture_review"].depends_on == ("spec_review",)
+    assert verification_step.depends_on == ("architecture_review",)
 
     statuses = await _run_review_registry(registry)
 
@@ -1398,7 +1439,8 @@ def test_step_configuration_valid_log_includes_resolved_depends_on(
         "intent_summary": "context_builder",
         "review_generation": "intent_summary",
         "spec_review": "review_generation",
-        "verification": "spec_review",
+        "architecture_review": "spec_review",
+        "verification": "architecture_review",
         "output": "verification",
     }
 
@@ -1456,6 +1498,7 @@ def test_main_starts_heartbeat_loop_when_otlp_endpoint_set(
         settings: WorkerSettings,
         worker_id: str,
         http_client: httpx.AsyncClient,
+        architecture_rule_inference_deps: object = None,
     ) -> None:
         # The heartbeat task (a plain `asyncio.create_task`, per
         # `apps/worker/main.py`'s own docstring) only actually starts
@@ -1522,6 +1565,7 @@ async def test_amain_propagates_dispatch_loop_exception_unwrapped_and_cancels_he
         settings: WorkerSettings,
         worker_id: str,
         http_client: httpx.AsyncClient,
+        architecture_rule_inference_deps: object = None,
     ) -> None:
         # Wait for the heartbeat task to actually start running before
         # raising — see `test_main_starts_heartbeat_loop_when_otlp_endpoint_set`'s
@@ -1558,3 +1602,46 @@ async def test_amain_propagates_dispatch_loop_exception_unwrapped_and_cancels_he
         meter_provider.shutdown()
 
     assert heartbeat_cancelled.is_set()
+
+
+def test_main_wires_the_fail_closed_knowledge_resolver_into_the_architecture_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-0018: if the gate argument were dropped, the feature would stay silently off."""
+    from review.architecture_review import ArchitectureReviewStep
+    from tenancy.architecture_use_product_knowledge import FailClosedArchitectureKnowledgeResolver
+
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setattr(worker_main, "_build_llm_client", lambda settings: _FakeLLMClient())
+    monkeypatch.setattr(worker_main, "_run_dispatch_loop_forever", _noop_dispatch_loop_forever)
+    registries: list[StepRegistry] = []
+    original = worker_main._build_review_registry
+
+    def _capturing(*args: Any, **kwargs: Any) -> StepRegistry:
+        registry = original(*args, **kwargs)
+        registries.append(registry)
+        return registry
+
+    monkeypatch.setattr(worker_main, "_build_review_registry", _capturing)
+
+    main()
+
+    step = registries[0]._by_name["architecture_review"]
+    assert isinstance(step, ArchitectureReviewStep)
+    assert isinstance(step._knowledge_gate, FailClosedArchitectureKnowledgeResolver)
+
+
+def test_the_llm_client_is_the_retrying_wrapper_built_from_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_LLM_MAX_CONCURRENCY", "1")
+    monkeypatch.setenv("REVIEW_WORKER_LLM_ATTEMPT_TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("REVIEW_WORKER_REVIEW_GENERATION_STEP_TIMEOUT_SECONDS", "300")
+    monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "300")
+    monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "3000")
+    settings = _wiring_test_settings(monkeypatch)
+
+    client = worker_main._build_llm_client(settings)
+
+    assert isinstance(client, RetryingLLMClient)
+    assert client._gate is not None and client._attempt_timeout == 90.0

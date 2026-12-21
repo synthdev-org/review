@@ -35,6 +35,7 @@ from datetime import datetime
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Enum,
@@ -90,6 +91,7 @@ class JobType(enum.StrEnum):
     INDEX = "index"
     REVIEW = "review"
     MEMORY_REACTION_POLL = "memory_reaction_poll"
+    ARCHITECTURE_RULE_INFERENCE = "architecture_rule_inference"
 
 
 class JobStatus(enum.StrEnum):
@@ -195,6 +197,8 @@ class JobQueueRow(Base):
     """
 
     __tablename__ = "job_queue"
+    # Backs ``JobQueueRepository.enqueue_if_none_within`` (migration 0014).
+    __table_args__ = (Index("ix_job_queue_type_repo_created", "job_type", "repo_id", "created_at"),)
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     job_type: Mapped[JobType] = mapped_column(
@@ -412,6 +416,61 @@ class IndexGraphNodeRow(Base):
     )
 
 
+class IndexModuleImportFileRow(Base):
+    """Marks a default-branch file whose import extraction succeeded (possibly with
+    zero imports); import-coverage is counted from these, not from import rows."""
+
+    __tablename__ = "index_module_import_file"
+
+    repo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("repo.id", ondelete="CASCADE"), primary_key=True
+    )
+    pr_number: Mapped[int] = mapped_column(
+        Integer(), primary_key=True, default=0, server_default="0"
+    )
+    file_path: Mapped[str] = mapped_column(String(4096), primary_key=True)
+    # Extraction permanently failed (oversize, parse error/timeout): counted as covered so the
+    # coverage gate is not stuck, but the file has no import rows.
+    failed: Mapped[bool] = mapped_column(
+        Boolean(), default=False, server_default=text("false"), nullable=False
+    )
+
+
+class IndexModuleImportRow(Base):
+    """One module import of a default-branch file (``indexing.module_imports``),
+    Phase 4 of the architecture-review plan. Derived data a re-index recreates;
+    ``pr_number`` is always ``0`` today (PR-scoped rows are never written).
+    """
+
+    __tablename__ = "index_module_import"
+    __table_args__ = (
+        # resolved_path is part of the site: `from pkg import a, b` is two rows on one line.
+        # md5 of the long columns keeps an entry under the btree size limit.
+        Index(
+            "uq_index_module_import_site",
+            "repo_id",
+            "pr_number",
+            text("md5(file_path)"),
+            text("md5(raw_specifier)"),
+            "line",
+            text("md5(COALESCE(resolved_path, ''))"),
+            unique=True,
+        ),
+        Index("ix_index_module_import_repo_pr_file", "repo_id", "pr_number", "file_path"),
+        Index("ix_index_module_import_repo_pr_resolved", "repo_id", "pr_number", "resolved_path"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    repo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("repo.id", ondelete="CASCADE"), nullable=False
+    )
+    pr_number: Mapped[int] = mapped_column(Integer(), nullable=False, default=0, server_default="0")
+    file_path: Mapped[str] = mapped_column(String(4096), nullable=False)
+    raw_specifier: Mapped[str] = mapped_column(String(1024), nullable=False)
+    resolved_path: Mapped[str | None] = mapped_column(String(4096), nullable=True)
+    line: Mapped[int] = mapped_column(Integer(), nullable=False)
+
+
 class MemoryEntryStatus(enum.StrEnum):
     """A ``memory_entry`` row's lifecycle state — mirrors
     ``memory.models.MemoryStatus``'s literal values exactly (storage-layer
@@ -544,6 +603,77 @@ class MemoryEntryRow(Base):
     approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("admin_user.id"), nullable=True
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+class ArchitectureRuleRow(Base):
+    """One architecture rule, per
+    [ADR-0017](../../docs/adr/0017-architecture-rules-as-a-memory-sibling-table.md).
+    Same nullable ``org_id``/``repo_id``/``team_id`` scoping convention as
+    ``MemoryEntryRow``. ``kind``/``source``/``status`` are plain strings with
+    CHECK constraints (mirrored in migration ``0012``). Guidance rows have NULL
+    patterns, which the unique index treats as distinct.
+    """
+
+    __tablename__ = "architecture_rule"
+    __table_args__ = (
+        CheckConstraint("kind IN ('boundary', 'guidance')", name="ck_architecture_rule_kind"),
+        CheckConstraint("source IN ('authored', 'inferred')", name="ck_architecture_rule_source"),
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected')", name="ck_architecture_rule_status"
+        ),
+        Index(
+            "uq_architecture_rule_pattern",
+            "repo_id",
+            "kind",
+            "source_pattern",
+            "target_pattern",
+            unique=True,
+        ),
+        Index(
+            "uq_architecture_rule_guidance",
+            "repo_id",
+            func.md5(text("guidance_text")),
+            unique=True,
+            postgresql_where=text("kind = 'guidance'"),
+        ),
+        Index("ix_architecture_rule_repo_status", "repo_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("org.id", ondelete="CASCADE"), nullable=True
+    )
+    repo_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("repo.id", ondelete="CASCADE"), nullable=True
+    )
+    team_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("team.id", ondelete="CASCADE"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_pattern: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    target_pattern: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    guidance_text: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    evidence_import_count: Mapped[int | None] = mapped_column(Integer(), nullable=True)
+    evidence_file_count: Mapped[int | None] = mapped_column(Integer(), nullable=True)
+    # No ondelete, mirroring `MemoryEntryRow.approved_by_user_id`.
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("admin_user.id"), nullable=True
+    )
+    approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("admin_user.id"), nullable=True
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

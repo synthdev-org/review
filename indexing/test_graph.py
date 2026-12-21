@@ -474,17 +474,17 @@ def test_unsupported_language_raises_graph_extraction_error() -> None:
     tree = _parse("go", "cmd/main.go", _GO_SOURCE)
 
     with pytest.raises(GraphExtractionError) as excinfo:
-        extract_graph(cast(ChunkLanguage, "rust"), "cmd/main.go", tree)
+        extract_graph(cast(ChunkLanguage, "ruby"), "cmd/main.go", tree)
 
     assert excinfo.value.file_path == "cmd/main.go"
-    assert excinfo.value.language == "rust"
+    assert excinfo.value.language == "ruby"
 
 
 def test_graph_extraction_error_is_never_swallowed_by_extract_graph() -> None:
     tree = _parse("php", "src/bad.php", _PHP_SOURCE)
 
     with pytest.raises(GraphExtractionError):
-        extract_graph(cast(ChunkLanguage, "rust"), "src/bad.php", tree)
+        extract_graph(cast(ChunkLanguage, "ruby"), "src/bad.php", tree)
 
 
 # ---------------------------------------------------------------------------
@@ -547,3 +547,12 @@ def test_python_imports_use_real_names_never_aliases() -> None:
     result = extract_graph("python", "pkg/w.py", _parse("python", "pkg/w.py", _PY_SOURCE))
 
     assert _targets_from(result.edges, MODULE_SYMBOL_NAME) == {"c", "y", "b", "d", "rel", "m"}
+
+
+def test_rust_turbofish_calls_become_edges() -> None:
+    src = (
+        "fn run() {\n    foo::<T>();\n    let v = Vec::<T>::new();\n"
+        "    let n = x.parse::<u32>();\n}\n"
+    )
+    result = extract_graph("rust", "src/a.rs", _parse("rust", "src/a.rs", src.encode()))
+    assert {e.target_symbol_name for e in result.edges} >= {"foo", "new", "parse"}

@@ -822,6 +822,155 @@ protocol revision it speaks.
   Then both complete the full search+fetch flow and report the negotiated
   protocol era in debug logs.
 
+**US-PK21 — A provider that is not a v1 contract server can be mapped**
+As a platform admin with an existing RAG MCP server that does not implement
+the `product_knowledge_*` tools, I want to name its search tool and arguments,
+so that it works without a shim. Decided in
+[ADR-0018](../adr/0018-external-rag-augments-architecture-review.md).
+
+- Given a provider setting with `tool_mapping` (`search_tool`, `query_arg`
+  default `query`, `top_k_arg` default `top_k` or `null`), When a review job
+  queries it, Then there is no contract negotiation and no fetch, exactly one
+  search call is made with only the mapped arguments, and each result keeps its
+  search snippet as its content.
+- Given names outside the strict character set, or equal `query_arg` and
+  `top_k_arg`, Then the setting is rejected with 422 and nothing is sent.
+- Given a result in `structuredContent` or as the first JSON text block, in a
+  bare list or under a common key (`results`, `items`, `documents`, `chunks`,
+  `hits`, `matches`, `records`, `data`), with common field aliases, Then it is
+  adapted to the v1 item shape and goes through the same normalization, caps,
+  sanitizers and redaction as a conforming provider. An item with no text is
+  dropped; no list at all is `malformed`.
+- Given the mapped tool is not listed by the provider, Then the outcome is
+  `unsupported_version`; the review is unaffected (US-PK5).
+- Given the Admin opens the provider panel, Then a collapsed "tool mapping"
+  section saves, prefills and clears the mapping, shows a server 422 on the
+  field, and **Test connection** uses the mapping. The conformance CLI takes
+  `--search-tool`, `--query-arg` and `--top-k-arg` and runs the mapped checks.
+- Not supported: stdio or SSE servers, auth other than a bearer token,
+  multi-step flows (search then fetch under other names).
+
+**US-PK22 — The Admin can see what tools a provider exposes**
+As a platform admin, I want **Test connection** to list the server's tools, so
+that I can see what to map. Decided in
+[ADR-0018](../adr/0018-external-rag-augments-architecture-review.md) (amendment).
+
+- Given a reachable provider, When the Admin presses **Test connection**
+  (`discover_tools: true`), Then the response lists the tools (at most 50) with
+  capped descriptions and parameters (name, closed type, required), even when
+  the probe status is `no_contract`, and no tool is called other than the probe's
+  own search.
+- Given `discover_tools` is false or absent, Then `discovery` is `null` and no
+  extra `tools/list` is sent.
+- Given the listing fails, Then the probe status is unchanged and
+  `discovery.status` is `failed`; given no tools, `empty`.
+- Given a listing whose JSON would exceed 64 KiB (for example 50 tools x 20
+  parameters x maximum text), Then the response is cut to that cap
+  deterministically: lowest-scored tools first (down to 10), then descriptions and
+  parameters beyond the first 5; `truncated` is true and `total_tools` is the real
+  count.
+- Known parsing limits of mapped results (nesting deeper than one level, content-part
+  lists as text, duplicate ids, numeric ids) are listed in
+  [operations.md](../reference/operations.md); each yields a dropped item or
+  `malformed`, never unsafe text.
+
+**US-PK23 — The panel proposes a mapping and the Admin chooses**
+As a platform admin, I want a proposed mapping, so that I do not guess names.
+
+- Given one clear search tool, Then `suggestion` carries `search_tool`,
+  `query_arg`, `top_k_arg` and a confidence; given two close candidates or none,
+  Then `suggestion` is `null` and every tool is still listed with a score and
+  closed-set reasons.
+- Given a contract server, Then there is no suggestion (no mapping is needed).
+- The suggestion is never applied or saved by review: the Admin applies it into
+  the unsaved fields and **Save** is a separate action.
+
+**US-PK24 — Risky tools and hostile text are contained**
+As a platform admin, I want risky tools flagged and provider text contained.
+
+- Given a tool whose name or description (first 500 characters, NFKC) has a
+  word starting with a write stem (`creat`, `updat`, `delet`, `remov`, `writ`,
+  `send`, `drop`, `execut`, `insert`, `purge`, `ingest`, `upload`, ... see
+  `_WRITE_STEMS`), a name with `post`, `run`, `set`, `put`, `add`, `push`,
+  `reset`, `clear`, `edit`, `move`, a description with the exact verb `post`,
+  `run`, `push`, `reset`, `clear`, `edit`, or a destructive hint, Then it is
+  flagged `write_risk`, scored at most 15 and never suggested.
+- Given control or bidi characters, over-long strings, hundreds of tools or
+  injection text, Then names are 64, descriptions 300 and parameter text 200
+  characters, control/format characters are gone, a name that would fail the
+  mapping patterns is `selectable: false`, and the text is never logged,
+  audited or put in a prompt.
+
+**US-PK25 — Discovery changes no security boundary**
+- Given rate-limit, binding, allow-list, disabled or non-Admin cases, Then
+  discovery adds no bytes, no extra rate-limit charge and no extra audit action;
+  the existing audit row gains `discover_tools`, `tools_found` and
+  `suggested_tool` (a pattern-validated name only).
+- Given a timeout, unreachable, `auth_failed` or `blocked_by_policy` probe, Then
+  discovery is skipped and no provider text reaches the response, a log or the
+  audit row. Provider text is sanitised and capped but not redacted (the redactor is
+  a Worker/Webhook subprocess; the text is for an Admin to read, never a prompt).
+
+**US-PK26 — A mapped tool that looks like a write is refused unless the Admin accepts it**
+- As an Admin, I want the server to refuse a mapped search tool that looks like it
+  changes data, so that review or Test connection never calls a write-like tool by
+  accident or through a stale mapping.
+- Given a mapping whose `search_tool` name has a write word, When it is saved
+  without `acknowledged_write_risk_tool` equal to `search_tool` (US-PK27), Then the write is `422 mapped_tool_looks_like_write`
+  and nothing is stored. A clean name saves.
+- Given the same name, or a tool whose description or annotations are write-like
+  (`destructiveHint` true, `readOnlyHint` false, a write word in the description),
+  When Test connection runs without the acknowledgement, Then it is
+  `422 mapped_tool_looks_like_write`, the tool is not called, and the audit row holds
+  the closed reason codes.
+- Given `acknowledged_write_risk_tool` equal to `search_tool`, When the mapping is saved or tested, Then it
+  passes, and the audit rows hold the tool name and reason codes (never provider text).
+- Given a saved mapping that was clean, When the provider later makes the tool
+  write-like, Then the worker's next call is refused before the tool is called
+  (`write_risk_blocked`), the review completes without provider text, and the log
+  holds the job id and reason codes only. An acknowledged mapping still calls it.
+- Given a refusal in the panel, Then the search tool field shows it, and an
+  acknowledge checkbox with accurate copy appears only for a flagged tool; the saved
+  value round-trips the field.
+
+**US-PK27 — A write-risk acknowledgement belongs to one tool**
+- As an Admin, I want my acceptance of a write-like tool to apply to that tool only, so
+  that changing the search tool through the API cannot keep an acceptance I gave for another.
+- Given `tool_mapping.acknowledged_write_risk_tool` that differs from `search_tool`, When the
+  mapping is saved, Then the write is `422 acknowledgement_tool_mismatch` and nothing is stored.
+- Given the same mapping in Test connection, Then it is `422 acknowledgement_tool_mismatch`,
+  nothing is sent to the provider, and the audit row holds the code.
+- Given a stored mapping whose acknowledged tool differs from `search_tool`, When the worker
+  calls the tool, Then the acknowledgement does not count and a write-like tool is refused
+  (`write_risk_blocked`).
+- Given the panel, Then ticking the box sets the field to the current search tool, and
+  changing the tool clears it. The field is new on this branch: no migration.
+- Given an acknowledgement and no `pinned_definition_sha256`, When the mapping is saved,
+  Then the write is `422 acknowledgement_requires_pin`, because an acknowledgement without a
+  pin trusts the tool by name alone. Test connection is not refused (it reports the hash to
+  pin). The worker ignores an acknowledgement stored without a pin.
+
+**US-PK28 — A reviewed tool definition can be pinned**
+- As an Admin, I want review to refuse a mapped tool whose definition changed after I
+  reviewed it, so that a server that swaps a tool's text, hints or inputs between sessions
+  is not trusted on the strength of an old review (OWASP MCP: pin tool definitions).
+- Given a tool, Then its definition hash is the sha256 of the compact, key-sorted JSON of
+  its name, description, annotations (null values dropped) and `inputSchema`, with every
+  string NFKC-normalised. Key order and compatibility spellings do not change it.
+- Given Test connection on a mapped provider, Then the response has `mapped_tool_sha256` for
+  the mapped tool, and each discovered tool has `definition_sha256`. The test reports the
+  hash and does not enforce a stored pin.
+- Given a successful test, Then the panel pre-fills `pinned_definition_sha256` (unsaved) and
+  says that saving pins what the Admin just reviewed. A differing saved pin is called out.
+- Given `pinned_definition_sha256` (64 lower-case hex) on the mapping and a live definition
+  with another hash, When a review job calls the tool, Then the tool is not called, the
+  outcome is `tool_definition_changed` (config class), the review runs without provider
+  text, and the log holds the job id and the closed reason only.
+- Given no pin, Then behaviour is unchanged. A pin plus a write-risk acknowledgement closes
+  the gap between review and later change. It does not stop a hostile server that answers
+  one session differently from the next within that session: pinning detects change across
+  sessions only.
+
 ## Non-Functional Requirements
 
 ### Performance, Security, Reliability, Scale
@@ -902,7 +1051,7 @@ adapter/composition root) and
 
 | Signal | Name | Attributes (closed sets) |
 | --- | --- | --- |
-| Counter | `review.product_knowledge.call_total` | `operation` ∈ {contract, search, fetch, job} (`related` is never called; connect/discover are internal to `contract`); `origin` ∈ {worker, test_connection}; `outcome` ∈ {ok, empty, partial, no_query, not_configured, disabled, redaction_disabled, skipped_public_repo, skipped_fork, timeout, unreachable, auth_failed, blocked_egress, credential_unavailable, unsupported_version, deprecated_version, malformed, oversized, provider_error}; `contract_version` ∈ {"1", "none", "unsupported"} |
+| Counter | `review.product_knowledge.call_total` | `operation` ∈ {contract, search, fetch, job} (`related` is never called; connect/discover are internal to `contract`); `origin` ∈ {worker, test_connection}; `outcome` ∈ {ok, empty, partial, no_query, not_configured, disabled, redaction_disabled, skipped_public_repo, skipped_fork, timeout, unreachable, auth_failed, blocked_egress, credential_unavailable, unsupported_version, deprecated_version, malformed, oversized, provider_error, write_risk_blocked}; `contract_version` ∈ {"1", "none", "unsupported"} |
 | Histogram | `review.product_knowledge.call_duration_ms` | same three |
 | Histogram | `review.product_knowledge.item_count`, `.bytes` | `outcome` |
 | Span | `review.product_knowledge` (child of the context-builder span) | `outcome`, `item_count`, `contract_version`, `duration_ms` |
@@ -1103,9 +1252,37 @@ fault injection (a `FAULT:<mode>` query prefix: `slow`, `hang`, `status401`,
 | US-PK17 | Suite passes on fake, fails on seeded-faulty fakes (each check can fail) | `adapter/product_knowledge/test_conformance.py` | Integration (fake provider process); live-mode flag for knowhow |
 | US-PK18 | Highest common major; none → "no provider"; deprecated reported | `adapter/product_knowledge/test_client.py` | Integration (fake provider declaring each set) |
 | US-PK19 | Legacy-era and modern-era fakes both complete search+fetch | `adapter/product_knowledge/test_client.py` | Integration (two fake-provider processes) |
+| US-PK21 | Mapped call sends only mapped args; text-JSON parsed; missing tool ⇒ unsupported_version; no fetch; unmapped client still needs contract tools | `adapter/product_knowledge/test_client_mapped.py` | Integration (fake provider process) |
+| US-PK21 | Alias/shape adaptation, bounded, malformed without a list; strict mapping names | `review/test_product_knowledge.py` (`test_adapt_foreign_results_*`, `test_payload_from_content_*`, `test_tool_mapping_*`) | Unit (pure, ADR-0005) |
+| US-PK21 | Setting validation and round trip; resolver carries the mapping | `tenancy/test_settings.py`; `adapter/product_knowledge/test_provider_resolver.py` | Unit |
+| US-PK21 | A mapped provider feeds the section from a text result | `review/test_context_builder_step.py::test_a_mapped_non_contract_provider_feeds_the_section_from_a_text_result` | Integration (real Postgres, fake provider process) |
+| US-PK21 | Test connection uses the mapping; hostile mapping ⇒ 422, nothing sent | `apps/admin_api/test_product_knowledge_routes.py` | Integration |
+| US-PK21 | Mapped conformance checks and CLI flags | `adapter/product_knowledge/test_conformance.py` | Integration (fake provider process) |
+| US-PK22, US-PK23, US-PK24 | Ranking: whole-word match, arg picks, write risk, caps, sanitising, determinism, no suggestion when close or contract | `adapter/product_knowledge/test_tool_discovery.py` | Unit (pure) |
+| US-PK22, US-PK24 | `list_tools` returns description/schema/hints, calls no tool, paged, oversized, wrong token | `adapter/product_knowledge/test_client_discovery.py` | Integration (fake provider process) |
+| US-PK22, US-PK23, US-PK24, US-PK25 | Discovery on test-connection: non-contract server, contract server (one extra listing), mapped, failure, hostile text, binding and blocked send nothing, audit fields | `apps/admin_api/test_product_knowledge_routes.py` (`test_a_non_contract_server_still_lists_*`, `*_exactly_one_extra_listing_*`, ...) | Integration |
+| US-PK22 | Worst-case listing cut to 64 KiB, deterministic, under-cap untouched | `adapter/product_knowledge/test_tool_discovery.py` (`test_the_worst_case_*`, `test_a_response_under_*`) | Unit (pure) |
+| US-PK22 | Real oversized listing: cut under 64 KiB with honest `total_tools`; past the 256 KiB egress cap, discovery `failed`, probe `malformed` | `apps/admin_api/test_product_knowledge_routes_discovery_cap.py` | Integration |
+| US-PK25 | One rate-limit charge, 401, CSRF, kill switch, skipped-on-failure without leaks | `apps/admin_api/test_product_knowledge_routes_discovery_guards.py`; Viewer 403 in `test_role_enforcement.py` | Integration |
+| US-PK22, US-PK23, US-PK24 | Panel: tools listed, Use suggestion fills unsaved fields only, per-tool picks, two-step write-risk confirm, markup as text, truncated/empty/failed/contract states, mapping fields `aria-describedby` help and error, axe | `apps/admin_api/frontend/src/screens/ProductKnowledgePanel.test.tsx` (`tool discovery` block) | Component |
+| US-PK26 | The one rule: names, description words, destructive/read-only hints, read-only clears only ambiguous name words | `adapter/product_knowledge/test_tool_discovery.py` (`test_*write_risk*`, `test_destructive_hint_*`, `test_explicit_read_only_*`) | Unit (pure) |
+| US-PK26 | Runtime guard on the live tools/list: flagged refused before the call, acknowledged passes, annotation-driven, drift after save | `adapter/product_knowledge/test_client_mapped.py` | Integration (fake provider process) |
+| US-PK26 | Save refused and acknowledged (audited with tool and codes) | `apps/admin_api/test_config_routes.py` (`test_a_write_looking_search_tool_is_refused_at_save_*`) | Integration |
+| US-PK26 | Test connection: clean passes, flagged by name or annotation is 422 and never called, acknowledged passes and is audited | `apps/admin_api/test_product_knowledge_routes.py` (`test_a_write_looking_mapped_tool_*`, `test_an_acknowledged_write_risk_*`) | Integration |
+| US-PK26 | A job: tool turns risky after save gives no section and no tool call; log carries job id and codes only | `review/test_context_builder_step.py` (`test_a_mapped_tool_that_turns_write_risky_*`); `review/test_context_builder_telemetry.py` | Integration (real Postgres, fake provider process); Unit |
+| US-PK26 | Panel: refusal on the search tool, checkbox only when flagged, round trip, reset on tool change, axe | `apps/admin_api/frontend/src/screens/ProductKnowledgePanel.test.tsx` (`write-risk refusal`) | Component |
+| US-PK27 | Acknowledgement for another tool: not counted at runtime; 422 on save and on test with nothing sent | `adapter/product_knowledge/test_client_mapped.py`; `apps/admin_api/test_config_routes.py`; `apps/admin_api/test_product_knowledge_routes.py` | Integration |
+| US-PK27 | Field is bound on the wire, cleared with the tool, mismatch copy | `ProductKnowledgePanel.test.tsx` (`tool pinning`) | Component |
+| US-PK28 | Canonical hash: key order, unicode, null hints, each part, frozen vector | `adapter/product_knowledge/test_tool_discovery.py` (`test_the_definition_hash_*`, `test_any_definition_part_*`) | Unit (pure) |
+| US-PK28 | Match, no pin, mismatch fails closed before the call, listing hash equals runtime hash | `adapter/product_knowledge/test_client_mapped.py` | Integration (fake provider process) |
+| US-PK28 | Test connection reports live hash, ignores a stale pin | `apps/admin_api/test_product_knowledge_routes.py` | Integration |
+| US-PK28 | A job with a changed pin: no section, no call; no pin: section; log has job id only | `review/test_context_builder_step.py` (`test_a_pinned_mapped_tool_*`); `review/test_context_builder_telemetry.py` | Integration (real Postgres, fake provider process); Unit |
+| US-PK28 | Pre-fill, changed-pin warning, clear on tool change, remove pin, axe | `ProductKnowledgePanel.test.tsx` (`tool pinning`) | Component |
+| US-PK21 | Mapping section: collapsed, save, prefill, clear, 422, test, a11y | `apps/admin_api/frontend/src/screens/ProductKnowledgePanel.test.tsx` | Component |
 | US-PK20 | Public repo ⇒ skipped; fork PR ⇒ skipped; opt-in ⇒ queried; prefix allow-list filters keys; zero requests on skip | `review/test_context_builder_step.py` | Integration (fake provider asserts zero requests) |
 | US-PK2 (A5 additions) | Redaction disabled ⇒ no call; redactor failure ⇒ `provider_error`, job completes; fake provider sees a redacted query | `review/test_context_builder_step.py` | Integration |
 | US-PK1–7 happy path | Compose stack: fake provider as a host process, repo with a provider configured through the Admin API, PR with a key → posted finding cites the ticket; second run with provider killed → review still posted | `tests/e2e/test_product_knowledge.py` (new) | E2E |
+| US-PK22, US-PK23 | Test connection with `discover_tools` against a real non-contract server (fake provider as a host process): `no_contract`, tools listed, mapping suggested, no tool called, token absent; absent flag gives `discovery: null`; US-A22 switch help text in the built bundle. | `tests/e2e/test_admin_ui.py::test_test_connection_lists_tools_and_proposes_a_mapping_for_a_non_contract_server` | E2E |
 
 ## Design decisions closed during review
 

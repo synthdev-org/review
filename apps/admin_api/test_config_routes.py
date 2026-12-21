@@ -464,6 +464,88 @@ def test_config_write_is_recorded_in_the_audit_log(
     asyncio.run(_assert_logged())
 
 
+# --- DELETE /api/v1/config/{scope}/{key}: remove an override -----------------
+
+_DEL_KEY = "memory_suppression_enabled"
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_the_override_so_the_value_is_inherited_and_audits_it(
+    migrated_engine: AsyncEngine,
+    session_factory: async_sessionmaker[Any],
+    org_repo_team: tuple[uuid.UUID, uuid.UUID, uuid.UUID],
+) -> None:
+    org_id = org_repo_team[0]
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf = _login_and_csrf(client)
+        headers = {CSRF_HEADER_NAME: csrf}
+        client.put(
+            f"/api/v1/config/platform/{_DEL_KEY}",
+            json={"value": {"enabled": True}},
+            headers=headers,
+        )
+        client.put(
+            f"/api/v1/config/org:{org_id}/{_DEL_KEY}",
+            json={"value": {"enabled": False}},
+            headers=headers,
+        )
+
+        deleted = client.delete(f"/api/v1/config/org:{org_id}/{_DEL_KEY}", headers=headers)
+        again = client.delete(f"/api/v1/config/org:{org_id}/{_DEL_KEY}", headers=headers)
+        tree = client.get("/api/v1/config").json()
+
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+    assert again.status_code == 404
+    # Platform override is untouched; the org scope no longer sets its own value.
+    assert tree["platform_settings"] == {_DEL_KEY: {"enabled": True}}
+    assert tree["orgs"][0]["settings"] == {}
+
+    async with session_factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(AdminAuditLogRow).where(
+                        AdminAuditLogRow.action == "config_setting_deleted"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [r.resource_id for r in rows] == [f"org:{org_id}:{_DEL_KEY}"]
+
+
+def test_delete_mirrors_put_validation_for_scope_and_key(migrated_engine: AsyncEngine) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        headers = {CSRF_HEADER_NAME: _login_and_csrf(client)}
+        bad_scope = client.delete(f"/api/v1/config/nope/{_DEL_KEY}", headers=headers)
+        bad_key = client.delete("/api/v1/config/platform/not_a_real_setting_key", headers=headers)
+        not_set = client.delete(f"/api/v1/config/platform/{_DEL_KEY}", headers=headers)
+
+    assert bad_scope.status_code == 400
+    assert bad_key.status_code == 422
+    assert not_set.status_code == 404
+
+
+def test_delete_requires_csrf_and_admin_role(
+    migrated_engine: AsyncEngine, session_factory: async_sessionmaker[Any]
+) -> None:
+    asyncio.run(_seed_viewer(session_factory))
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        client.post(
+            "/api/v1/auth/login", json={"username": _VIEWER_USERNAME, "password": _VIEWER_PASSWORD}
+        )
+        viewer_csrf = client.cookies[CSRF_COOKIE_NAME]
+        no_csrf = client.delete(f"/api/v1/config/platform/{_DEL_KEY}")
+        viewer = client.delete(
+            f"/api/v1/config/platform/{_DEL_KEY}", headers={CSRF_HEADER_NAME: viewer_csrf}
+        )
+
+    assert no_csrf.status_code == 403
+    assert viewer.status_code == 403
+
+
 # --- The product_knowledge_provider key — US-PK8, US-PK9, Amendments A2/A4 ------------
 
 _PK_KEY = "product_knowledge_provider"
@@ -529,10 +611,84 @@ def test_provider_setting_is_stored_with_defaults_and_the_token_is_never_exposed
         **_pk_value(),
         "allow_public_repos": False,
         "issue_key_prefixes": [],
+        "tool_mapping": None,
     }
     audit_rows = asyncio.run(_audit_rows(session_factory))
     for blob in (put_response.text, get_response.text, str([r.extra for r in audit_rows])):
         assert _PK_TOKEN not in blob
+
+
+def test_a_write_looking_search_tool_is_refused_at_save_unless_acknowledged_and_audited(
+    migrated_engine: AsyncEngine, session_factory: async_sessionmaker[Any]
+) -> None:
+    """US-PK26: the save-time check sees only the name; an acknowledgement is audited."""
+    risky = {"search_tool": "delete_docs"}
+    with TestClient(create_app(_pk_settings(_dsn(migrated_engine)))) as client:
+        csrf = _login_and_csrf(client)
+        clean = _put_pk(client, csrf, tool_mapping={"search_tool": "kb_search"})
+        refused = _put_pk(client, csrf, tool_mapping=risky)
+        unpinned = _put_pk(
+            client, csrf, tool_mapping={**risky, "acknowledged_write_risk_tool": "delete_docs"}
+        )
+        acknowledged = _put_pk(
+            client,
+            csrf,
+            tool_mapping={
+                **risky,
+                "acknowledged_write_risk_tool": "delete_docs",
+                "pinned_definition_sha256": "ab" * 32,
+            },
+        )
+
+    assert clean.status_code == 200
+    assert refused.status_code == 422
+    assert refused.json()["detail"] == "mapped_tool_looks_like_write"
+    assert unpinned.status_code == 422
+    assert unpinned.json()["detail"] == "acknowledgement_requires_pin"
+    assert acknowledged.status_code == 200
+    assert (
+        acknowledged.json()["value"]["tool_mapping"]["acknowledged_write_risk_tool"]
+        == "delete_docs"
+    )
+    rows = asyncio.run(_audit_rows(session_factory))
+    assert len(rows) == 2  # the refused write left no setting audit row
+    new_view: Any = rows[-1].extra["new"]
+    assert new_view["write_risk_acknowledged"] == {
+        "tool": "delete_docs",
+        "reasons_from_name": ["write_word_in_name"],
+    }
+    assert rows[-1].actor_user_id is not None
+
+
+def test_an_acknowledgement_bound_to_another_tool_is_refused_at_save_and_a_pin_round_trips(
+    migrated_engine: AsyncEngine,
+) -> None:
+    """US-PK27/28: changing search_tool through the API cannot carry the old acknowledgement."""
+    pin = "ab" * 32
+    acknowledged = {
+        "search_tool": "delete_docs",
+        "acknowledged_write_risk_tool": "delete_docs",
+        "pinned_definition_sha256": pin,
+    }
+    with TestClient(create_app(_pk_settings(_dsn(migrated_engine)))) as client:
+        csrf = _login_and_csrf(client)
+        first = _put_pk(client, csrf, tool_mapping=acknowledged)
+        swapped = _put_pk(client, csrf, tool_mapping={**acknowledged, "search_tool": "kb_search"})
+        pinned = _put_pk(
+            client, csrf, tool_mapping={"search_tool": "kb_search", "pinned_definition_sha256": pin}
+        )
+        bad_pin = _put_pk(
+            client,
+            csrf,
+            tool_mapping={"search_tool": "kb_search", "pinned_definition_sha256": "XY"},
+        )
+
+    assert first.status_code == 200
+    assert swapped.status_code == 422
+    assert swapped.json()["detail"] == "acknowledgement_tool_mismatch"
+    assert pinned.status_code == 200
+    assert pinned.json()["value"]["tool_mapping"]["pinned_definition_sha256"] == pin
+    assert bad_pin.status_code == 422
 
 
 def test_provider_setting_audit_metadata_carries_old_and_new_host_ref_and_enabled(
@@ -682,6 +838,27 @@ def test_show_nits_is_rejected_below_org_scope_but_accepted_at_org_and_platform(
     assert results[narrow].json()["detail"] == "platform_or_org_scope_only"
     assert results[f"org:{org_id}"].status_code == 200
     assert results["platform"].status_code == 200
+
+
+def test_architecture_use_product_knowledge_is_accepted_at_repo_org_platform_not_team(
+    migrated_engine: AsyncEngine,
+    org_repo_team: tuple[uuid.UUID, uuid.UUID, uuid.UUID],
+) -> None:
+    org_id, repo_id, team_id = org_repo_team
+    scopes = (f"repo:{org_id}:{repo_id}", f"org:{org_id}", "platform", f"team:{org_id}:{team_id}")
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf = _login_and_csrf(client)
+        results = {
+            scope: client.put(
+                f"/api/v1/config/{scope}/architecture_use_product_knowledge",
+                json={"value": {"enabled": True}},
+                headers={CSRF_HEADER_NAME: csrf},
+            )
+            for scope in scopes
+        }
+
+    assert [results[s].status_code for s in scopes] == [200, 200, 200, 422]
+    assert results[scopes[3]].json()["detail"] == "team_scope_not_supported"
 
 
 def test_non_ascii_endpoint_host_lookalike_is_rejected_outright(
@@ -914,3 +1091,67 @@ def test_write_to_unknown_org_is_422_without_driver_text(migrated_engine: AsyncE
 
     assert response.status_code == 422
     assert response.json() == {"detail": "unknown org, repo or team"}
+
+
+def test_provider_audit_view_carries_the_tool_mapping_only_when_set() -> None:
+    from apps.admin_api.config_routes import _provider_audit_view
+
+    plain = _provider_audit_view({"endpoint_url": "https://kb.example.com/mcp", "enabled": True})
+    mapped = _provider_audit_view(
+        {
+            "endpoint_url": "https://kb.example.com/mcp",
+            "enabled": True,
+            "tool_mapping": {"search_tool": "kb_search", "query_arg": "q", "top_k_arg": None},
+        }
+    )
+
+    assert plain is not None and "tool_mapping" not in plain
+    assert mapped is not None
+    assert mapped["tool_mapping"] == {
+        "search_tool": "kb_search",
+        "query_arg": "q",
+        "top_k_arg": None,
+    }
+    assert "write_risk_acknowledged" not in mapped
+
+
+def test_provider_audit_view_names_the_tool_and_codes_of_an_acknowledged_write_risk() -> None:
+    from apps.admin_api.config_routes import _provider_audit_view
+
+    view = _provider_audit_view(
+        {
+            "endpoint_url": "https://kb.example.com/mcp",
+            "enabled": True,
+            "tool_mapping": {
+                "search_tool": "delete_docs",
+                "acknowledged_write_risk_tool": "delete_docs",
+            },
+        }
+    )
+
+    assert view is not None
+    assert view["write_risk_acknowledged"] == {
+        "tool": "delete_docs",
+        "reasons_from_name": ["write_word_in_name"],
+    }
+
+
+def test_architecture_use_product_knowledge_audit_records_old_and_new_enabled(
+    migrated_engine: AsyncEngine, session_factory: async_sessionmaker[Any]
+) -> None:
+    """ADR-0018 decision 4: who turned the consent switch on or off is reconstructable."""
+    with TestClient(create_app(_pk_settings(_dsn(migrated_engine)))) as client:
+        csrf = _login_and_csrf(client)
+        for enabled in (True, False):
+            response = client.put(
+                "/api/v1/config/platform/architecture_use_product_knowledge",
+                json={"value": {"enabled": enabled}},
+                headers={CSRF_HEADER_NAME: csrf},
+            )
+            assert response.status_code == 200
+
+    rows = sorted(asyncio.run(_audit_rows(session_factory)), key=lambda r: r.created_at)
+    assert [(r.extra["old"], r.extra["new"]) for r in rows] == [
+        (None, {"enabled": True}),
+        ({"enabled": True}, {"enabled": False}),
+    ]

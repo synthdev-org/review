@@ -35,7 +35,7 @@ from adapter.storage.models import AdminAuditLogRow
 from apps.admin_api.dependencies import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 from apps.admin_api.main import create_app
 from apps.admin_api.settings import AdminAPISettings
-from review.product_knowledge import ProductKnowledgeProvider
+from review.product_knowledge import ToolMapping
 
 USERNAME = "integration-test-admin"
 PASSWORD = "correct-horse-battery-staple"
@@ -73,7 +73,11 @@ class Harness:
         except CredentialMapError:
             allowlist = ()
 
-        def probe(endpoint_url: str, credential_ref: str | None) -> ProductKnowledgeProvider:
+        def probe(
+            endpoint_url: str,
+            credential_ref: str | None,
+            tool_mapping: ToolMapping | None = None,
+        ) -> McpProductKnowledgeClient:
             self.probe_calls.append((endpoint_url, credential_ref))
             loopback = LoopbackTransport(provider.port)
             self.loopbacks.append(loopback)
@@ -97,7 +101,7 @@ class Harness:
                 top_k=1,
                 resolver=fixed_resolver(resolve_to),
                 inner_transport=loopback,
-            )(endpoint_url, credential_ref)
+            )(endpoint_url, credential_ref, tool_mapping)
 
         app_settings = AdminAPISettings(
             environment="development",

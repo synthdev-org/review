@@ -123,7 +123,15 @@ async def _login(
             "login rejected", extra={"reason": "rate_limited", "username": payload.username}
         )
         _login_failed_counter.add(1)
-        raise HTTPException(status_code=429, detail="too many login attempts")
+        raise HTTPException(
+            status_code=429,
+            detail="too many login attempts",
+            headers={
+                "Retry-After": str(
+                    deps.login_attempt_repository.seconds_until_window_resets(now=now)
+                )
+            },
+        )
 
     user = await deps.user_repository.get_by_username(username=payload.username)
     if user is None or not user.is_active or user.password_hash is None:

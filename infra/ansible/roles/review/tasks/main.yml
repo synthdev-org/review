@@ -1,0 +1,162 @@
+---
+# Deploys the review compose stack onto a host that already has Docker, the Doppler CLI and
+# Caddy (knowhow's ansible installs them). Never touches knowhow's files or containers.
+- name: Assert a Doppler service token was supplied
+  no_log: true
+  ansible.builtin.assert:
+    that:
+      - doppler_token is defined
+      - doppler_token | trim | length > 0
+    fail_msg: >-
+      doppler_token is required: a service token for the Doppler `review` project,
+      passed with -e @file for this run. Never commit it.
+
+- name: Assert review_domain is set
+  ansible.builtin.assert:
+    that: review_domain | length > 0
+    fail_msg: review_domain is required, e.g. -e review_domain=review.mystery.digital.
+
+- name: Check that Caddy imports /etc/caddy/conf.d (written by knowhow's ingress role)
+  ansible.builtin.command: grep -q 'conf.d' /etc/caddy/Caddyfile
+  register: review_caddy_import
+  changed_when: false
+  failed_when: false
+  check_mode: false  # read-only: must really run in --check so the guard is honest
+
+- name: Fail loudly when the main Caddyfile has no conf.d import
+  ansible.builtin.assert:
+    that: review_caddy_import.rc == 0
+    fail_msg: >-
+      /etc/caddy/Caddyfile does not import /etc/caddy/conf.d/*.caddy. Redeploy knowhow
+      (infra/ansible, --limit knowhow) with the version whose Caddyfile.j2 has the import.
+
+- name: Create the review service user in the docker group
+  become: true
+  ansible.builtin.user:
+    name: "{{ review_service_user }}"
+    groups: docker
+    append: true
+    create_home: true
+    shell: /usr/sbin/nologin
+
+- name: Build a source archive of the checked-out ref on the control machine
+  delegate_to: localhost
+  become: false
+  ansible.builtin.command: >-
+    git -C {{ review_source_dir }} archive --format=tar.gz
+    -o {{ playbook_dir }}/review-src.tar.gz {{ review_git_ref }}
+  changed_when: true
+  check_mode: false  # local and harmless; --check then exercises the real unarchive
+
+# The directory is a deploy target, never hand-edited; data lives in docker volumes.
+- name: Start from an empty install directory
+  become: true
+  ansible.builtin.file:
+    path: "{{ review_install_dir }}"
+    state: absent
+
+- name: Create the install directory
+  become: true
+  ansible.builtin.file:
+    path: "{{ review_install_dir }}"
+    state: directory
+    owner: "{{ review_service_user }}"
+    group: "{{ review_service_user }}"
+    mode: "0750"
+
+- name: Ship the source
+  become: true
+  ansible.builtin.unarchive:
+    src: "{{ playbook_dir }}/review-src.tar.gz"
+    dest: "{{ review_install_dir }}"
+    owner: "{{ review_service_user }}"
+    group: "{{ review_service_user }}"
+  notify: Restart review service
+
+- name: Remove the local archive
+  delegate_to: localhost
+  become: false
+  ansible.builtin.file:
+    path: "{{ playbook_dir }}/review-src.tar.gz"
+    state: absent
+  changed_when: false
+  check_mode: false
+
+- name: Create the environment file's directory
+  become: true
+  ansible.builtin.file:
+    path: "{{ review_environment_file_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Write the environment file (Doppler token only)
+  become: true
+  no_log: true
+  ansible.builtin.template:
+    src: environment.j2
+    dest: "{{ review_environment_file_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart review service
+
+- name: Install the systemd unit
+  become: true
+  ansible.builtin.template:
+    src: review.service.j2
+    dest: /etc/systemd/system/review.service
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart review service
+
+- name: Ensure Caddy's conf.d directory exists
+  become: true
+  ansible.builtin.file:
+    path: /etc/caddy/conf.d
+    state: directory
+    mode: "0750"
+    group: caddy
+
+# A bad snippet must never leave the shared Caddy unable to restart (it also fronts knowhow):
+# validate the whole config after writing, and remove the snippet again if it fails.
+- name: Install review's Caddy site
+  block:
+    - name: Write the site snippet
+      become: true
+      ansible.builtin.template:
+        src: review.caddy.j2
+        dest: /etc/caddy/conf.d/review.caddy
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload Caddy
+    - name: Validate the whole Caddy config
+      become: true
+      # Caddy's DNS-01 token lives in its service environment file; without it validate fails.
+      ansible.builtin.shell: |
+        set -a; . {{ review_caddy_environment_file }}; set +a
+        caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      args:
+        executable: /bin/bash
+      changed_when: false
+  rescue:
+    - name: Remove the invalid snippet
+      become: true
+      ansible.builtin.file:
+        path: /etc/caddy/conf.d/review.caddy
+        state: absent
+    - name: Stop with the validation failure
+      ansible.builtin.fail:
+        msg: The Caddy config failed validation with review's site; the snippet was removed.
+
+- name: Flush handlers so the stack is up before the checks
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable the review service at boot
+  become: true
+  ansible.builtin.systemd:
+    name: review.service
+    enabled: true

@@ -47,6 +47,10 @@ class StepEnablement(BaseModel):
     intent_summary_enabled: bool = True
     # The spec_review step's own kill switch (US-S9), same convention.
     spec_review_enabled: bool = True
+    # The architecture_review step's own kill switch (spec-architecture-review.md), same convention.
+    architecture_review_enabled: bool = True
+    # Only the LLM question pass; boundary findings are unaffected.
+    architecture_review_question_pass_enabled: bool = True
     # Renamed from `llm_review_enabled`:
     # this step is now specifically one of three review-generation-stage
     # steps (intent_summary, review_generation, verification), so the old
@@ -77,6 +81,7 @@ class StepEnablement(BaseModel):
             "intent_summary": self.intent_summary_enabled,
             "review_generation": self.review_generation_enabled,
             "spec_review": self.spec_review_enabled,
+            "architecture_review": self.architecture_review_enabled,
             "verification": self.verification_enabled,
             "output": self.output_enabled,
             "gitleaks": self.static_analysis_gitleaks_enabled,
@@ -119,6 +124,8 @@ class StepTimeouts(BaseModel):
     # The outer timeout; the step's own shorter internal deadline lives in
     # WorkerSettings and never appears here.
     spec_review_step_timeout_seconds: int = 60
+    # Outer timeout; the step's shorter internal deadline lives in WorkerSettings.
+    architecture_review_step_timeout_seconds: int = 60
     # A moderate batched-judgment call, lighter than
     # `review_generation_step_timeout_seconds` (see US-V9's NFR section for
     # the full worst-case-chain-sum reasoning).
@@ -138,6 +145,7 @@ class StepTimeouts(BaseModel):
             "intent_summary": self.intent_summary_step_timeout_seconds,
             "review_generation": self.review_generation_step_timeout_seconds,
             "spec_review": self.spec_review_step_timeout_seconds,
+            "architecture_review": self.architecture_review_step_timeout_seconds,
             "verification": self.verification_step_timeout_seconds,
             "output": self.output_step_timeout_seconds,
             "gitleaks": self.static_analysis_analyzer_timeout_seconds,
@@ -229,6 +237,19 @@ def spec_review_can_produce_value(enablement: StepEnablement) -> bool:
     )
 
 
+def architecture_review_can_produce_value(enablement: StepEnablement) -> bool:
+    """Whether ``ArchitectureReviewStep`` can produce posted value: it extends
+    ``review_generation``'s findings and, like spec findings, needs
+    ``verification`` downstream (boundary findings bypass it, but the step is
+    only wired into the verified chain).
+    """
+    return (
+        enablement.architecture_review_enabled
+        and enablement.review_generation_enabled
+        and enablement.verification_enabled
+    )
+
+
 # Resolves ``depends_on`` for the six dynamically-wired steps in the
 # one review pipeline this codebase has (``context_builder ->
 # intent_summary -> review_generation -> spec_review -> verification ->
@@ -272,8 +293,15 @@ def resolve_review_pipeline_depends_on(enablement: StepEnablement) -> dict[str, 
         else upstream_of_review_generation
     )
 
-    verification_depends_on = (
+    # architecture_review sits between spec_review and verification.
+    architecture_review_depends_on = (
         "spec_review" if spec_review_can_produce_value(enablement) else spec_review_depends_on
+    )
+
+    verification_depends_on = (
+        "architecture_review"
+        if architecture_review_can_produce_value(enablement)
+        else architecture_review_depends_on
     )
 
     output_depends_on = (
@@ -285,6 +313,7 @@ def resolve_review_pipeline_depends_on(enablement: StepEnablement) -> dict[str, 
         "intent_summary": intent_summary_depends_on,
         "review_generation": upstream_of_review_generation,
         "spec_review": spec_review_depends_on,
+        "architecture_review": architecture_review_depends_on,
         "verification": verification_depends_on,
         "output": output_depends_on,
     }
@@ -399,6 +428,7 @@ def _check_resolved_dependencies(enablement: StepEnablement, sa_can_produce_find
         "intent_summary": intent_summary_can_produce_value(enablement),
         "review_generation": enablement.review_generation_enabled,
         "spec_review": spec_review_can_produce_value(enablement),
+        "architecture_review": architecture_review_can_produce_value(enablement),
         "verification": enablement.verification_enabled,
         "output": enablement.output_enabled,
     }

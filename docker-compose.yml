@@ -164,6 +164,11 @@ services:
       target: runtime
     image: review-app:compose-local
     command: ["uvicorn", "apps.admin_api.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    # The product-knowledge test-connection probe runs from this service, so a provider on the
+    # Docker host (local dev, e2e) needs the same mapping as `worker`. Plain Docker Engine on
+    # Linux does not resolve `host.docker.internal` for free.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "${ADMIN_API_PORT:-8001}:8001"
     environment:
@@ -186,6 +191,8 @@ services:
         ${REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_USERNAME:?set REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_USERNAME in .env, see .env.example}
       REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_PASSWORD: >-
         ${REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_PASSWORD:?set REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_PASSWORD in .env, see .env.example}
+      REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_FORCE_PASSWORD_CHANGE: >-
+        ${REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_FORCE_PASSWORD_CHANGE:-true}
       REVIEW_ADMIN_API_LOGIN_RATE_LIMIT_ATTEMPTS: >-
         ${REVIEW_ADMIN_API_LOGIN_RATE_LIMIT_ATTEMPTS:-5}
       REVIEW_ADMIN_API_LOGIN_RATE_LIMIT_WINDOW_MINUTES: >-
@@ -272,9 +279,15 @@ services:
       REVIEW_WORKER_LLM_API_KEY: ${REVIEW_WORKER_LLM_API_KEY:-not-needed}
       REVIEW_WORKER_LLM_MODEL: ${REVIEW_WORKER_LLM_MODEL:-local-model}
       REVIEW_WORKER_LLM_TIMEOUT_SECONDS: ${REVIEW_WORKER_LLM_TIMEOUT_SECONDS:-30}
+      # Passed through only when set in the environment (blank value = unset, which means
+      # unlimited / no per-attempt cap). See .env.example.
+      REVIEW_WORKER_LLM_MAX_CONCURRENCY:
+      REVIEW_WORKER_LLM_ATTEMPT_TIMEOUT_SECONDS:
       REVIEW_WORKER_POLL_INTERVAL_SECONDS: ${REVIEW_WORKER_POLL_INTERVAL_SECONDS:-2}
+      # Minimum 695 while architecture review is enabled (default); 660 only works
+      # with REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED=false.
       REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS: >-
-        ${REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS:-660}
+        ${REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS:-720}
       # Required, no default — adapter/github/auth.py's JWT
       # signing (the GitHub App server-to-server auth flow) cannot function
       # without the App's own identity/private key. Without these, the
@@ -306,6 +319,12 @@ services:
       # Smell baseline + spec review — restart-only kill switches and spec-review deadlines.
       REVIEW_WORKER_SMELL_BASELINE_ENABLED: ${REVIEW_WORKER_SMELL_BASELINE_ENABLED:-true}
       REVIEW_WORKER_SPEC_REVIEW_ENABLED: ${REVIEW_WORKER_SPEC_REVIEW_ENABLED:-true}
+      REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED: ${REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED:-true}
+      REVIEW_WORKER_ARCHITECTURE_REVIEW_QUESTION_PASS_ENABLED: >-
+        ${REVIEW_WORKER_ARCHITECTURE_REVIEW_QUESTION_PASS_ENABLED:-true}
+      REVIEW_WORKER_INDEX_MODULE_IMPORTS_ENABLED: ${REVIEW_WORKER_INDEX_MODULE_IMPORTS_ENABLED:-true}
+      REVIEW_WORKER_ARCHITECTURE_RULE_INFERENCE_ENABLED: >-
+        ${REVIEW_WORKER_ARCHITECTURE_RULE_INFERENCE_ENABLED:-true}
       # v2 review-quality bundle.
       REVIEW_WORKER_REVIEW_QUALITY_V2_ENABLED: ${REVIEW_WORKER_REVIEW_QUALITY_V2_ENABLED:-false}
       # Deterministic doc/SQL analyzers, off by default.
@@ -322,10 +341,21 @@ services:
       REVIEW_WORKER_CLASSIFIER_REDACTION_CONCURRENCY: >-
         ${REVIEW_WORKER_CLASSIFIER_REDACTION_CONCURRENCY:-4}
       REVIEW_WORKER_CLASSIFIER_MAX_STATE_BYTES: ${REVIEW_WORKER_CLASSIFIER_MAX_STATE_BYTES:-8000}
+      # Raise both with a slow or serialized provider (docs/reference/operations.md, Feihoa).
+      REVIEW_WORKER_INTENT_SUMMARY_STEP_TIMEOUT_SECONDS: >-
+        ${REVIEW_WORKER_INTENT_SUMMARY_STEP_TIMEOUT_SECONDS:-30}
+      REVIEW_WORKER_REVIEW_GENERATION_STEP_TIMEOUT_SECONDS: >-
+        ${REVIEW_WORKER_REVIEW_GENERATION_STEP_TIMEOUT_SECONDS:-90}
+      REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS: >-
+        ${REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS:-120}
       REVIEW_WORKER_SPEC_REVIEW_STEP_TIMEOUT_SECONDS: >-
         ${REVIEW_WORKER_SPEC_REVIEW_STEP_TIMEOUT_SECONDS:-60}
       REVIEW_WORKER_SPEC_REVIEW_INTERNAL_TIMEOUT_SECONDS: >-
         ${REVIEW_WORKER_SPEC_REVIEW_INTERNAL_TIMEOUT_SECONDS:-45}
+      REVIEW_WORKER_ARCHITECTURE_REVIEW_STEP_TIMEOUT_SECONDS: >-
+        ${REVIEW_WORKER_ARCHITECTURE_REVIEW_STEP_TIMEOUT_SECONDS:-60}
+      REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS: >-
+        ${REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS:-20}
       # See webhook_api's own identical entry above for why this is a bare
       # pass-through (`KEY:`, no `:-` default) rather than
       # `${OTEL_EXPORTER_OTLP_ENDPOINT:-}`.

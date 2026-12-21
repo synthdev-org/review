@@ -106,6 +106,12 @@ class _FakeUserRepository(UserRepository):
     async def deactivate(self, *, user_id: str) -> User | None:
         raise NotImplementedError("not exercised by these tests")
 
+    async def set_role(self, *, user_id: str, role: Role) -> User | None:
+        raise NotImplementedError("not exercised by these tests")
+
+    async def reactivate(self, *, user_id: str) -> User | None:
+        raise NotImplementedError("not exercised by these tests")
+
 
 def test_session_within_idle_timeout_is_not_expired() -> None:
     session = _session(last_seen_at=_NOW - timedelta(minutes=10))

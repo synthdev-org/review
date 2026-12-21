@@ -83,6 +83,7 @@ from llmgateway.models import CompletionRequest, CompletionResponse
 from memory.models import ReactionRecord
 from memory.reaction_poll import MemoryReactionPollJobDependencies
 from review import pipeline as pipeline_module
+from review.architecture_review import ArchitectureReviewStep
 from review.output import FindingsOutputStep
 from review.pipeline import FailurePolicy, StepRegistry
 from review.prefilter import PrefilterStep
@@ -265,6 +266,7 @@ def _registry(
     review_generation_enabled: bool = True,
     verification_llm_client: LLMClient | None = None,
     spec_review_tree_fetcher: FakeRepoTreeFetcher | None = None,
+    architecture_review_step: ArchitectureReviewStep | None = None,
 ) -> StepRegistry:
     """Builds the same macro-step registry `apps/worker/main.py` itself
     constructs, `terminal_step="output"` included — see that module's own
@@ -336,6 +338,11 @@ def _registry(
                 internal_timeout_seconds=5.0,
             )
         )
+    if architecture_review_step is not None:
+        # US-A12: registered but switched off, exactly as the flag does in main.py.
+        enabled["architecture_review"] = False
+        timeouts["architecture_review"] = 10.0
+        steps.append(architecture_review_step)
     if verification_llm_client is not None:
         steps.append(
             VerificationStep(
@@ -641,6 +648,75 @@ async def test_us_s9_spec_review_disabled_step_is_not_executed_and_review_comple
     assert tree_fetcher.fetch_tree_calls == []
     assert reviews_route.call_count == 1
     assert check_run_route.call_count == 1
+
+
+class _ExplodingRuleReader:
+    """Fails the test if the disabled architecture step ever reads rules."""
+
+    async def list_rules(
+        self,
+        *,
+        repo_id: str | None,
+        status: Any,
+        kind: Any,
+        source: Any,
+        limit: int,
+        offset: int,
+    ) -> Any:
+        raise AssertionError("a disabled architecture_review step must not read rules")
+
+
+@respx.mock
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_us_a12_architecture_review_flag_off_output_is_identical(
+    migrated_engine: AsyncEngine, test_rsa_private_key_pem: str
+) -> None:
+    """US-A12: Given architecture_review is switched off, When a review job
+    runs, Then the step is not executed and the posted review is byte-identical
+    to a pipeline that never had the step."""
+    reviews_url = f"{_GITHUB_BASE}/repos/{_OWNER_REPO}/pulls/{_PR_NUMBER}/reviews"
+    check_runs_url = f"{_GITHUB_BASE}/repos/{_OWNER_REPO}/check-runs"
+    reviews_route, _ = _mock_github(reviews_url=reviews_url, check_runs_url=check_runs_url)
+    content = {"planted_secret.py": (_TESTDATA_DIR / "planted_secret.py").read_bytes()}
+    token_provider = GitHubInstallationTokenProvider(
+        app_id=1, private_key_pem=test_rsa_private_key_pem
+    )
+    tree_fetcher = FakeRepoTreeFetcher()
+
+    def build(with_step: bool) -> StepRegistry:
+        return _registry(
+            diff_fetcher=_FakeDiffFetcher(content),
+            semgrep=GitleaksAnalyzer(),
+            llm_client=_CountingLLMClient(),
+            publisher=GitHubFindingsPublisher(
+                token_provider=token_provider, provenance_recorder=_FakeProvenanceRecorder()
+            ),
+            architecture_review_step=(
+                ArchitectureReviewStep(
+                    _ExplodingRuleReader(),
+                    _FakeDiffFetcher(content),
+                    tree_fetcher,
+                    redactor=NoOpTextRedactor(),
+                    internal_timeout_seconds=5.0,
+                    depends_on="review_generation",
+                )
+                if with_step
+                else None
+            ),
+        )
+
+    job_queue = JobQueueRepository(create_session_factory(migrated_engine))
+    for with_step in (False, True):
+        job_id = await job_queue.enqueue(JobType.REVIEW, _seed_payload())
+        async with _running_dispatch_loop(job_queue=job_queue, review_registry=build(with_step)):
+            await _wait_for_status(
+                migrated_engine, job_id, JobStatus.DONE, timeout=_WAIT_TIMEOUT_SECONDS
+            )
+
+    assert reviews_route.call_count == 2
+    assert reviews_route.calls[0].request.content == reviews_route.calls[1].request.content
+    assert tree_fetcher.fetch_tree_calls == []
 
 
 # --- Rollback: disabling review_generation falls back to static-analysis-only -

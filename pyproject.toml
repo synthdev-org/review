@@ -103,6 +103,7 @@ dependencies = [
     # PyPI binding for the Argon2 CLI/reference implementation, the same
     # library OWASP's own Argon2id guidance names.
     "argon2-cffi>=25.1.0,<26",
+    "tree-sitter-rust>=0.23,<1",
 ]
 
 [dependency-groups]

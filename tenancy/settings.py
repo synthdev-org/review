@@ -25,7 +25,7 @@ from collections.abc import Sequence
 from typing import Annotated, Literal, Protocol
 from urllib.parse import SplitResult, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
 class SettingRow(BaseModel):
@@ -141,6 +141,20 @@ class FindingsShowNitsSetting(BaseModel):
     enabled: bool
 
 
+ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_KEY = "architecture_use_product_knowledge"
+
+
+class ArchitectureUseProductKnowledgeSetting(BaseModel):
+    """Whether the architecture review's question pass may show the configured
+    product-knowledge provider's results to the review LLM (ADR-0018). Absent
+    means false.
+    """
+
+    model_config = _STRICT_SETTING_CONFIG
+
+    enabled: bool
+
+
 PRODUCT_KNOWLEDGE_PROVIDER_KEY = "product_knowledge_provider"
 
 CLASSIFIER_PROVIDER_KEY = "classifier_provider"
@@ -149,13 +163,47 @@ CLASSIFIER_PROVIDER_KEY = "classifier_provider"
 # sibling of repos, not an ancestor, so a review job has no team to resolve.
 # Writes at team scope are rejected and any orphaned team row is ignored.
 TEAM_SCOPE_UNSUPPORTED_KEYS: frozenset[str] = frozenset(
-    {PRODUCT_KNOWLEDGE_PROVIDER_KEY, CLASSIFIER_PROVIDER_KEY, FINDINGS_SHOW_NITS_KEY}
+    {
+        PRODUCT_KNOWLEDGE_PROVIDER_KEY,
+        CLASSIFIER_PROVIDER_KEY,
+        FINDINGS_SHOW_NITS_KEY,
+        ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_KEY,
+    }
 )
 
 # Keys read at platform/org scope only (``tenancy.show_nits`` never passes a repo or
 # team): writes at repo or team scope would be accepted and silently ignored, so the
 # config route rejects them.
 PLATFORM_OR_ORG_SCOPE_ONLY_KEYS: frozenset[str] = frozenset({FINDINGS_SHOW_NITS_KEY})
+
+
+class ToolMappingSetting(BaseModel):
+    """Names for a provider that is not a v1 contract server (mapped mode).
+
+    Strict charsets: the values become an MCP tool name and two argument names in a
+    call review itself builds. ``top_k_arg: null`` sends no result-count argument.
+    Mirrors ``review.product_knowledge.ToolMapping`` (which re-validates it).
+    """
+
+    model_config = _STRICT_SETTING_CONFIG
+
+    search_tool: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+    query_arg: str = Field(default="query", pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    top_k_arg: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    # The tool the Admin accepted as possibly changing data (audited on save). It counts only
+    # while it equals ``search_tool``: the write validator rejects a mismatch, and the probe
+    # and the worker ignore one.
+    acknowledged_write_risk_tool: str | None = Field(
+        default=None, pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+    )
+    # sha256 of the tool definition the Admin reviewed; a changed live definition fails closed.
+    pinned_definition_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _args_differ(self) -> ToolMappingSetting:
+        if self.query_arg == self.top_k_arg:
+            raise ValueError("query_arg and top_k_arg must differ")
+        return self
 
 
 class ProductKnowledgeProviderSetting(BaseModel):
@@ -178,6 +226,8 @@ class ProductKnowledgeProviderSetting(BaseModel):
     issue_key_prefixes: list[Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9]{1,9}$")]] = Field(
         default_factory=list, max_length=20
     )
+    # Absent = the v1 contract (tool names, negotiation, fetch). Present = mapped mode.
+    tool_mapping: ToolMappingSetting | None = None
 
     @field_validator("endpoint_url")
     @classmethod
@@ -266,6 +316,7 @@ SETTING_KEY_REGISTRY: dict[str, type[BaseModel]] = {
     "memory_suppression_enabled": MemorySuppressionSetting,
     "findings_severity_threshold": FindingsSeverityThresholdSetting,
     FINDINGS_SHOW_NITS_KEY: FindingsShowNitsSetting,
+    ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_KEY: ArchitectureUseProductKnowledgeSetting,
     PRODUCT_KNOWLEDGE_PROVIDER_KEY: ProductKnowledgeProviderSetting,
     CLASSIFIER_PROVIDER_KEY: ClassifierProviderSetting,
 }
@@ -530,4 +581,12 @@ class SettingRepository(Protocol):
         key: str,
         value: dict[str, object],
     ) -> SettingRow:
+        raise NotImplementedError
+
+    async def delete(
+        self, *, org_id: str | None, repo_id: str | None, team_id: str | None, key: str
+    ) -> SettingRow | None:
+        """Remove the override at exactly this scope so the value is inherited
+        again. Returns the removed row, or ``None`` if the key was not set there.
+        """
         raise NotImplementedError

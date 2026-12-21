@@ -20,13 +20,19 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import litellm
 import openai
 
 from llmgateway.client import LLMClient
-from llmgateway.exceptions import LLMMalformedResponseError, LLMUnreachableError
+from llmgateway.exceptions import (
+    LLMMalformedResponseError,
+    LLMRateLimitedError,
+    LLMUnreachableError,
+)
 from llmgateway.models import CompletionRequest, CompletionResponse, TokenUsage
 
 logger = logging.getLogger(__name__)
@@ -60,6 +66,12 @@ _CONNECTION_FAILURE_MARKERS = (
 )
 
 
+# A refusal that means "retry later": 429/503 (queue or rate limit) and 409 (Feihoa's one
+# in-flight generation per account). 408/502/504 are transient transport-level failures.
+_REFUSAL_STATUSES = frozenset({429, 503, 409})
+_TRANSIENT_STATUSES = frozenset({408, 502, 504})
+
+
 class LiteLLMClient:
     """`llmgateway.client.LLMClient` implementation backed by LiteLLM.
 
@@ -89,6 +101,14 @@ class LiteLLMClient:
                 max_tokens=request.max_tokens,
                 temperature=request.temperature,
                 timeout=timeout,
+                # The retry layer (llmgateway.retrying) is the only retrier; the SDK's own
+                # hidden retries would multiply attempts and ignore the call's deadline.
+                max_retries=0,
+                extra_headers=(
+                    {"Idempotency-Key": request.idempotency_key}
+                    if request.idempotency_key
+                    else None
+                ),
             )
         except litellm.exceptions.Timeout as exc:
             self._log_failure(started, request.model, "LLMUnreachableError")
@@ -97,7 +117,15 @@ class LiteLLMClient:
             self._log_failure(started, request.model, "LLMUnreachableError")
             raise LLMUnreachableError(endpoint=self._endpoint, detail=str(exc)) from exc
         except openai.APIError as exc:
-            error_cls = _classify_api_error(exc)
+            status = getattr(exc, "status_code", None)
+            if status in _REFUSAL_STATUSES:
+                self._log_failure(started, request.model, "LLMRateLimitedError")
+                raise LLMRateLimitedError(
+                    endpoint=self._endpoint, detail=str(exc), retry_after=_retry_after(exc)
+                ) from exc
+            error_cls = (
+                LLMUnreachableError if status in _TRANSIENT_STATUSES else _classify_api_error(exc)
+            )
             self._log_failure(started, request.model, error_cls.__name__)
             raise error_cls(endpoint=self._endpoint, detail=str(exc)) from exc
         except Exception as exc:  # defensive: any other transport failure not covered above
@@ -130,6 +158,23 @@ class LiteLLMClient:
                 "error_class": error_class,
             },
         )
+
+
+def _retry_after(exc: openai.APIError) -> float | None:
+    """The provider's ``Retry-After`` in seconds (numeric or HTTP-date); ``None`` when it is
+    absent, unparseable, or not positive (a zero would make a retry loop spin)."""
+    response = getattr(exc, "response", None)
+    value = response.headers.get("retry-after") if response is not None else None
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
+        except (TypeError, ValueError):
+            return None
+    return seconds if seconds > 0 else None
 
 
 def _classify_api_error(

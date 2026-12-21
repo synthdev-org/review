@@ -267,7 +267,10 @@ async def test_redirect_is_never_followed_even_with_a_credential() -> None:
         client, loopback = make_client(provider, credential=credential())
         await client.negotiate()
         before = len(provider.requests)
-        assert await outcome_of(client.search("q")) is ProviderOutcome.BLOCKED_EGRESS
+        with pytest.raises(ProductKnowledgeError) as refused:
+            await client.search("q")
+        assert refused.value.outcome is ProviderOutcome.BLOCKED_EGRESS
+        assert refused.value.redirect_path == "/mcp"  # the path only, never the host
         assert [r.tool for r in provider.requests[before:]].count("product_knowledge_search") == 1
     assert set(loopback.pinned_hosts) == {PRIVATE_ADDRESS}  # the Location host was never dialled
 

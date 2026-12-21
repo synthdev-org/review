@@ -21,11 +21,12 @@ from typing import Final, Literal, Protocol
 from opentelemetry import metrics
 from pydantic import ValidationError
 
-from review.product_knowledge import EffectiveProvider
+from review.product_knowledge import EffectiveProvider, ToolMapping
 from tenancy.settings import (
     PRODUCT_KNOWLEDGE_PROVIDER_KEY,
     ProductKnowledgeProviderSetting,
     SettingRow,
+    ToolMappingSetting,
     resolve_setting,
 )
 
@@ -86,7 +87,18 @@ def _provider_from_row(
         credential_ref=setting.credential_ref,
         allow_public_repos=setting.allow_public_repos,
         issue_key_prefixes=tuple(setting.issue_key_prefixes),
+        tool_mapping=_job_mapping(setting.tool_mapping),
     )
+
+
+def _job_mapping(mapping: ToolMappingSetting | None) -> ToolMapping | None:
+    if mapping is None:
+        return None
+    data = mapping.model_dump()
+    if data["pinned_definition_sha256"] is None:
+        # An acknowledgement without a pin would trust the tool by name alone: it does not count.
+        data["acknowledged_write_risk_tool"] = None
+    return ToolMapping.model_validate(data)
 
 
 class FailOpenProviderResolver:

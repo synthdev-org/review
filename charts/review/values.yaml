@@ -91,7 +91,12 @@ worker:
   llm:
     endpoint: http://host.docker.internal:1234/v1
     model: local-model
+    # One call's whole deadline, including waits on a provider that answers 429 "retry after".
     timeoutSeconds: 30
+    # For a queueing provider such as Feihoa set maxConcurrency: 1 (one generation per account)
+    # and raise timeoutSeconds; the worker names the step timeouts it then needs at start-up.
+    maxConcurrency: null
+    attemptTimeoutSeconds: null
   # GitHub App server-to-server auth / diff fetch. `appId` is
   # public-ish, not sensitive (see the Security review — "github_app_id is
   # a public-ish identifier, not sensitive, so it belongs in the

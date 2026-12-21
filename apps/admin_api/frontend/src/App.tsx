@@ -1,12 +1,14 @@
 import type { JSX } from "react";
 import { useEffect } from "react";
-import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 
 import { AuthProvider } from "./auth/AuthContext";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 import { OrganizationsScreen, PlatformConfigScreen } from "./screens/Config";
+import { organizationRoutes } from "./screens/organizationRoutes";
 import { DashboardScreen } from "./screens/Dashboard";
 import { LoginScreen } from "./screens/Login";
+import { ArchitectureRulesScreen } from "./screens/ArchitectureRules";
 import { MemoryQueueScreen } from "./screens/MemoryQueue";
 import { ModelRoutingScreen } from "./screens/ModelRouting";
 import { SsoSettingsScreen } from "./screens/SsoSettings";
@@ -22,6 +24,7 @@ const TITLES: Readonly<Record<string, string>> = {
   "/login": "Sign in",
   "/dashboard": "Dashboard",
   "/memory": "Memory queue",
+  "/architecture-rules": "Architecture rules",
   "/config/platform": "Platform settings",
   "/config/organizations": "Organizations",
   "/model-routing": "Model routing",
@@ -31,10 +34,36 @@ const TITLES: Readonly<Record<string, string>> = {
   "/sso": "Single sign-on",
 };
 
+const ORG_TABS: Readonly<Record<string, string>> = {
+  settings: "Organization settings",
+  "product-knowledge": "Product knowledge",
+  classifier: "Classifier",
+  repositories: "Repositories",
+  teams: "Teams",
+};
+
+function titleFor(pathname: string): string | undefined {
+  const m = /^\/config\/organizations\/[^/]+\/([^/]+)/.exec(pathname);
+  if (m) return ORG_TABS[m[1]];
+  if (pathname in TITLES) return TITLES[pathname];
+  // Redirect-only paths keep the default title; anything else is the not-found screen.
+  return /^\/(config(\/organizations\/[^/]+)?)?\/?$/.test(pathname) ? undefined : "Page not found";
+}
+
+function NotFound(): JSX.Element {
+  return (
+    <div>
+      <h1>Page not found</h1>
+      <p>There is no page at this address. It may have moved, or the link may be wrong.</p>
+      <p><Link to="/dashboard">Go to the Dashboard</Link></p>
+    </div>
+  );
+}
+
 export function App(): JSX.Element {
   const { pathname } = useLocation();
   useEffect(() => {
-    const screen = new Map(Object.entries(TITLES)).get(pathname);
+    const screen = titleFor(pathname);
     document.title = screen ? `${screen} - review Admin` : "review Admin";
   }, [pathname]);
 
@@ -42,89 +71,22 @@ export function App(): JSX.Element {
     <AuthProvider>
       <Routes>
         <Route path="/login" element={<LoginScreen />} />
-        <Route
-          path="/dashboard"
-          element={
-            <ProtectedRoute>
-              <DashboardScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/memory"
-          element={
-            <ProtectedRoute>
-              <MemoryQueueScreen />
-            </ProtectedRoute>
-          }
-        />
+        <Route element={<ProtectedRoute />}>
+          <Route path="/dashboard" element={<DashboardScreen />} />
+          <Route path="/memory" element={<MemoryQueueScreen />} />
+          <Route path="/architecture-rules" element={<ArchitectureRulesScreen />} />
+          <Route path="/config/platform" element={<PlatformConfigScreen />} />
+          <Route path="/config/organizations" element={<OrganizationsScreen />} />
+          {organizationRoutes()}
+          <Route path="/model-routing" element={<ModelRoutingScreen />} />
+          <Route path="/users" element={<UsersScreen />} />
+          <Route path="/users/new" element={<UserCreateScreen />} />
+          <Route path="/users/invite" element={<UserInviteScreen />} />
+          <Route path="/sso" element={<SsoSettingsScreen />} />
+          <Route path="*" element={<NotFound />} />
+        </Route>
         <Route path="/config" element={<Navigate to="/config/platform" replace />} />
-        <Route
-          path="/config/platform"
-          element={
-            <ProtectedRoute>
-              <PlatformConfigScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/config/organizations"
-          element={
-            <ProtectedRoute>
-              <OrganizationsScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/config/organizations/:orgId"
-          element={
-            <ProtectedRoute>
-              <OrganizationsScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/model-routing"
-          element={
-            <ProtectedRoute>
-              <ModelRoutingScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/users"
-          element={
-            <ProtectedRoute>
-              <UsersScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/users/new"
-          element={
-            <ProtectedRoute>
-              <UserCreateScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/users/invite"
-          element={
-            <ProtectedRoute>
-              <UserInviteScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/sso"
-          element={
-            <ProtectedRoute>
-              <SsoSettingsScreen />
-            </ProtectedRoute>
-          }
-        />
         <Route path="/" element={<Navigate to="/dashboard" replace />} />
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Routes>
     </AuthProvider>
   );

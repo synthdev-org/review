@@ -23,6 +23,7 @@ import socket
 import uuid
 from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -31,7 +32,7 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import Histogram, InMemoryMetricReader, Sum
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from adapter.storage.engine import create_session_factory
@@ -52,6 +53,10 @@ from apps.worker.dispatch import run_dispatch_loop
 from indexing.conftest import FakeEmbeddingClient, FakeRepoTreeFetcher
 from indexing.pipeline import IndexingJobDependencies
 from indexing.repository import IndexCommitTracker, IndexRepository
+from memory.architecture_rule_inference import (
+    ArchitectureRuleInferenceJobDependencies,
+    ImportAggregation,
+)
 from memory.models import ReactionRecord
 from memory.reaction_poll import MemoryReactionPollJobDependencies
 from memory.store import ReactionFetcher
@@ -248,6 +253,7 @@ async def _running_dispatch_loop(
     poll_interval_seconds: float = _POLL_INTERVAL_SECONDS,
     stuck_job_warning_threshold_seconds: float = 30.0,
     worker_id: str = _WORKER_ID,
+    architecture_rule_inference_deps: ArchitectureRuleInferenceJobDependencies | None = None,
 ) -> AsyncIterator[None]:
     """Run `run_dispatch_loop` as a background task for the duration of the
     `async with` block, then cancel it — `run_dispatch_loop` never returns
@@ -273,6 +279,7 @@ async def _running_dispatch_loop(
             worker_id=worker_id,
             poll_interval_seconds=poll_interval_seconds,
             stuck_job_warning_threshold_seconds=stuck_job_warning_threshold_seconds,
+            architecture_rule_inference_deps=architecture_rule_inference_deps,
         )
     )
     try:
@@ -1051,3 +1058,411 @@ async def test_job_completion_metric_attributes_are_bounded_and_privacy_safe(
         assert set(attrs.keys()) == {"job_type", "outcome"}
         assert attrs["job_type"] in {"review", "index"}
         assert attrs["outcome"] in {"done", "failed"}
+
+
+# --- ARCHITECTURE_RULE_INFERENCE enqueue and dispatch (architecture review, Phase 7) ---
+
+
+@dataclass
+class _FakeInferenceStore:
+    """Reader/store fake: no import data, and a switch to make the aggregation fail."""
+
+    fail: bool = False
+    low_coverage: bool = False
+    aggregate_calls: int = 0
+
+    async def aggregate(self, *, repo_id: str) -> ImportAggregation:
+        self.aggregate_calls += 1
+        if self.fail:
+            raise RuntimeError("boom: aggregation failed")
+        if self.low_coverage:
+            return ImportAggregation(
+                package_files={"a": 1}, edges=(), imported_files=0, indexed_files=10
+            )
+        return ImportAggregation(package_files={}, edges=())
+
+    async def existing_boundary_pairs(self, *, repo_id: str) -> frozenset[tuple[str, str]]:
+        return frozenset()
+
+    async def create_proposals(self, **kwargs: object) -> Any:
+        raise AssertionError("no proposals expected")
+
+
+def _inference_deps(store: _FakeInferenceStore) -> ArchitectureRuleInferenceJobDependencies:
+    return ArchitectureRuleInferenceJobDependencies(
+        reader=store, store=store, enabled=True, imports_enabled=True
+    )
+
+
+def _real_index_deps(session_factory: async_sessionmaker[Any]) -> IndexingJobDependencies:
+    return IndexingJobDependencies(
+        tree_fetcher=FakeRepoTreeFetcher(),
+        embedding_client=FakeEmbeddingClient(),
+        index_repository=IndexingRepository(session_factory),
+        commit_tracker=IndexingRepository(session_factory),
+    )
+
+
+async def _index_payload_for_real_repo(
+    session_factory: async_sessionmaker[Any], repo_id: uuid.UUID, *, pr_number: int
+) -> dict[str, object]:
+    async with session_factory() as session:
+        repo = await session.get(Repo, repo_id)
+        assert repo is not None
+        org_id = repo.org_id
+    return {**_index_payload(repo_id=repo_id), "org_id": str(org_id), "pr_number": pr_number}
+
+
+async def _inference_job_count(session_factory: async_sessionmaker[Any]) -> int:
+    async with session_factory() as session:
+        rows = await session.execute(
+            select(JobQueueRow).where(JobQueueRow.job_type == JobType.ARCHITECTURE_RULE_INFERENCE)
+        )
+        return len(rows.scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_inference_is_enqueued_once_after_a_successful_default_branch_index_job(
+    migrated_engine: AsyncEngine,
+) -> None:
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    repo_id = await _provision_repo(session_factory)
+    store = _FakeInferenceStore()
+    payload = await _index_payload_for_real_repo(session_factory, repo_id, pr_number=0)
+    first = await job_queue.enqueue(JobType.INDEX, payload)
+    second = await job_queue.enqueue(JobType.INDEX, payload)
+
+    async with _running_dispatch_loop(
+        job_queue=job_queue,
+        review_registry=_empty_registry(),
+        indexing_deps=_real_index_deps(session_factory),
+        architecture_rule_inference_deps=_inference_deps(store),
+    ):
+        await _wait_for_status(migrated_engine, first, JobStatus.DONE)
+        await _wait_for_status(migrated_engine, second, JobStatus.DONE)
+        await _wait_until(lambda: store.aggregate_calls >= 1)
+
+    assert await _inference_job_count(session_factory) == 1  # second index hit the interval guard
+    assert store.aggregate_calls == 1  # and the inference job itself ran through dispatch
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_inference_run_throttles_the_next_enqueue_for_one_hour_only(
+    migrated_engine: AsyncEngine,
+) -> None:
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    repo_id = await _provision_repo(session_factory)
+    store = _FakeInferenceStore()  # no import data: every inference run is skipped_no_data
+    payload = await _index_payload_for_real_repo(session_factory, repo_id, pr_number=0)
+    first = await job_queue.enqueue(JobType.INDEX, payload)
+
+    async with _running_dispatch_loop(
+        job_queue=job_queue,
+        review_registry=_empty_registry(),
+        indexing_deps=_real_index_deps(session_factory),
+        architecture_rule_inference_deps=_inference_deps(store),
+    ):
+        await _wait_for_status(migrated_engine, first, JobStatus.DONE)
+        await _wait_until(lambda: store.aggregate_calls >= 1)
+        await _wait_until_inference_jobs_done(session_factory, 1)
+        second = await job_queue.enqueue(JobType.INDEX, payload)
+        await _wait_for_status(migrated_engine, second, JobStatus.DONE)
+        assert await _inference_job_count(session_factory) == 1  # within the hour: throttled
+
+        async with session_factory() as session, session.begin():
+            await session.execute(
+                update(JobQueueRow)
+                .where(JobQueueRow.job_type == JobType.ARCHITECTURE_RULE_INFERENCE)
+                .values(created_at=func.now() - timedelta(hours=2))
+            )
+        third = await job_queue.enqueue(JobType.INDEX, payload)
+        await _wait_for_status(migrated_engine, third, JobStatus.DONE)
+        await _wait_until(lambda: store.aggregate_calls >= 2)
+
+    assert await _inference_job_count(session_factory) == 2
+
+
+async def _reindex_job_count(session_factory: async_sessionmaker[Any]) -> int:
+    async with session_factory() as session:
+        rows = await session.execute(
+            select(JobQueueRow).where(
+                JobQueueRow.job_type == JobType.INDEX,
+                JobQueueRow.payload["reindex_all"].astext.is_not(None),
+            )
+        )
+        return len(rows.scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_low_import_coverage_enqueues_one_full_reindex_per_24h(
+    migrated_engine: AsyncEngine,
+) -> None:
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    repo_id = await _provision_repo(session_factory)
+    store = _FakeInferenceStore(low_coverage=True)
+    payload = await _index_payload_for_real_repo(session_factory, repo_id, pr_number=0)
+    first = await job_queue.enqueue(JobType.INDEX, payload)
+
+    async with _running_dispatch_loop(
+        job_queue=job_queue,
+        review_registry=_empty_registry(),
+        indexing_deps=_real_index_deps(session_factory),
+        architecture_rule_inference_deps=_inference_deps(store),
+    ):
+        await _wait_for_status(migrated_engine, first, JobStatus.DONE)
+        await _wait_until(lambda: store.aggregate_calls >= 1)
+        for _ in range(100):  # the dispatch loop picks up the re-index job and completes it
+            async with session_factory() as session:
+                reindex_done = (
+                    await session.execute(
+                        select(JobQueueRow.status).where(
+                            JobQueueRow.job_type == JobType.INDEX,
+                            JobQueueRow.payload["reindex_all"].astext.is_not(None),
+                        )
+                    )
+                ).scalar()
+            if reindex_done == JobStatus.DONE:
+                break
+            await asyncio.sleep(0.05)
+        # The backfill's own completion enqueues inference again even though the first (skipped)
+        # run is well inside the 1h skipped window.
+        await _wait_until_inference_jobs_done(session_factory, 2)
+        assert await _reindex_job_count(session_factory) == 1
+        calls_before = store.aggregate_calls
+
+        async with session_factory() as session, session.begin():
+            await session.execute(
+                update(JobQueueRow)
+                .where(JobQueueRow.job_type == JobType.ARCHITECTURE_RULE_INFERENCE)
+                .values(created_at=func.now() - timedelta(hours=2))
+            )
+        third = await job_queue.enqueue(JobType.INDEX, payload)
+        await _wait_for_status(migrated_engine, third, JobStatus.DONE)
+        await _wait_until(
+            lambda: store.aggregate_calls > calls_before
+        )  # skipped low coverage again
+        await _wait_until_inference_jobs_done(session_factory, 3)
+
+    assert await _reindex_job_count(session_factory) == 1  # still within 24h
+
+
+async def _wait_until_inference_jobs_done(
+    session_factory: async_sessionmaker[Any], expected: int
+) -> None:
+    async def done() -> bool:
+        async with session_factory() as session:
+            rows = await session.execute(
+                select(JobQueueRow.status).where(
+                    JobQueueRow.job_type == JobType.ARCHITECTURE_RULE_INFERENCE
+                )
+            )
+            statuses = list(rows.scalars())
+        return len(statuses) == expected and all(s == JobStatus.DONE for s in statuses)
+
+    for _ in range(100):
+        if await done():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("inference job did not reach DONE")
+
+
+@pytest.mark.asyncio
+async def test_no_inference_follows_a_pr_scoped_or_a_failed_index_job(
+    migrated_engine: AsyncEngine,
+) -> None:
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    repo_id = await _provision_repo(session_factory)
+    pr_job = await job_queue.enqueue(
+        JobType.INDEX, await _index_payload_for_real_repo(session_factory, repo_id, pr_number=7)
+    )
+    failing_deps = IndexingJobDependencies(
+        tree_fetcher=FakeRepoTreeFetcher(truncated=True),
+        embedding_client=FakeEmbeddingClient(),
+        index_repository=_NullIndexRepository(),
+        commit_tracker=_NullIndexRepository(),
+    )
+    async with _running_dispatch_loop(
+        job_queue=job_queue,
+        review_registry=_empty_registry(),
+        indexing_deps=_real_index_deps(session_factory),
+        architecture_rule_inference_deps=_inference_deps(_FakeInferenceStore()),
+    ):
+        await _wait_for_status(migrated_engine, pr_job, JobStatus.DONE)
+    failed_job = await job_queue.enqueue(
+        JobType.INDEX, await _index_payload_for_real_repo(session_factory, repo_id, pr_number=0)
+    )
+    async with _running_dispatch_loop(
+        job_queue=job_queue,
+        review_registry=_empty_registry(),
+        indexing_deps=failing_deps,
+        architecture_rule_inference_deps=_inference_deps(_FakeInferenceStore()),
+    ):
+        await _wait_for_status(migrated_engine, failed_job, JobStatus.FAILED)
+
+    assert await _inference_job_count(session_factory) == 0
+
+
+@pytest.mark.asyncio
+async def test_an_enqueue_error_does_not_fail_the_index_job(
+    migrated_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    repo_id = await _provision_repo(session_factory)
+
+    async def _boom(self: JobQueueRepository, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom: enqueue failed")
+
+    monkeypatch.setattr(JobQueueRepository, "enqueue_if_none_within", _boom)
+    index_job = await job_queue.enqueue(
+        JobType.INDEX, await _index_payload_for_real_repo(session_factory, repo_id, pr_number=0)
+    )
+    async with _running_dispatch_loop(
+        job_queue=job_queue,
+        review_registry=_empty_registry(),
+        indexing_deps=_real_index_deps(session_factory),
+        architecture_rule_inference_deps=_inference_deps(_FakeInferenceStore()),
+    ):
+        await _wait_for_status(migrated_engine, index_job, JobStatus.DONE)
+
+
+@pytest.mark.asyncio
+async def test_inference_job_failure_is_caught_like_the_other_typed_failures(
+    migrated_engine: AsyncEngine, caplog: pytest.LogCaptureFixture
+) -> None:
+    _reenable_dispatch_logger()
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    job_id = await job_queue.enqueue(
+        JobType.ARCHITECTURE_RULE_INFERENCE,
+        {"org_id": str(uuid.uuid4()), "repo_id": str(uuid.uuid4())},
+    )
+
+    with caplog.at_level("ERROR"):
+        async with _running_dispatch_loop(
+            job_queue=job_queue,
+            review_registry=_empty_registry(),
+            architecture_rule_inference_deps=_inference_deps(_FakeInferenceStore(fail=True)),
+        ):
+            await _wait_for_status(migrated_engine, job_id, JobStatus.FAILED)
+
+    assert any(
+        r.getMessage() == "job failed" and getattr(r, "job_id", None) == str(job_id)
+        for r in caplog.records
+    )
+    assert not any("unhandled exception in dispatch loop" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_inference_job_without_deps_fails_instead_of_done(
+    migrated_engine: AsyncEngine,
+) -> None:
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    job_id = await job_queue.enqueue(
+        JobType.ARCHITECTURE_RULE_INFERENCE,
+        {"org_id": str(uuid.uuid4()), "repo_id": str(uuid.uuid4())},
+    )
+    async with _running_dispatch_loop(
+        job_queue=job_queue,
+        review_registry=_empty_registry(),
+        architecture_rule_inference_deps=None,
+    ):
+        await _wait_for_status(migrated_engine, job_id, JobStatus.FAILED)
+
+
+async def _wait_until(predicate: Any, *, timeout: float = _WAIT_TIMEOUT_SECONDS) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("condition not reached in time")
+
+
+def _inference_job(repo_id: uuid.UUID, org_id: uuid.UUID, sha: str) -> Any:
+    from datetime import UTC, datetime
+
+    from adapter.storage.schemas import ClaimedJob
+
+    return ClaimedJob(
+        id=uuid.uuid4(),
+        job_type=JobType.ARCHITECTURE_RULE_INFERENCE,
+        status=JobStatus.CLAIMED,
+        payload={
+            "org_id": str(org_id),
+            "repo_id": str(repo_id),
+            "installation_id": 1,
+            "repo_full_name": "acme/widgets",
+            "commit_sha": sha,
+        },
+        org_id=org_id,
+        repo_id=repo_id,
+        attempts=1,
+        claimed_by="w",
+        claimed_at=None,
+        created_at=datetime.now(UTC),
+    )
+
+
+@pytest.mark.asyncio
+async def test_backfill_reindex_is_skipped_as_stale_when_the_repo_was_indexed_past_the_commit(
+    migrated_engine: AsyncEngine,
+) -> None:
+    from apps.worker.dispatch import _enqueue_backfill_reindex
+
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    tracker = IndexingRepository(session_factory)
+    repo_id = await _provision_repo(session_factory)
+    async with session_factory() as session:
+        repo = await session.get(Repo, repo_id)
+        assert repo is not None
+        org_id = repo.org_id
+    await tracker.set_last_indexed_commit(repo_id=repo_id, commit_sha="b" * 40)  # head moved on
+
+    await _enqueue_backfill_reindex(_inference_job(repo_id, org_id, "a" * 40), job_queue, tracker)
+    assert await _reindex_job_count(session_factory) == 0
+
+    await _enqueue_backfill_reindex(_inference_job(repo_id, org_id, "b" * 40), job_queue, tracker)
+    assert await _reindex_job_count(session_factory) == 1
+
+
+@pytest.mark.asyncio
+async def test_backfill_reindex_runs_once_per_commit_even_after_24h(
+    migrated_engine: AsyncEngine,
+) -> None:
+    from apps.worker.dispatch import _enqueue_backfill_reindex
+
+    session_factory = create_session_factory(migrated_engine)
+    job_queue = JobQueueRepository(session_factory)
+    tracker = IndexingRepository(session_factory)
+    repo_id = await _provision_repo(session_factory)
+    async with session_factory() as session:
+        repo = await session.get(Repo, repo_id)
+        assert repo is not None
+        org_id = repo.org_id
+    await tracker.set_last_indexed_commit(repo_id=repo_id, commit_sha="a" * 40)
+
+    async def _age() -> None:
+        async with session_factory() as session, session.begin():
+            await session.execute(
+                update(JobQueueRow)
+                .where(JobQueueRow.job_type == JobType.INDEX)
+                .values(created_at=func.now() - timedelta(days=3))
+            )
+
+    job = _inference_job(repo_id, org_id, "a" * 40)
+    await _enqueue_backfill_reindex(job, job_queue, tracker)
+    await _age()
+    await _enqueue_backfill_reindex(job, job_queue, tracker)
+    assert await _reindex_job_count(session_factory) == 1  # same commit: never again
+
+    await tracker.set_last_indexed_commit(repo_id=repo_id, commit_sha="c" * 40)
+    await _enqueue_backfill_reindex(_inference_job(repo_id, org_id, "c" * 40), job_queue, tracker)
+    assert await _reindex_job_count(session_factory) == 2  # a new commit, 24h later: allowed

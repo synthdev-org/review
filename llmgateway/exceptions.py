@@ -49,3 +49,17 @@ class LLMMalformedResponseError(LLMError):
         )
         self.endpoint = endpoint
         self.detail = detail
+
+
+class LLMRateLimitedError(LLMUnreachableError):
+    """The endpoint refused the call for now and expects a retry: HTTP 429/503 (queue or rate
+    limit) or 409 (the account's one in-flight generation is still running).
+
+    A subclass of ``LLMUnreachableError`` so every existing handler keeps treating it as
+    "the endpoint could not serve this call". ``retry_after`` is the provider's own wait in
+    seconds when it sent one, else ``None``.
+    """
+
+    def __init__(self, *, endpoint: str, detail: str, retry_after: float | None = None) -> None:
+        super().__init__(endpoint=endpoint, detail=detail)
+        self.retry_after = retry_after

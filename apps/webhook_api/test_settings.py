@@ -28,6 +28,10 @@ def test_missing_required_github_webhook_secret_raises(monkeypatch: pytest.Monke
 def test_minimal_valid_env_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("REVIEW_WEBHOOK_API_ENVIRONMENT", "production")
     monkeypatch.setenv("REVIEW_WEBHOOK_API_GITHUB_WEBHOOK_SECRET", "a-real-webhook-secret")
+    # Defaults under test; neutralise any leaked value from other tests/shell.
+    monkeypatch.delenv("REVIEW_WEBHOOK_API_SETUP_STATE_SECRET", raising=False)
+    monkeypatch.delenv("REVIEW_WEBHOOK_API_SETUP_MODE", raising=False)
+    monkeypatch.delenv("REVIEW_WEBHOOK_API_LOG_LEVEL", raising=False)
 
     settings = WebhookAPISettings(_env_file=None)
 

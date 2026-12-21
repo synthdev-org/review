@@ -17,6 +17,8 @@ const deactivateUser = vi.fn();
 const listInvitations = vi.fn();
 const revokeInvitation = vi.fn();
 const setUserEmail = vi.fn();
+const setUserRole = vi.fn();
+const reactivateUser = vi.fn();
 
 vi.mock("../api/endpoints", () => ({
   listUsers: (...args: unknown[]) => listUsers(...args),
@@ -25,6 +27,8 @@ vi.mock("../api/endpoints", () => ({
   listInvitations: (...args: unknown[]) => listInvitations(...args),
   revokeInvitation: (...args: unknown[]) => revokeInvitation(...args),
   setUserEmail: (...args: unknown[]) => setUserEmail(...args),
+  setUserRole: (...args: unknown[]) => setUserRole(...args),
+  reactivateUser: (...args: unknown[]) => reactivateUser(...args),
 }));
 
 let mockIsAdmin = true;
@@ -59,6 +63,8 @@ describe("UsersScreen", () => {
     listInvitations.mockResolvedValue([]);
     revokeInvitation.mockReset();
     setUserEmail.mockReset();
+    setUserRole.mockReset();
+    reactivateUser.mockReset();
     handleSessionExpired.mockReset();
     mockIsAdmin = true;
   });
@@ -100,7 +106,7 @@ describe("UsersScreen", () => {
     renderUsers();
 
     await screen.findByText("alice");
-    fireEvent.click(screen.getByRole("button", { name: /^deactivate$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate alice$/i }));
     fireEvent.click(screen.getByRole("button", { name: /confirm deactivate/i }));
 
     await waitFor(() => expect(deactivateUser).toHaveBeenCalledWith("user-1"));
@@ -114,7 +120,7 @@ describe("UsersScreen", () => {
     renderUsers();
 
     await screen.findByText("alice");
-    fireEvent.click(screen.getByRole("button", { name: /^deactivate$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate alice$/i }));
     fireEvent.click(screen.getByRole("button", { name: /confirm deactivate/i }));
 
     await waitFor(() => expect(handleSessionExpired).toHaveBeenCalledTimes(1));
@@ -142,6 +148,7 @@ describe("UsersScreen", () => {
     listUsers.mockResolvedValue([{ ...activeUser, is_active: false }]);
     renderUsers();
     expect(await screen.findByText("No active users.")).toBeInTheDocument();
+    expect(screen.getByText(/1 deactivated user is hidden.*show deactivated/i)).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: "Show deactivated (1)" })).toBeInTheDocument();
   });
 
@@ -168,11 +175,11 @@ describe("UsersScreen", () => {
     listUsers.mockResolvedValue([activeUser, { ...activeUser, id: "me", username: "root" }]);
     renderUsers();
     await screen.findByText("alice");
-    expect(screen.getAllByRole("button", { name: /^deactivate$/i })).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: /^deactivate$/i }));
+    expect(screen.getAllByRole("button", { name: /^deactivate alice$/i })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate alice$/i }));
     expect(deactivateUser).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
-    expect(screen.getByRole("button", { name: /^deactivate$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^deactivate alice$/i })).toBeInTheDocument();
   });
 
   it("Admin: Invite by email links to the invite page", async () => {
@@ -248,5 +255,122 @@ describe("UsersScreen", () => {
     fireEvent.click(screen.getByRole("button", { name: /save email/i }));
     expect(await screen.findByText("email already in use")).toBeInTheDocument();
     expect(screen.getByLabelText(/email for alice/i)).toHaveAccessibleDescription("email already in use");
+  });
+
+  it("Admin: the confirm step is a danger action, says the consequence, and focuses Cancel", async () => {
+    listUsers.mockResolvedValue([activeUser]);
+    renderUsers();
+    await screen.findByText("alice");
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate alice$/i }));
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(cancel).toHaveFocus();
+    expect(cancel).toHaveAccessibleDescription(/signed out now and can no longer sign in/i);
+    expect(screen.getByRole("button", { name: /confirm deactivate/i })).toHaveAttribute("data-intent", "danger");
+  });
+
+  it("Admin: Escape and Cancel back out and return focus to the row action", async () => {
+    listUsers.mockResolvedValue([activeUser]);
+    renderUsers();
+    await screen.findByText("alice");
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate alice$/i }));
+    fireEvent.keyDown(screen.getByRole("button", { name: "Cancel" }), { key: "Escape" });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^deactivate alice$/i })).toHaveFocus());
+    expect(deactivateUser).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate alice$/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^deactivate alice$/i })).toHaveFocus());
+  });
+
+  it("Admin: says invitations send no email, next to the Invite by email action", async () => {
+    listUsers.mockResolvedValue([]);
+    renderUsers();
+    expect(screen.getByRole("link", { name: /invite by email/i })).toHaveAccessibleDescription(/sends no email/i);
+  });
+
+  it("Admin: shows a muted No email and email-friendly input hints", async () => {
+    listUsers.mockResolvedValue([activeUser]);
+    renderUsers();
+    expect(await screen.findByText("No email")).toHaveClass("text-muted");
+    fireEvent.click(screen.getByRole("button", { name: /edit email for alice/i }));
+    const input = screen.getByLabelText(/email for alice/i);
+    expect(input).toHaveAttribute("inputmode", "email");
+    expect(input).toHaveAttribute("autocapitalize", "none");
+    expect(input).toHaveAttribute("spellcheck", "false");
+  });
+
+  it("Admin: a failed deactivate shows the server reason", async () => {
+    listUsers.mockResolvedValue([activeUser]);
+    deactivateUser.mockRejectedValue(new ApiError(404, "user not found"));
+    renderUsers();
+    await screen.findByText("alice");
+    fireEvent.click(screen.getByRole("button", { name: /^deactivate alice$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm deactivate/i }));
+    expect(await screen.findByTestId("notice")).toHaveTextContent("user not found");
+  });
+
+  it("Admin: changes a role with visible radios, focus lands on the choice and returns to the button", async () => {
+    listUsers.mockResolvedValue([activeUser]);
+    setUserRole.mockResolvedValue({ ...activeUser, role: "admin" });
+    renderUsers();
+    await screen.findByText("alice");
+    fireEvent.click(screen.getByRole("button", { name: /change role for alice/i }));
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /viewer/i })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Save role" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("radio", { name: /admin/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save role" }));
+    await waitFor(() => expect(setUserRole).toHaveBeenCalledWith("user-1", "admin"));
+    expect(await screen.findByTestId("notice")).toHaveTextContent("alice is now an admin.");
+    await waitFor(() => expect(screen.getByRole("button", { name: /change role for alice/i })).toHaveFocus());
+  });
+
+  it("Admin: the last-admin guard is explained in plain language and the editor stays open", async () => {
+    listUsers.mockResolvedValue([{ ...activeUser, role: "admin" }]);
+    setUserRole.mockRejectedValue(new ApiError(409, "last_active_admin"));
+    renderUsers();
+    await screen.findByText("alice");
+    fireEvent.click(screen.getByRole("button", { name: /change role for alice/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /viewer/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save role" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/last active admin.*another user an admin/i);
+    expect(screen.getByRole("button", { name: "Save role" })).toBeInTheDocument();
+  });
+
+  it("Admin: Escape closes the role editor", async () => {
+    listUsers.mockResolvedValue([activeUser]);
+    renderUsers();
+    await screen.findByText("alice");
+    fireEvent.click(screen.getByRole("button", { name: /change role for alice/i }));
+    fireEvent.keyDown(screen.getByRole("radio", { name: /viewer/i }), { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "Save role" })).not.toBeInTheDocument();
+  });
+
+  it("Admin: your own row has no role change", async () => {
+    listUsers.mockResolvedValue([{ ...activeUser, id: "me", username: "root", role: "admin" }]);
+    renderUsers();
+    await screen.findByText("root");
+    expect(screen.queryByRole("button", { name: /change role/i })).not.toBeInTheDocument();
+  });
+
+  it("Admin: reactivates a deactivated user and says they must sign in again", async () => {
+    listUsers.mockResolvedValue([{ ...activeUser, is_active: false }, { ...activeUser, id: "u2", username: "bob" }]);
+    reactivateUser.mockResolvedValue({ ...activeUser });
+    renderUsers();
+    await screen.findByText("bob");
+    expect(screen.queryByRole("button", { name: /reactivate/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: /show deactivated/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Reactivate alice" }));
+    await waitFor(() => expect(reactivateUser).toHaveBeenCalledWith("user-1"));
+    expect(await screen.findByTestId("notice")).toHaveTextContent(/alice reactivated.*sign in again/i);
+  });
+
+  it("Admin: a failed reactivate shows the reason", async () => {
+    listUsers.mockResolvedValue([{ ...activeUser, is_active: false }, { ...activeUser, id: "u2", username: "bob" }]);
+    reactivateUser.mockRejectedValue(new ApiError(404, "user not found"));
+    renderUsers();
+    await screen.findByText("bob");
+    fireEvent.click(screen.getByRole("checkbox", { name: /show deactivated/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Reactivate alice" }));
+    expect(await screen.findByTestId("notice")).toHaveTextContent("user not found");
   });
 });

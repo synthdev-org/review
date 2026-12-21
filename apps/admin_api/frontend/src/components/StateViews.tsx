@@ -3,7 +3,7 @@
 // `role`/`aria-live` on each keeps a screen-reader user informed of the
 // same state a sighted user sees, per the PRD's WCAG 2.1 AA baseline.
 
-import type { JSX } from "react";
+import type { JSX, MouseEvent, ReactNode } from "react";
 
 export function LoadingState({ label = "Loading…" }: { label?: string }): JSX.Element {
   return (
@@ -21,14 +21,17 @@ export function LoadingState({ label = "Loading…" }: { label?: string }): JSX.
 export function EmptyState({
   title,
   description,
+  action,
 }: {
   title: string;
   description?: string;
+  action?: ReactNode;
 }): JSX.Element {
   return (
-    <div className="mb-4 ds-card p-4" role="status">
-      <p>{title}</p>
-      {description && <p>{description}</p>}
+    <div className="mb-4 ds-card p-4">
+      <p className="font-semibold">{title}</p>
+      {description && <p className="text-muted">{description}</p>}
+      {action && <p className="mt-2">{action}</p>}
     </div>
   );
 }
@@ -37,17 +40,29 @@ export function ErrorState({
   message,
   onRetry,
   title = "Couldn\u2019t load this screen",
+  hint,
 }: {
   message: string;
   onRetry?: () => void;
   title?: string;
+  hint?: ReactNode;
 }): JSX.Element {
+  // Retrying replaces this block, which would drop keyboard focus to <body>:
+  // park focus on the section heading (or the block itself) first.
+  function retry(event: MouseEvent<HTMLButtonElement>): void {
+    const box = event.currentTarget.closest<HTMLElement>("[role=alert]");
+    const target = box?.closest("section")?.querySelector<HTMLElement>("h2, h3") ?? box;
+    target?.setAttribute("tabindex", "-1");
+    target?.focus();
+    onRetry?.();
+  }
   return (
     <div className="mb-4 rounded-md bg-danger/10 p-4 text-danger" role="alert">
-      <p>{title}</p>
+      <p className="font-semibold">{title}</p>
       <p>{message}</p>
+      {hint && <p className="mt-1">{hint}</p>}
       {onRetry && (
-        <button className="ds-button" data-intent="secondary" type="button" onClick={onRetry}>
+        <button className="ds-button mt-2" data-intent="secondary" type="button" onClick={retry}>
           Retry
         </button>
       )}

@@ -60,7 +60,7 @@ describe("SsoSettingsScreen", () => {
     expect(screen.getByText("Secret saved")).toBeInTheDocument();
     expect(screen.queryByLabelText(/client secret/i)).not.toBeInTheDocument();
     expect(screen.getByLabelText(/allowed email domain/i)).toHaveAccessibleDescription(/invited people only/i);
-    expect(screen.getByLabelText(/redirect uri/i)).toHaveValue(configured.redirect_uri);
+    expect(screen.getByLabelText(/^redirect uri$/i)).toHaveValue(configured.redirect_uri);
     expect(await axe(container)).toHaveNoViolations();
   });
 
@@ -79,6 +79,7 @@ describe("SsoSettingsScreen", () => {
     renderScreen();
     expect(await screen.findByText(/no encryption key/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/issuer url/i)).toHaveAttribute("readonly");
+    expect(screen.getByText(/read-only until then/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
   });
 
@@ -114,7 +115,8 @@ describe("SsoSettingsScreen", () => {
     // The saved secret is never reused for another issuer: the field appears and must be filled.
     fireEvent.change(screen.getByLabelText(/client secret/i), { target: { value: "again" } });
     fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
-    expect(screen.getByRole("alertdialog")).toHaveTextContent(/linked again/i);
+    expect(screen.getByRole("dialog", { name: /change the issuer/i })).toHaveTextContent(/linked again/i);
+    expect(screen.getByRole("button", { name: /keep editing/i })).toHaveFocus();
     expect(saveSsoConfig).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /save anyway/i }));
     await waitFor(() => expect(saveSsoConfig).toHaveBeenCalledTimes(1));
@@ -208,5 +210,119 @@ describe("SsoSettingsScreen", () => {
     getSsoConfig.mockRejectedValueOnce(new ApiError(500, "boom"));
     renderScreen();
     expect(await screen.findByText(/boom/)).toBeInTheDocument();
+  });
+
+  it("orders the setup: redirect URI, connection, test, then enable and save", async () => {
+    getSsoConfig.mockResolvedValue(configured);
+    renderScreen();
+    await screen.findByLabelText(/issuer url/i);
+    const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+    expect(headings).toEqual([
+      "Step 1: register this redirect URI at your identity provider",
+      "Step 2: enter the connection details",
+      "Step 3: test the connection",
+      "Step 4: turn it on",
+    ]);
+    expect(screen.getByText(/does not check the client id, the client secret or the redirect uri/i)).toBeInTheDocument();
+  });
+
+  it("clears Copied after a moment", async () => {
+    getSsoConfig.mockResolvedValue(configured);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn().mockResolvedValue(undefined) }, configurable: true });
+    renderScreen();
+    fireEvent.click(await screen.findByRole("button", { name: /^copy$/i }));
+    expect(await screen.findByText("Copied")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("Copied")).toBeNull(), { timeout: 3000 });
+  });
+
+  it("will not let a new issuer be enabled before a test passes, then allows it", async () => {
+    getSsoConfig.mockResolvedValue(empty);
+    testSsoConnection.mockResolvedValue({ ok: true, step: null, reason: null, message: "Fine." });
+    renderScreen();
+    const enabled = await screen.findByLabelText("Enabled");
+    expect(enabled).toBeDisabled();
+    expect(screen.getByText("Last test: not run")).toBeInTheDocument();
+    expect(enabled).toHaveAccessibleDescription(/test the connection before enabling.*every sign-in immediately/i);
+    fireEvent.change(screen.getByLabelText(/issuer url/i), { target: { value: "https://new.example.com/" } });
+    fireEvent.click(screen.getByRole("button", { name: /test connection/i }));
+    expect(await screen.findByText("Last test: passed")).toBeInTheDocument();
+    expect(enabled).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(/issuer url/i), { target: { value: "https://other.example.com/" } });
+    expect(screen.getByText("Last test: not run")).toBeInTheDocument();
+    expect(enabled).toBeDisabled();
+  });
+
+  it("blocks enabling after a failed test but still lets an enabled setup be turned off", async () => {
+    getSsoConfig.mockResolvedValue({ ...configured, enabled: false });
+    testSsoConnection.mockResolvedValue({ ok: false, step: "discovery", reason: "unreachable", message: "No answer." });
+    renderScreen();
+    expect(await screen.findByLabelText("Enabled")).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /test connection/i }));
+    expect(await screen.findByText("Last test: failed")).toBeInTheDocument();
+    expect(screen.getByLabelText("Enabled")).toBeDisabled();
+    expect(screen.getByLabelText("Enabled")).toHaveAccessibleDescription(/last test failed/i);
+  });
+
+  it("keeps an already-enabled setup switchable without a new test", async () => {
+    getSsoConfig.mockResolvedValue(configured);
+    renderScreen();
+    const enabled = await screen.findByLabelText("Enabled");
+    expect(enabled).toBeEnabled();
+    expect(enabled).toBeChecked();
+  });
+
+  it("saved clears on any edit", async () => {
+    getSsoConfig.mockResolvedValue(configured);
+    saveSsoConfig.mockResolvedValue(configured);
+    renderScreen();
+    fireEvent.click(await screen.findByRole("button", { name: /^save$/i }));
+    expect(await screen.findByText("Saved.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^scopes/i), { target: { value: "openid" } });
+    expect(screen.queryByText("Saved.")).toBeNull();
+  });
+
+  it("client secret can be shown, and the issuer field has url hints and blur validation", async () => {
+    getSsoConfig.mockResolvedValue(empty);
+    renderScreen();
+    const issuer = await screen.findByLabelText(/issuer url/i);
+    expect(issuer).toHaveAttribute("type", "url");
+    expect(issuer).toHaveAttribute("inputmode", "url");
+    expect(issuer).toHaveAttribute("autocapitalize", "none");
+    expect(issuer).toHaveAttribute("spellcheck", "false");
+    fireEvent.change(issuer, { target: { value: "http://idp.example.com" } });
+    fireEvent.blur(issuer);
+    expect(issuer).toHaveAttribute("aria-invalid", "true");
+    expect(issuer).toHaveAccessibleDescription(/https/i);
+    fireEvent.change(issuer, { target: { value: "https://idp.example.com" } });
+    expect(issuer).not.toHaveAttribute("aria-invalid");
+    const secret = screen.getByLabelText(/client secret/i);
+    fireEvent.click(screen.getByRole("button", { name: "Show password" }));
+    expect(secret).toHaveAttribute("type", "text");
+  });
+
+  it("does not save an http issuer", async () => {
+    getSsoConfig.mockResolvedValue(configured);
+    renderScreen();
+    const issuer = await screen.findByLabelText(/issuer url/i);
+    fireEvent.change(issuer, { target: { value: "http://idp.example.com" } });
+    fireEvent.change(screen.getByLabelText(/client secret/i), { target: { value: "s" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(saveSsoConfig).not.toHaveBeenCalled();
+    expect(issuer).toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("Escape and Keep editing close the issuer confirmation without saving", async () => {
+    getSsoConfig.mockResolvedValue(configured);
+    renderScreen();
+    const issuer = await screen.findByLabelText(/issuer url/i);
+    fireEvent.change(issuer, { target: { value: "https://other.example.com/" } });
+    fireEvent.change(screen.getByLabelText(/client secret/i), { target: { value: "again" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(saveSsoConfig).not.toHaveBeenCalled();
   });
 });

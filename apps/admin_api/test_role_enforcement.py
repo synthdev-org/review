@@ -300,7 +300,11 @@ def test_viewer_is_403_on_provider_config_put_and_test_connection_but_can_read(
         )
         probe = client.post(
             "/api/v1/product-knowledge/test-connection",
-            json={"endpoint_url": "https://wiki.internal/mcp", "credential_ref": "wiki"},
+            json={
+                "endpoint_url": "https://wiki.internal/mcp",
+                "credential_ref": "wiki",
+                "discover_tools": True,
+            },
             headers=csrf,
         )
         config = client.get("/api/v1/config")

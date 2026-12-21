@@ -161,3 +161,44 @@ async def test_a_hung_reader_times_out_instead_of_stalling_the_job(
     assert provider is None
     assert counter.added == [{"source": "fallback_on_error"}]
     assert "timed out" in caplog.text
+
+
+async def test_a_tool_mapping_reaches_the_effective_provider(counter: _CounterSpy) -> None:
+    mapping = {
+        "search_tool": "kb_search",
+        "query_arg": "q",
+        "top_k_arg": None,
+        "acknowledged_write_risk_tool": "kb_search",  # carried to the runtime guard
+        "pinned_definition_sha256": "a" * 64,
+    }
+    reader = _FakeReader([_row(ORG, None, tool_mapping=mapping)])
+
+    provider = await FailOpenProviderResolver(reader).resolve(ORG, REPO)
+
+    assert provider is not None and provider.tool_mapping is not None
+    assert provider.tool_mapping.model_dump() == mapping
+
+
+async def test_no_tool_mapping_means_the_contract_mode(counter: _CounterSpy) -> None:
+    provider = await FailOpenProviderResolver(_FakeReader([_row(ORG, None)])).resolve(ORG, REPO)
+
+    assert provider is not None and provider.tool_mapping is None
+
+
+async def test_a_row_with_a_hostile_tool_name_is_ignored_as_invalid(counter: _CounterSpy) -> None:
+    reader = _FakeReader([_row(ORG, None, tool_mapping={"search_tool": "x; rm -rf"})])
+
+    assert await FailOpenProviderResolver(reader).resolve(ORG, REPO) is None
+    assert counter.added == [{"source": "invalid"}]
+
+
+async def test_an_acknowledgement_without_a_pin_does_not_reach_the_runtime(
+    counter: _CounterSpy,
+) -> None:
+    mapping = {"search_tool": "kb_search", "acknowledged_write_risk_tool": "kb_search"}
+    reader = _FakeReader([_row(ORG, None, tool_mapping=mapping)])
+
+    provider = await FailOpenProviderResolver(reader).resolve(ORG, REPO)
+
+    assert provider is not None and provider.tool_mapping is not None
+    assert provider.tool_mapping.acknowledged_write_risk_tool is None

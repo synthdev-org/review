@@ -27,10 +27,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from adapter.storage.engine import create_session_factory
+from adapter.storage.iam import PostgresUserRepository
 from adapter.storage.models import AdminAuditLogRow, AdminUserRow
 from apps.admin_api.dependencies import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, SESSION_COOKIE_NAME
 from apps.admin_api.main import create_app
 from apps.admin_api.settings import AdminAPISettings
+from iam.auth import LastActiveAdminError
 
 pytestmark = pytest.mark.integration
 
@@ -407,3 +409,173 @@ def test_create_user_trims_username_and_login_with_bad_input_is_not_500(
                 "/api/v1/auth/login", content=raw, headers={"content-type": "application/json"}
             )
             assert login.status_code == 422
+
+
+# --- role change and reactivation ---------------------------------------------------
+
+
+def _my_id(client: TestClient) -> str:
+    users = client.get("/api/v1/users").json()["users"]
+    return str(next(u["id"] for u in users if u["username"] == _BOOTSTRAP_USERNAME))
+
+
+def _create_user(client: TestClient, csrf: str, name: str, role: str) -> str:
+    response = client.post(
+        "/api/v1/users",
+        json={"username": name, "password": "a-strong-enough-password", "role": role},
+        headers={CSRF_HEADER_NAME: csrf},
+    )
+    assert response.status_code == 201
+    return str(response.json()["id"])
+
+
+def test_admin_can_change_another_users_role_and_it_is_audited(
+    migrated_engine: AsyncEngine,
+) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf = _login_as_bootstrap_admin(client)
+        user_id = _create_user(client, csrf, "promote-me", "viewer")
+
+        promoted = client.patch(
+            f"/api/v1/users/{user_id}/role",
+            json={"role": "admin"},
+            headers={CSRF_HEADER_NAME: csrf},
+        )
+        demoted = client.patch(
+            f"/api/v1/users/{user_id}/role",
+            json={"role": "viewer"},
+            headers={CSRF_HEADER_NAME: csrf},
+        )
+
+    assert promoted.status_code == 200
+    assert promoted.json()["role"] == "admin"
+    assert demoted.json()["role"] == "viewer"
+
+    async def _actions() -> list[object]:
+        async with create_session_factory(migrated_engine)() as session:
+            rows = await session.execute(
+                select(AdminAuditLogRow.extra).where(
+                    AdminAuditLogRow.action == "user_role_changed",
+                    AdminAuditLogRow.resource_id == user_id,
+                )
+            )
+            return list(rows.scalars().all())
+
+    extras = asyncio.run(_actions())
+    assert {(e["old_role"], e["new_role"]) for e in extras} == {  # type: ignore[index]
+        ("viewer", "admin"),
+        ("admin", "viewer"),
+    }
+
+
+def test_role_change_rejects_bad_role_unknown_user_and_self_demotion(
+    migrated_engine: AsyncEngine,
+) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf = _login_as_bootstrap_admin(client)
+        me = _my_id(client)
+        headers = {CSRF_HEADER_NAME: csrf}
+        user_id = _create_user(client, csrf, "some-viewer", "viewer")
+
+        bad_role = client.patch(
+            f"/api/v1/users/{user_id}/role", json={"role": "root"}, headers=headers
+        )
+        unknown = client.patch(
+            "/api/v1/users/00000000-0000-0000-0000-000000000000/role",
+            json={"role": "viewer"},
+            headers=headers,
+        )
+        self_demote = client.patch(
+            f"/api/v1/users/{me}/role", json={"role": "viewer"}, headers=headers
+        )
+        self_same = client.patch(
+            f"/api/v1/users/{me}/role", json={"role": "admin"}, headers=headers
+        )
+
+    assert bad_role.status_code == 422
+    assert unknown.status_code == 404
+    assert self_demote.status_code == 409
+    assert self_demote.json()["detail"] == "cannot_change_own_role"
+    assert self_same.status_code == 200
+
+
+def test_admin_cannot_deactivate_themselves(migrated_engine: AsyncEngine) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf = _login_as_bootstrap_admin(client)
+        me = _my_id(client)
+        response = client.patch(f"/api/v1/users/{me}/deactivate", headers={CSRF_HEADER_NAME: csrf})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "cannot_deactivate_self"
+
+
+def test_reactivation_restores_login_and_unknown_user_is_404(migrated_engine: AsyncEngine) -> None:
+    settings = _settings(dsn=_dsn(migrated_engine))
+    with TestClient(create_app(settings)) as client:
+        csrf = _login_as_bootstrap_admin(client)
+        headers = {CSRF_HEADER_NAME: csrf}
+        user_id = _create_user(client, csrf, "comes-back", "viewer")
+        client.patch(f"/api/v1/users/{user_id}/deactivate", headers=headers)
+
+        reactivated = client.post(f"/api/v1/users/{user_id}/reactivate", headers=headers)
+        again = client.post(f"/api/v1/users/{user_id}/reactivate", headers=headers)
+        unknown = client.post(
+            "/api/v1/users/00000000-0000-0000-0000-000000000000/reactivate", headers=headers
+        )
+
+        with TestClient(create_app(settings)) as user_client:
+            login = user_client.post(
+                "/api/v1/auth/login",
+                json={"username": "comes-back", "password": "a-strong-enough-password"},
+            )
+
+    assert reactivated.status_code == 200
+    assert reactivated.json()["is_active"] is True
+    assert again.status_code == 200
+    assert unknown.status_code == 404
+    assert login.status_code == 200
+
+
+def test_viewer_cannot_change_roles_or_reactivate(migrated_engine: AsyncEngine) -> None:
+    settings = _settings(dsn=_dsn(migrated_engine))
+    with TestClient(create_app(settings)) as admin:
+        csrf = _login_as_bootstrap_admin(admin)
+        target = _create_user(admin, csrf, "target", "viewer")
+        _create_user(admin, csrf, "plain-viewer", "viewer")
+    with TestClient(create_app(settings)) as viewer:
+        viewer.post(
+            "/api/v1/auth/login",
+            json={"username": "plain-viewer", "password": "a-strong-enough-password"},
+        )
+        headers = {CSRF_HEADER_NAME: viewer.cookies[CSRF_COOKIE_NAME]}
+        role = viewer.patch(f"/api/v1/users/{target}/role", json={"role": "admin"}, headers=headers)
+        react = viewer.post(f"/api/v1/users/{target}/reactivate", headers=headers)
+
+    assert role.status_code == 403
+    assert react.status_code == 403
+
+
+def test_last_active_admin_refusal_is_a_409_on_role_change_and_deactivation(
+    migrated_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An acting admin is always active, so the repository only refuses through a race;
+    # inject the refusal to pin the route's translation to 409.
+    async def refuse(self: PostgresUserRepository, **_: object) -> None:
+        raise LastActiveAdminError
+
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf = _login_as_bootstrap_admin(client)
+        other = _create_user(client, csrf, "second-admin", "admin")
+        monkeypatch.setattr(PostgresUserRepository, "set_role", refuse)
+        monkeypatch.setattr(PostgresUserRepository, "deactivate", refuse)
+        role = client.patch(
+            f"/api/v1/users/{other}/role", json={"role": "viewer"}, headers={CSRF_HEADER_NAME: csrf}
+        )
+        deactivate = client.patch(
+            f"/api/v1/users/{other}/deactivate", headers={CSRF_HEADER_NAME: csrf}
+        )
+
+    assert role.status_code == 409
+    assert role.json()["detail"] == "last_active_admin"
+    assert deactivate.status_code == 409
+    assert deactivate.json()["detail"] == "last_active_admin"

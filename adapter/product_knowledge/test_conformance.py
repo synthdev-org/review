@@ -12,15 +12,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from mcp import types
 from pydantic import SecretStr
 
 from adapter.product_knowledge.conformance import (
     CheckResult,
     ConformanceTarget,
     Status,
+    _Failed,
+    _mapped_search_parses,
+    _mapped_search_tool_present,
     main,
     run_conformance,
 )
@@ -28,9 +33,16 @@ from adapter.product_knowledge.testing.fake_provider import (
     Era,
     FakeProvider,
     Fault,
+    ForeignSearch,
     default_items,
 )
-from review.product_knowledge import TOOL_CONTRACT, TOOL_FETCH, TOOL_RELATED, TOOL_SEARCH
+from review.product_knowledge import (
+    TOOL_CONTRACT,
+    TOOL_FETCH,
+    TOOL_RELATED,
+    TOOL_SEARCH,
+    ToolMapping,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -213,3 +225,110 @@ async def test_search_ordering_says_so_when_there_are_no_scores_to_order() -> No
 
     assert results["search_ordering"].status is Status.SKIP
     assert "no scores to order" in results["search_ordering"].detail
+
+
+# --- mapped mode (a non-contract provider) -----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mapped_checks_pass_for_a_foreign_provider_and_fail_when_unusable() -> None:
+    hits = [{"title": "T", "text": "body"}]
+    mapping = ToolMapping(search_tool="kb_search", query_arg="q", top_k_arg="limit")
+    async with FakeProvider(foreign=ForeignSearch(payload=hits)) as ok:
+        passed = await run_conformance(ConformanceTarget(url=ok.url, tool_mapping=mapping))
+    async with FakeProvider(foreign=ForeignSearch(payload="prose")) as prose:
+        unusable = await run_conformance(ConformanceTarget(url=prose.url, tool_mapping=mapping))
+    async with FakeProvider(foreign=ForeignSearch(tool="other", payload=hits)) as wrong:
+        missing = await run_conformance(ConformanceTarget(url=wrong.url, tool_mapping=mapping))
+
+    assert [r.name for r in passed][:2] == ["mapped_search_tool_present", "mapped_search_parses"]
+    assert all(r.status is not Status.FAIL for r in passed)
+    assert {r.name: r.status for r in unusable}["mapped_search_parses"] is Status.FAIL
+    assert {r.name: r.status for r in missing}["mapped_search_tool_present"] is Status.FAIL
+
+
+async def _mapped(foreign: ForeignSearch, mapping: ToolMapping) -> dict[str, CheckResult]:
+    async with FakeProvider(foreign=foreign) as provider:
+        results = await run_conformance(ConformanceTarget(url=provider.url, tool_mapping=mapping))
+    return {r.name: r for r in results}
+
+
+@pytest.mark.asyncio
+async def test_mapped_search_tool_present_names_the_unlisted_tool_when_it_fails() -> None:
+    mapping = ToolMapping(search_tool="kb_search", query_arg="q")
+    results = await _mapped(ForeignSearch(tool="other", payload=[{"text": "x"}]), mapping)
+
+    check = results["mapped_search_tool_present"]
+    assert check.status is Status.FAIL
+    assert "does not list the mapped search tool 'kb_search'" in check.detail
+
+
+@pytest.mark.asyncio
+async def test_mapped_search_parses_fails_on_an_error_result() -> None:
+    # "other" is listed (so the call is made); the fake answers any non-primary tool with an error.
+    extra = types.Tool(name="other", input_schema={"type": "object", "properties": {"q": {}}})
+    mapping = ToolMapping(search_tool="other", query_arg="q")
+    results = await _mapped(ForeignSearch(extra_tools=(extra,), payload=[{"text": "x"}]), mapping)
+
+    assert results["mapped_search_tool_present"].status is Status.PASS
+    check = results["mapped_search_parses"]
+    assert check.status is Status.FAIL
+    assert "returned an error result" in check.detail
+
+
+@pytest.mark.asyncio
+async def test_mapped_search_parses_fails_without_structured_content_or_json_text() -> None:
+    mapping = ToolMapping(search_tool="kb_search", query_arg="q")
+    results = await _mapped(ForeignSearch(payload="just prose"), mapping)
+
+    check = results["mapped_search_parses"]
+    assert check.status is Status.FAIL
+    assert "no structuredContent and no JSON text block" in check.detail
+
+
+@pytest.mark.asyncio
+async def test_mapped_search_parses_fails_when_there_are_no_usable_items() -> None:
+    mapping = ToolMapping(search_tool="kb_search", query_arg="q")
+    results = await _mapped(ForeignSearch(payload=[]), mapping)
+
+    check = results["mapped_search_parses"]
+    assert check.status is Status.FAIL
+    assert "no usable result items" in check.detail
+    assert "--pk-query" in check.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", [_mapped_search_tool_present, _mapped_search_parses])
+async def test_mapped_checks_fail_when_no_tool_mapping_is_configured(check: Any) -> None:
+    run = SimpleNamespace(target=ConformanceTarget(url="http://unused/mcp"))
+
+    with pytest.raises(_Failed, match="no tool mapping configured"):
+        await check(run)
+
+
+@pytest.mark.asyncio
+async def test_the_cli_runs_mapped_checks_when_a_search_tool_is_given(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async with FakeProvider(foreign=ForeignSearch(payload=[{"text": "x"}])) as provider:
+        code = await asyncio.to_thread(
+            main,
+            [
+                "--pk-url",
+                provider.url,
+                "--search-tool",
+                "kb_search",
+                "--query-arg",
+                "q",
+                "--top-k-arg",
+                "limit",
+            ],
+        )
+
+    assert code == 0
+    assert "PASS mapped_search_parses" in capsys.readouterr().out
+
+
+def test_the_cli_rejects_an_invalid_mapping_name() -> None:
+    with pytest.raises(SystemExit):
+        main(["--pk-url", "http://x/mcp", "--search-tool", "bad name"])

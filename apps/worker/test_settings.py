@@ -34,7 +34,10 @@ def test_minimal_valid_env_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.log_level == "INFO"
 
 
-def test_accepts_dotenv_shaped_input(tmp_path: Path) -> None:
+def test_accepts_dotenv_shaped_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A real env var outranks the .env file and would mask what this checks.
+    monkeypatch.delenv("REVIEW_WORKER_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("REVIEW_WORKER_LOG_LEVEL", raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text("REVIEW_WORKER_ENVIRONMENT=staging\nREVIEW_WORKER_LOG_LEVEL=DEBUG\n")
 
@@ -134,7 +137,7 @@ def test_new_verification_pipeline_step_fields_default_per_the_plan(
     assert settings.verification_enabled is True
     assert settings.intent_summary_step_timeout_seconds == 30
     assert settings.verification_step_timeout_seconds == 120
-    assert settings.stuck_job_warning_threshold_seconds == 660.0
+    assert settings.stuck_job_warning_threshold_seconds == 720.0
 
 
 def test_new_verification_pipeline_step_fields_are_overridable_from_env(
@@ -690,12 +693,12 @@ def test_spec_review_defaults_and_internal_timeout_must_be_below_step_timeout(
 def test_stuck_job_threshold_must_cover_the_chain_including_spec_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The chain sum (with architecture_review) is 695s; anything below must fail startup.
     monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
-    # The chain sum is now 635s; anything below must fail startup.
     monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "630")
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match=r"stuck_job"):
         WorkerSettings(_env_file=None)
-    monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "635")
+    monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "695")
     WorkerSettings(_env_file=None)
 
 
@@ -717,6 +720,76 @@ def test_spec_review_internal_timeout_not_above_llm_timeout_raises(
 
     with pytest.raises(ValidationError, match="must exceed llm_timeout_seconds"):
         WorkerSettings(_env_file=None)
+
+
+def test_architecture_review_internal_timeout_must_be_below_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    settings = WorkerSettings(_env_file=None)
+    assert settings.architecture_review_enabled is True
+    assert settings.architecture_review_step_timeout_seconds == 60
+    assert settings.architecture_review_internal_timeout_seconds == 20
+
+    monkeypatch.setenv("REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS", "60")
+    with pytest.raises(ValidationError, match="at least 2 seconds"):
+        WorkerSettings(_env_file=None)
+    # a 1s gap would let the question-pass 1s floor reach the registry timeout
+    monkeypatch.setenv("REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS", "59")
+    with pytest.raises(ValidationError, match="at least 2 seconds"):
+        WorkerSettings(_env_file=None)
+    monkeypatch.setenv("REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS", "58")
+    assert WorkerSettings(_env_file=None).architecture_review_internal_timeout_seconds == 58
+
+    # A long LLM timeout is not refused: the question-pass budget is clamped at wiring time.
+    monkeypatch.setenv("REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS", "20")
+    monkeypatch.setenv("REVIEW_WORKER_LLM_TIMEOUT_SECONDS", "35")
+    assert WorkerSettings(_env_file=None).llm_timeout_seconds == 35
+
+
+def test_architecture_question_pass_budget_is_clamped_below_the_step_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from apps.worker.main import architecture_question_pass_budget
+
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    assert architecture_question_pass_budget(WorkerSettings(_env_file=None)) == (30.0, 35.0)
+    monkeypatch.setenv("REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS", "30")
+    # step 60 - internal 30 - 1 = 29 < 30 + 5: clamped; the call timeout follows the budget
+    assert architecture_question_pass_budget(WorkerSettings(_env_file=None)) == (29.0, 29.0)
+
+
+def test_stuck_job_threshold_660_boots_with_a_warning_and_is_clamped_to_the_chain_sum(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setenv(
+        "REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "660"
+    )  # the old default
+    with caplog.at_level("WARNING"):
+        settings = WorkerSettings(_env_file=None)
+    assert settings.stuck_job_warning_threshold_seconds == 695.0
+    assert "architecture_review" in caplog.text
+
+
+def test_stuck_job_threshold_below_the_chain_without_architecture_review_still_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "600")
+    with pytest.raises(ValidationError, match="at least 695") as excinfo:
+        WorkerSettings(_env_file=None)
+    assert "REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED=false" in str(excinfo.value)
+
+
+def test_stuck_job_threshold_ignores_architecture_review_when_it_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "660")
+    monkeypatch.setenv("REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED", "false")
+    settings = WorkerSettings(_env_file=None)
+    assert settings.stuck_job_warning_threshold_seconds == 660.0
 
 
 def test_phase4_analyzer_flags_default_off_and_reach_the_step_mappings(
@@ -803,4 +876,45 @@ def test_file_context_verification_timeout_must_cover_the_fetch(
     with pytest.raises(ValidationError, match="verification_file_context_timeout_seconds"):
         WorkerSettings(_env_file=None)
     monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "100")
+    WorkerSettings(_env_file=None)
+
+
+def test_llm_concurrency_and_attempt_cap_default_to_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    settings = WorkerSettings(_env_file=None)
+    assert settings.llm_max_concurrency is None
+    assert settings.llm_attempt_timeout_seconds is None
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("LLM_MAX_CONCURRENCY", "0"), ("LLM_ATTEMPT_TIMEOUT_SECONDS", "0")],
+)
+def test_llm_concurrency_and_attempt_cap_reject_zero(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setenv(f"REVIEW_WORKER_{name}", value)
+    with pytest.raises(ValidationError, match=name.lower()):
+        WorkerSettings(_env_file=None)
+
+
+def test_a_one_call_gate_serialises_the_waves_the_step_timeouts_must_cover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setenv("REVIEW_WORKER_LLM_MAX_CONCURRENCY", "1")
+    # The chain-sum check on the stuck-job threshold also sees the wider step timeouts.
+    monkeypatch.setenv("REVIEW_WORKER_STUCK_JOB_WARNING_THRESHOLD_SECONDS", "3000")
+    # 8 chunks, one at a time = 8 waves of 30s + 15s link = 255s needed (4 concurrent needed 75).
+    monkeypatch.setenv("REVIEW_WORKER_REVIEW_GENERATION_STEP_TIMEOUT_SECONDS", "254")
+    monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "270")
+    with pytest.raises(ValidationError, match="review_generation_step_timeout_seconds"):
+        WorkerSettings(_env_file=None)
+    monkeypatch.setenv("REVIEW_WORKER_REVIEW_GENERATION_STEP_TIMEOUT_SECONDS", "255")
+    # 9 groups, one at a time = 9 waves of 30s = 270s.
+    monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "269")
+    with pytest.raises(ValidationError, match="verification_step_timeout_seconds"):
+        WorkerSettings(_env_file=None)
+    monkeypatch.setenv("REVIEW_WORKER_VERIFICATION_STEP_TIMEOUT_SECONDS", "270")
     WorkerSettings(_env_file=None)

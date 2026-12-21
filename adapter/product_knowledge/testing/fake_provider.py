@@ -104,6 +104,27 @@ class Fault:
     tool: str | None = None
 
 
+@dataclass(frozen=True)
+class ForeignSearch:
+    """A non-contract RAG server: one search tool under its own names, its own result shape.
+
+    ``payload`` is returned as JSON in a text block (``as_text``) or as
+    ``structuredContent``. ``top_k_arg=None`` advertises no result-count argument.
+    """
+
+    tool: str = "kb_search"
+    query_arg: str = "q"
+    top_k_arg: str | None = "limit"
+    payload: object = None
+    as_text: bool = True
+    # Extra tools advertised next to the search tool, and whether the listing claims a next page.
+    extra_tools: tuple[types.Tool, ...] = ()
+    next_cursor: str | None = None
+    # What the search tool says about itself (write-risk guard tests).
+    description: str = "Search the knowledge base."
+    annotations: types.ToolAnnotations | None = None
+
+
 @dataclass
 class RecordedRequest:
     http_method: str
@@ -191,6 +212,8 @@ class FakeProvider(AbstractAsyncContextManager["FakeProvider"]):
     undeclared: frozenset[str] = frozenset()
     # Tool names to leave out of ``tools/list`` entirely (conformance seeding).
     omit_tools: frozenset[str] = frozenset()
+    # When set, the server is a non-contract RAG: only that tool is listed/served.
+    foreign: ForeignSearch | None = None
     requests: list[RecordedRequest] = field(default_factory=list)
     in_flight: int = 0
     peak_in_flight: int = 0
@@ -270,6 +293,22 @@ class FakeProvider(AbstractAsyncContextManager["FakeProvider"]):
         async def on_list_tools(
             ctx: Any, params: types.PaginatedRequestParams | None
         ) -> types.ListToolsResult:
+            if (foreign := self.foreign) is not None:
+                props: dict[str, Any] = {foreign.query_arg: {"type": "string"}}
+                if foreign.top_k_arg:
+                    props[foreign.top_k_arg] = {"type": "integer"}
+                return types.ListToolsResult(
+                    tools=[
+                        types.Tool(
+                            name=foreign.tool,
+                            description=foreign.description,
+                            input_schema={"type": "object", "properties": props},
+                            annotations=foreign.annotations,
+                        ),
+                        *foreign.extra_tools,
+                    ],
+                    next_cursor=foreign.next_cursor,
+                )
             specs: list[tuple[str, type[Any] | None, str]] = [
                 (TOOL_CONTRACT, None, "Declares the contract majors this provider speaks."),
                 (TOOL_SEARCH, SearchRequest, "Search product knowledge."),
@@ -300,6 +339,17 @@ class FakeProvider(AbstractAsyncContextManager["FakeProvider"]):
     def _call(
         self, tool: str, args: dict[str, Any]
     ) -> types.CallToolResult | types.InputRequiredResult:
+        if (foreign := self.foreign) is not None:
+            if tool != foreign.tool:
+                return _error("invalid_argument", "unknown tool")
+            if not foreign.as_text:
+                return types.CallToolResult(
+                    content=[],
+                    structured_content=foreign.payload,
+                )
+            return types.CallToolResult(
+                content=[types.TextContent(text=json.dumps(foreign.payload))]
+            )
         mode = self._active_fault(tool, args)
         if mode == "input_required":
             return types.InputRequiredResult(request_state="opaque")

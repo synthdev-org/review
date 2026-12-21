@@ -60,6 +60,7 @@ from adapter.embedding.local_onnx import LocalONNXEmbeddingClient
 from adapter.embedding.startup_check import check_embedding_model_loaded
 from adapter.product_knowledge.client import ClientTimeouts
 from adapter.product_knowledge.factory import ProviderClientFactory
+from adapter.storage.architecture_rule_repository import PostgresArchitectureRuleRepository
 from adapter.storage.engine import create_session_factory, create_storage_engine
 from adapter.storage.iam import (
     PostgresAuditLogRepository,
@@ -82,6 +83,7 @@ from adapter.telemetry.sdk import (
     resolve_otlp_headers,
     shutdown_telemetry,
 )
+from apps.admin_api.architecture_rule_routes import create_architecture_rule_router
 from apps.admin_api.auth_routes import create_auth_router
 from apps.admin_api.bootstrap import bootstrap_admin_user
 from apps.admin_api.classifier_routes import (
@@ -316,6 +318,22 @@ def _include_memory_routes(app: FastAPI, deps: _RouteDeps) -> None:
         )
     )
     logger.info("memory routes registered")
+
+
+def _include_architecture_rule_routes(app: FastAPI, deps: _RouteDeps) -> None:
+    # Architecture rules admin API (spec Unit A) — registered unconditionally.
+    repository = PostgresArchitectureRuleRepository(deps.session_factory)
+    app.include_router(
+        create_architecture_rule_router(
+            query=repository,
+            writer=repository,
+            status_store=repository,
+            audit_log_repository=deps.audit_log_repository,
+            require_session=deps.require_session,
+            require_admin_role=deps.require_admin_role,
+        )
+    )
+    logger.info("architecture rule routes registered")
 
 
 def _include_config_routes(app: FastAPI, deps: _RouteDeps) -> tuple[Any, Any]:
@@ -655,6 +673,7 @@ def _include_admin_routes(
     classifier_factory: ClassifierFactory | None,
 ) -> None:
     _include_memory_routes(app, routes)
+    _include_architecture_rule_routes(app, routes)
     credential_map, endpoint_allowlist = _include_config_routes(app, routes)
     _include_probe_routes(
         app,

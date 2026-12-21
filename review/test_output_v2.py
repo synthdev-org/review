@@ -240,3 +240,16 @@ async def test_no_diff_means_no_demotion() -> None:
     publisher = _Publisher()
     await FindingsOutputStep(publisher).run(_input([_f(0, None, line=999)]), _ctx(v2=False))
     assert publisher.reviews[0]["findings"][0].line == 999
+
+
+@pytest.mark.asyncio
+async def test_us_a10_smell_and_architecture_on_one_line_post_one_comment() -> None:
+    pub = _Publisher()
+    smell = _f(1, None, category="smell", file="a.py", line=5, message="forbidden import of infra")
+    arch = _f(
+        2, None, category="architecture", file="a.py", line=5, message="forbidden import of infra."
+    )
+
+    await FindingsOutputStep(pub).run(_input([smell, arch]), _ctx(True))
+
+    assert len(pub.reviews[0]["findings"]) == 1

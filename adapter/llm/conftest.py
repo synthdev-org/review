@@ -19,16 +19,25 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-ResponseFactory = Callable[[], tuple[int, bytes]]
-StartStub = Callable[[ResponseFactory], str]
+ResponseFactory = Callable[[], tuple[int, bytes] | tuple[int, bytes, dict[str, str]]]
+SeenHeaders = list[dict[str, str]]
+StartStub = Callable[..., str]  # (respond, seen=None) -> base URL
 
 
-def _make_handler(respond: ResponseFactory) -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    respond: ResponseFactory, seen: SeenHeaders | None
+) -> type[BaseHTTPRequestHandler]:
     class _StubHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            status, body = respond()
+            if seen is not None:
+                seen.append({k.lower(): v for k, v in self.headers.items()})
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)  # drain, so a reply sent first cannot reset the connection
+            status, body, *extra = respond()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            for name, value in (extra[0] if extra else {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -41,14 +50,14 @@ def _make_handler(respond: ResponseFactory) -> type[BaseHTTPRequestHandler]:
 @pytest.fixture
 def stub_llm_server() -> Iterator[StartStub]:
     """Yields a `start(respond)` function: give it a zero-arg callable
-    returning `(status_code, body_bytes)`, get back the base URL
+    returning `(status_code, body_bytes[, headers])`, get back the base URL
     (`http://127.0.0.1:<port>/v1`) a `LiteLLMClient` can be pointed at.
     Every server started this way is shut down at the end of the test.
     """
     servers: list[HTTPServer] = []
 
-    def start(respond: ResponseFactory) -> str:
-        server = HTTPServer(("127.0.0.1", 0), _make_handler(respond))
+    def start(respond: ResponseFactory, seen: SeenHeaders | None = None) -> str:
+        server = HTTPServer(("127.0.0.1", 0), _make_handler(respond, seen))
         servers.append(server)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

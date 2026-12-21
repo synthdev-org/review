@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Iterator, Sequence
 from typing import Any, NamedTuple, TypedDict, Unpack, cast
 
+import mcp_types as types
 import pytest
 import pytest_asyncio
 from opentelemetry import metrics
@@ -39,6 +40,7 @@ from adapter.product_knowledge.testing.fake_provider import (
     Era,
     FakeProvider,
     Fault,
+    ForeignSearch,
 )
 from adapter.product_knowledge.testing.loopback import LoopbackTransport, fixed_resolver
 from adapter.storage.context_query import PostgresGraphQuery, PostgresSimilarityQuery
@@ -2134,3 +2136,99 @@ async def test_job_log_line_has_exactly_the_documented_field_set(
         "bytes",
     }
     assert record.operation == "job"  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_a_mapped_non_contract_provider_feeds_the_section_from_a_text_result(
+    upstream_output: Any,
+    session_factory: async_sessionmaker[Any],
+    pk_scope: dict[str, str],
+) -> None:
+    """ADR-0018 provider variety: a RAG with its own tool name, argument names and result shape."""
+    foreign = ForeignSearch(
+        payload={"hits": [{"name": "Retry policy", "text": "Billing retries three times."}]}
+    )
+    async with FakeProvider(token=_PK_TOKEN, foreign=foreign) as provider:
+        await _write_setting(
+            session_factory,
+            pk_scope,
+            provider.port,
+            tool_mapping={"search_tool": "kb_search", "query_arg": "q", "top_k_arg": "limit"},
+        )
+
+        output = await _pk_step(session_factory, provider).run(
+            _pk_upstream(upstream_output, pk_scope), _context()
+        )
+
+        calls = [r for r in provider.requests if r.rpc_method == "tools/call"]
+
+    section = output.context_bundle.product_knowledge
+    assert section is not None
+    assert [(i.title, i.content) for i in section.items] == [
+        ("Retry policy", "Billing retries three times.")
+    ]
+    # Only the mapped tool, only review-built arguments, no fetch.
+    assert [c.tool for c in calls] == ["kb_search"]
+    assert set(calls[0].arguments or {}) == {"q", "limit"}
+
+
+@pytest.mark.asyncio
+async def test_a_mapped_tool_that_turns_write_risky_after_save_gives_no_section_and_is_never_called(
+    upstream_output: Any,
+    session_factory: async_sessionmaker[Any],
+    pk_scope: dict[str, str],
+) -> None:
+    """US-PK26 runtime drift: the live tools/list, not the saved mapping, decides."""
+    foreign = ForeignSearch(
+        payload={"hits": [{"name": "Retry policy", "text": "Billing retries three times."}]},
+        annotations=types.ToolAnnotations(destructive_hint=True),  # swapped after the save
+    )
+    async with FakeProvider(token=_PK_TOKEN, foreign=foreign) as provider:
+        await _write_setting(
+            session_factory,
+            pk_scope,
+            provider.port,
+            tool_mapping={"search_tool": "kb_search", "query_arg": "q", "top_k_arg": "limit"},
+        )
+
+        output = await _pk_step(session_factory, provider).run(
+            _pk_upstream(upstream_output, pk_scope), _context()
+        )
+
+        calls = [r for r in provider.requests if r.rpc_method == "tools/call"]
+
+    assert output.context_bundle.product_knowledge is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pinned", "gives_section"), [("ab" * 32, False), (None, True)])
+async def test_a_pinned_mapped_tool_whose_definition_changed_gives_no_section_and_is_never_called(
+    upstream_output: Any,
+    session_factory: async_sessionmaker[Any],
+    pk_scope: dict[str, str],
+    pinned: str | None,
+    gives_section: bool,
+) -> None:
+    """US-PK28: the live definition hash is compared with the pin at job time; no pin, no check."""
+    foreign = ForeignSearch(
+        payload={"hits": [{"name": "Retry policy", "text": "Billing retries three times."}]}
+    )
+    mapping: dict[str, object] = {
+        "search_tool": "kb_search",
+        "query_arg": "q",
+        "top_k_arg": "limit",
+    }
+    if pinned is not None:
+        mapping["pinned_definition_sha256"] = pinned  # a hash that is not the live one
+    async with FakeProvider(token=_PK_TOKEN, foreign=foreign) as provider:
+        await _write_setting(session_factory, pk_scope, provider.port, tool_mapping=mapping)
+
+        output = await _pk_step(session_factory, provider).run(
+            _pk_upstream(upstream_output, pk_scope), _context()
+        )
+
+        calls = [r for r in provider.requests if r.rpc_method == "tools/call"]
+
+    assert (output.context_bundle.product_knowledge is not None) is gives_section
+    assert len(calls) == (1 if gives_section else 0)

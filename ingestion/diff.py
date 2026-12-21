@@ -93,6 +93,28 @@ def commentable_lines(diff: Diff) -> dict[str, frozenset[int]]:
     return result
 
 
+def added_lines(diff: Diff) -> dict[str, frozenset[int]]:
+    """New-side line numbers of lines the PR *added* (``+`` lines only, no
+    context lines), per changed file; a file with no patch maps to empty.
+    """
+    result: dict[str, frozenset[int]] = {}
+    for changed in diff.files:
+        lines: set[int] = set()
+        new_line = 0
+        for raw in (changed.patch or "").splitlines():
+            hunk = _HUNK_RE.match(raw)
+            if hunk:
+                new_line = int(hunk.group(1))
+            elif raw.startswith("-") or raw.startswith("\\"):
+                continue
+            elif new_line:
+                if raw.startswith("+"):
+                    lines.add(new_line)
+                new_line += 1
+        result[changed.path] = frozenset(lines)
+    return result
+
+
 class DiffContentUnavailableError(Exception):
     """Raised by ``DiffFetcher.fetch_content`` when real file content could
     not be fetched at all — the GitHub (or other host) API was unreachable,

@@ -81,6 +81,10 @@ class MergeResult(BaseModel):
     # v2 only: one ``(kept "file:line", folded "file:line")`` pair per
     # root-cause merge, so the caller can log and count every merge.
     root_cause_merges: list[tuple[str, str]] = Field(default_factory=list)
+    # One smell finding and one architecture finding on the same line, folded to one.
+    smell_architecture_merges: int = 0
+    # One label per fold (`smell`, `architecture` or `architecture_rule`): which side survived.
+    smell_architecture_winners: list[str] = Field(default_factory=list)
 
 
 def _messages_similar(a: str, b: str) -> bool:
@@ -133,6 +137,52 @@ def _dedupe(findings: Sequence[Finding]) -> list[Finding]:
             deduped[duplicate_index] = merged
             bucket[duplicate_bucket_pos] = (duplicate_index, merged)
     return deduped
+
+
+def _dedupe_smell_architecture(findings: Sequence[Finding]) -> tuple[list[Finding], list[str]]:
+    """One smell and one architecture finding on the same file and line fold to one: the higher
+    severity wins, ties go to `architecture`; a `source='architecture_rule'` finding always wins.
+    The winner takes the first one's slot. They fold only when their messages are similar
+    (``_messages_similar``, as in ``_dedupe``); otherwise both stay. File-level findings
+    (``line is None``) are left alone: they share no location. A location folds at most once,
+    so a second finding of the same category (or a third finding) is never silently dropped."""
+    out: list[Finding] = []
+    slots: dict[tuple[str, int], int] = {}  # -1: already folded, keep the rest as they are
+    winners: list[str] = []  # one label per fold: which side survived
+    for f in findings:
+        if f.category not in ("smell", "architecture") or f.line is None:
+            out.append(f)
+            continue
+        key = (f.file, f.line)
+        i = slots.get(key)
+        if i is None:
+            slots[key] = len(out)
+            out.append(f)
+            continue
+        if i == -1 or out[i].category == f.category:
+            out.append(f)
+            continue
+        prior = out[i]
+        if not _messages_similar(f.message, prior.message):  # a different problem: keep both
+            out.append(f)
+            continue
+        # A boundary-rule finding is deterministic and never yields to a smell.
+        f_wins = (
+            f.source != "architecture_rule",
+            SEVERITY_RANK[f.severity],
+            f.category != "architecture",
+        ) < (
+            prior.source != "architecture_rule",
+            SEVERITY_RANK[prior.severity],
+            prior.category != "architecture",
+        )
+        winner = f if f_wins else prior
+        out[i] = winner
+        slots[key] = -1
+        winners.append(
+            "architecture_rule" if winner.source == "architecture_rule" else str(winner.category)
+        )
+    return out, winners
 
 
 # Backticked spans, or identifier-like words (internal `_`/`.` or camelCase).
@@ -240,15 +290,25 @@ def merge_findings(findings: Sequence[Finding], *, tiered: bool = False) -> Merg
 
     ``tiered`` is the v2 behaviour: additionally fold the same
     root cause across locations, and order by tier first so ``nit`` is cut
-    first by the ceiling. ``False`` (v1) is exactly the pre-existing behaviour.
+    first by the ceiling. ``False`` (v1) is the pre-existing behaviour, except
+    that the smell/architecture dedupe applies on v1 too (only the new
+    category is affected).
     """
-    deduped = _dedupe(findings)
+    # Before `_dedupe` (first-wins): similar smell/architecture pairs get the category-aware winner.
+    folded, category_winners = _dedupe_smell_architecture(findings)
+    deduped = _dedupe(folded)
     merges: list[tuple[str, str]] = []
     if tiered:
         deduped, merges = _dedupe_root_cause(deduped)
         deduped = sorted(deduped, key=_tier_key)
     if len(deduped) <= POSTED_FINDINGS_CEILING:
-        return MergeResult(findings=deduped, dropped_by_ceiling_count=0, root_cause_merges=merges)
+        return MergeResult(
+            findings=deduped,
+            dropped_by_ceiling_count=0,
+            root_cause_merges=merges,
+            smell_architecture_merges=len(category_winners),
+            smell_architecture_winners=category_winners,
+        )
     # Under `tiered` the list is already ordered tier-first above.
     ordered = deduped if tiered else sorted(deduped, key=_severity_trust_key)
     return MergeResult(
@@ -256,4 +316,6 @@ def merge_findings(findings: Sequence[Finding], *, tiered: bool = False) -> Merg
         dropped_by_ceiling_count=len(deduped) - POSTED_FINDINGS_CEILING,
         dropped_by_ceiling=ordered[POSTED_FINDINGS_CEILING:],
         root_cause_merges=merges,
+        smell_architecture_merges=len(category_winners),
+        smell_architecture_winners=category_winners,
     )

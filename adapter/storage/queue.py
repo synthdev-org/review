@@ -27,11 +27,11 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from opentelemetry import metrics
-from sqlalchemy import event, select, update
+from sqlalchemy import and_, event, false, func, or_, select, true, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
@@ -156,6 +156,91 @@ class JobQueueRepository:
         self._schedule_enqueued_telemetry(job_type, session)
         return job_id
 
+    async def enqueue_if_none_within(
+        self,
+        job_type: JobType,
+        payload: dict[str, object],
+        *,
+        org_id: uuid.UUID,
+        repo_id: uuid.UUID,
+        interval: timedelta,
+        skipped_interval: timedelta | None = None,
+        marker_key: str | None = None,
+        once_per_payload_key: str | None = None,
+        session: AsyncSession | None = None,
+    ) -> uuid.UUID | None:
+        """Insert a pending job unless one for the same ``(job_type, repo_id)``
+        was created within ``interval``; return its id, or ``None`` if skipped.
+
+        A transaction-level advisory lock keyed on the repo and job type makes
+        the check-then-insert race-safe under READ COMMITTED: a second
+        concurrent caller waits for the first to commit, then sees its row.
+        ``FAILED`` rows do not count, so a failed run is retried by the next
+        trigger. Rows flagged by ``mark_run_skipped`` (a run that did nothing,
+        e.g. skipped for lack of data) block only for ``skipped_interval``
+        (default: ``interval``). Enqueue telemetry is recorded only when a
+        row was inserted. With ``marker_key``, only rows whose payload carries that
+        key count (e.g. a one-off full re-index among ordinary ``INDEX`` jobs).
+        With ``once_per_payload_key``, a non-``FAILED`` row with the same value of that payload
+        key blocks regardless of age.
+        """
+        lock_key = f"{job_type.value}:{repo_id}:{marker_key or ''}"
+
+        async def _guarded_insert(active_session: AsyncSession) -> uuid.UUID | None:
+            await active_session.execute(
+                select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0)))
+            )
+            recent = (
+                await active_session.execute(
+                    select(JobQueueRow.id)
+                    .where(
+                        JobQueueRow.job_type == job_type,
+                        JobQueueRow.repo_id == repo_id,
+                        JobQueueRow.status != JobStatus.FAILED,
+                        JobQueueRow.payload[marker_key].astext.is_not(None)
+                        if marker_key
+                        else true(),
+                        or_(
+                            and_(
+                                JobQueueRow.payload["run_skipped"].astext.is_(None),
+                                JobQueueRow.created_at > func.now() - interval,
+                            ),
+                            and_(
+                                JobQueueRow.payload["run_skipped"].astext.is_not(None),
+                                JobQueueRow.created_at
+                                > func.now()
+                                - (interval if skipped_interval is None else skipped_interval),
+                            ),
+                            # Ever, not just within ``interval``: same value of this payload key.
+                            (
+                                JobQueueRow.payload[once_per_payload_key].astext
+                                == str(payload[once_per_payload_key])
+                                if once_per_payload_key
+                                else false()
+                            ),
+                        ),
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if recent is not None:
+                return None
+            row = JobQueueRow(
+                job_type=job_type,
+                status=JobStatus.PENDING,
+                payload=payload,
+                org_id=org_id,
+                repo_id=repo_id,
+            )
+            active_session.add(row)
+            await active_session.flush()
+            return row.id
+
+        job_id = await run_in_session(self._session_factory, session, _guarded_insert)
+        if job_id is not None:
+            self._schedule_enqueued_telemetry(job_type, session)
+        return job_id
+
     def _schedule_enqueued_telemetry(self, job_type: JobType, session: AsyncSession | None) -> None:
         """Record the enqueue counter now, or after the caller's commit.
 
@@ -270,6 +355,16 @@ class JobQueueRepository:
         recording completion telemetry.
         """
         return await self._set_status(job_id, JobStatus.FAILED)
+
+    async def mark_run_skipped(self, job_id: uuid.UUID) -> None:
+        """Flag a job so ``enqueue_if_none_within`` throttles it only for its shorter
+        ``skipped_interval`` (a no-op run must not block the next one for the whole interval)."""
+        async with self._session_factory() as session, session.begin():
+            await session.execute(
+                update(JobQueueRow)
+                .where(JobQueueRow.id == job_id)
+                .values(payload=JobQueueRow.payload.concat({"run_skipped": True}))
+            )
 
     async def _set_status(self, job_id: uuid.UUID, status: JobStatus) -> bool:
         async with self._session_factory() as session, session.begin():

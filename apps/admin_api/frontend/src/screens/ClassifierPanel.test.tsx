@@ -44,11 +44,11 @@ const saved = {
 };
 
 function fillForm(): void {
-  fireEvent.change(screen.getByLabelText("Endpoint URL (https)"), {
+  fireEvent.change(screen.getByLabelText(/Endpoint URL/), {
     target: { value: "https://api.typesafe.ai" },
   });
-  fireEvent.change(screen.getByLabelText("Credential"), { target: { value: "typesafe" } });
-  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "jev-latest" } });
+  fireEvent.change(screen.getByLabelText(/^Credential/), { target: { value: "typesafe" } });
+  fireEvent.change(screen.getByLabelText(/^Model/), { target: { value: "jev-latest" } });
 }
 
 describe("ClassifierPanel", () => {
@@ -67,13 +67,62 @@ describe("ClassifierPanel", () => {
     expect(CLASSIFIER_EGRESS_DISCLOSURE).not.toMatch(/no secrets|zero retention/i);
   });
 
-  it("blocks saving an enabled classifier until the disclosure is accepted", () => {
-    render(<ClassifierPanel node={node({ classifier_provider: saved })} support={support} onSaved={vi.fn()} />);
-    fireEvent.click(screen.getByRole("checkbox", { name: "Enabled" }));
+  it("shows what it is, that it is optional, and the current state", () => {
+    const { unmount } = render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    expect(screen.getByText("Optional")).toBeInTheDocument();
+    expect(screen.getByText(/Using: Not set up yet/)).toBeInTheDocument();
+    unmount();
+    render(<ClassifierPanel node={node({ classifier_provider: { ...saved, enabled: true } })} support={support} onSaved={vi.fn()} />);
+    expect(screen.getByText(/Using: On, in shadow mode/)).toBeInTheDocument();
+  });
 
-    expect(screen.getByRole("button", { name: "Save classifier" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("checkbox", { name: /accept this disclosure/i }));
-    expect(screen.getByRole("button", { name: "Save classifier" })).toBeEnabled();
+  it("offers Mode as visible radios with a description, shadow by default", () => {
+    render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    expect(screen.queryByRole("combobox", { name: "Mode" })).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /Shadow/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Active/ })).toHaveAccessibleDescription(/keeps or rejects clear cases/);
+    fireEvent.click(screen.getByRole("radio", { name: /Active/ }));
+    expect(screen.getByRole("radio", { name: /Active/ })).toBeChecked();
+  });
+
+  it("keeps Save enabled on a new form and explains what is missing, focusing the first problem", () => {
+    render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Save classifier" }));
+
+    expect(setConfig).not.toHaveBeenCalled();
+    const url = screen.getByLabelText(/Endpoint URL/);
+    expect(url).toHaveFocus();
+    expect(url).toBeInvalid();
+    expect(url).toHaveAccessibleDescription(/must|Enter the endpoint/);
+    expect(screen.getByLabelText(/^Model/)).toHaveAccessibleDescription(/Enter the model name/);
+  });
+
+  it("requires the disclosure before turning on, and focuses it", () => {
+    render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    fillForm();
+    fireEvent.click(screen.getByRole("button", { name: "Save classifier" }));
+
+    const ack = screen.getByRole("checkbox", { name: /accept this disclosure/i });
+    expect(ack).toHaveFocus();
+    expect(ack).toHaveAccessibleDescription(/Accept the disclosure/);
+    expect(setConfig).not.toHaveBeenCalled();
+  });
+
+  it("validates a field on blur and clears the error on input", () => {
+    render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    const url = screen.getByLabelText(/Endpoint URL/);
+    fireEvent.change(url, { target: { value: "http://x.example" } });
+    fireEvent.blur(url);
+    expect(url).toHaveAccessibleDescription(/must start with https/);
+    fireEvent.change(url, { target: { value: "https://x.example" } });
+    expect(url).not.toBeInvalid();
+  });
+
+  it("tells the admin to add a credential when none exist", () => {
+    const empty = { ...support, credentials: { status: "success" as const, data: [] } };
+    render(<ClassifierPanel node={node()} support={empty} onSaved={vi.fn()} />);
+    expect(screen.getByText(/No credentials are set up yet/)).toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: /credential/i })).not.toBeInTheDocument();
   });
 
   it("saves the acknowledgement with the value, and surfaces the API's refusal", async () => {
@@ -81,7 +130,6 @@ describe("ClassifierPanel", () => {
     render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
     fillForm();
     fireEvent.click(screen.getByRole("checkbox", { name: /accept this disclosure/i }));
-    fireEvent.click(screen.getByRole("checkbox", { name: "Enabled" }));
     fireEvent.click(screen.getByRole("button", { name: "Save classifier" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("disclosure_not_acknowledged");
@@ -92,30 +140,53 @@ describe("ClassifierPanel", () => {
     );
   });
 
-  it("lets an admin disable without accepting the disclosure", () => {
-    render(<ClassifierPanel node={node({ classifier_provider: saved })} support={support} onSaved={vi.fn()} />);
-    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "jev-1.14.0" } });
-
-    expect(screen.getByRole("button", { name: "Save classifier" })).toBeEnabled();
-  });
-
-  it("tests only saved values and shows the closed-set result", async () => {
-    testClassifierConnection.mockResolvedValue({ status: "unauthorized", message: "The provider rejected the credential." });
-    render(<ClassifierPanel node={node({ classifier_provider: saved })} support={support} onSaved={vi.fn()} />);
-    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "other" } });
-    expect(screen.getByRole("button", { name: /save changes to test/i })).toBeDisabled();
-    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "jev-latest" } });
-    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+  it("lets an admin turn a saved classifier off without accepting the disclosure", async () => {
+    const onSaved = vi.fn();
+    render(<ClassifierPanel node={node({ classifier_provider: { ...saved, enabled: true, disclosure_acknowledged: true } })} support={support} onSaved={onSaved} />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Turn the classifier on" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /accept this disclosure/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save classifier" }));
 
     await waitFor(() => {
-      expect(screen.getByRole("status")).toHaveTextContent("unauthorized");
+      expect(onSaved).toHaveBeenCalled();
     });
+    expect(setConfig).toHaveBeenCalledWith("org:o1", "classifier_provider", expect.objectContaining({ enabled: false }));
+  });
+
+  it("tests the values on screen without saving, and says so", async () => {
+    testClassifierConnection.mockResolvedValue({ status: "unauthorized", message: "The provider rejected the credential." });
+    render(<ClassifierPanel node={node({ classifier_provider: saved })} support={support} onSaved={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(/^Model/), { target: { value: "other" } });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("unauthorized");
+    expect(alert).toHaveTextContent("Tested the values on screen. Not saved yet.");
     expect(testClassifierConnection).toHaveBeenCalledWith({
       org_id: "o1",
       endpoint_url: "https://api.typesafe.ai",
       credential_ref: "typesafe",
-      model: "jev-latest",
+      model: "other",
     });
+    expect(setConfig).not.toHaveBeenCalled();
+  });
+
+  it("shows a successful test as a status without the not-saved note when nothing changed", async () => {
+    testClassifierConnection.mockResolvedValue({ status: "ok", message: "Reachable.", latency_ms: 42 });
+    render(<ClassifierPanel node={node({ classifier_provider: saved })} support={support} onSaved={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("ok");
+    expect(status).toHaveTextContent("42 ms");
+    expect(status).not.toHaveTextContent("Not saved yet");
+  });
+
+  it("does not test while required values are missing", () => {
+    render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(testClassifierConnection).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/Endpoint URL/)).toHaveFocus();
   });
 
   it("has no accessibility violations", async () => {

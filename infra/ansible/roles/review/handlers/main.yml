@@ -1,0 +1,13 @@
+---
+- name: Restart review service
+  become: true
+  ansible.builtin.systemd:
+    name: review.service
+    state: restarted
+    daemon_reload: true
+
+- name: Reload Caddy
+  become: true
+  ansible.builtin.systemd:
+    name: caddy
+    state: reloaded

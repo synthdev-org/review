@@ -157,8 +157,10 @@ rule applies unchanged.
   derivation (US-PK2 capture, US-PK20) — `ingestion/test_pr_metadata.py`;
   pure string/boolean logic over already-parsed webhook fields.
 - Product knowledge, query and assembly: `review/product_knowledge.py`'s `should_query` (A1 exposure
-  gate), `formulate_query`, `normalize_results`/`normalize_fetch`, the single
-  `sanitize_url`/`url_display` sanitizer, `assemble_product_knowledge`,
+  gate), `formulate_query`, `normalize_results`/`normalize_fetch`,
+  `adapt_foreign_results`/`payload_from_content` (tolerant intake for a mapped, non-contract
+  provider), the single
+  `sanitize_url`/`url_display` sanitizer, `sanitize_line` (tool-discovery text), `assemble_product_knowledge`,
   `product_knowledge_prompt_payload`, plus
   `review/context_bundle.py`'s `render_product_knowledge_section` /
   `product_knowledge_item` and `review/citation.py`'s product-knowledge

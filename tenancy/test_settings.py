@@ -10,6 +10,8 @@ from __future__ import annotations
 import pytest
 
 from tenancy.settings import (
+    PLATFORM_OR_ORG_SCOPE_ONLY_KEYS,
+    TEAM_SCOPE_UNSUPPORTED_KEYS,
     ScopeDescriptorError,
     SettingRow,
     SettingValidationError,
@@ -214,7 +216,39 @@ class TestProductKnowledgeProviderRegistryModel:
             "credential_ref": "wiki-prod",
             "allow_public_repos": False,
             "issue_key_prefixes": [],
+            "tool_mapping": None,
         }
+
+    def test_tool_mapping_defaults_and_round_trips(self) -> None:
+        stored = validate_setting_value(
+            _PK_KEY, _pk_value(tool_mapping={"search_tool": "kb.search"})
+        )
+
+        assert stored["tool_mapping"] == {
+            "search_tool": "kb.search",
+            "query_arg": "query",
+            "top_k_arg": None,  # omitted means "send no result count", never a guessed "top_k"
+            "acknowledged_write_risk_tool": None,
+            "pinned_definition_sha256": None,
+        }
+
+    @pytest.mark.parametrize(
+        "mapping",
+        [
+            {},
+            {"search_tool": "bad name"},
+            {"search_tool": "1x"},
+            {"search_tool": "x" * 65},
+            {"search_tool": "ok", "query_arg": "a-b"},
+            {"search_tool": "ok", "query_arg": "q", "top_k_arg": "q"},
+            {"search_tool": "ok", "unknown": 1},
+        ],
+    )
+    def test_tool_mapping_outside_the_strict_charset_is_rejected(
+        self, mapping: dict[str, object]
+    ) -> None:
+        with pytest.raises(SettingValidationError):
+            validate_setting_value(_PK_KEY, _pk_value(tool_mapping=mapping))
 
     def test_null_credential_ref_is_valid_for_an_unauthenticated_provider(self) -> None:
         stored = validate_setting_value(_PK_KEY, _pk_value(credential_ref=None))
@@ -385,6 +419,23 @@ class TestFindingsShowNitsSetting:
             validate_setting_value("findings_show_nits", {"enabled": "maybe"})
         with pytest.raises(SettingValidationError):
             validate_setting_value("findings_show_nits", {})
+
+
+class TestArchitectureUseProductKnowledgeSetting:
+    def test_valid_value_round_trips(self) -> None:
+        assert validate_setting_value("architecture_use_product_knowledge", {"enabled": True}) == {
+            "enabled": True
+        }
+
+    def test_non_bool_missing_and_unknown_fields_are_rejected(self) -> None:
+        bad_values: list[dict[str, object]] = [{"enabled": "maybe"}, {}, {"enabled": True, "x": 1}]
+        for bad in bad_values:
+            with pytest.raises(SettingValidationError):
+                validate_setting_value("architecture_use_product_knowledge", bad)
+
+    def test_team_scope_unsupported_but_repo_scope_allowed(self) -> None:
+        assert "architecture_use_product_knowledge" in TEAM_SCOPE_UNSUPPORTED_KEYS
+        assert "architecture_use_product_knowledge" not in PLATFORM_OR_ORG_SCOPE_ONLY_KEYS
 
 
 def _classifier_value(**overrides: object) -> dict[str, object]:

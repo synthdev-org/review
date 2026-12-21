@@ -41,6 +41,12 @@ data:
   REVIEW_WORKER_LLM_ENDPOINT: {{ .Values.worker.llm.endpoint | quote }}
   REVIEW_WORKER_LLM_MODEL: {{ .Values.worker.llm.model | quote }}
   REVIEW_WORKER_LLM_TIMEOUT_SECONDS: {{ .Values.worker.llm.timeoutSeconds | quote }}
+  {{- with .Values.worker.llm.maxConcurrency }}
+  REVIEW_WORKER_LLM_MAX_CONCURRENCY: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.worker.llm.attemptTimeoutSeconds }}
+  REVIEW_WORKER_LLM_ATTEMPT_TIMEOUT_SECONDS: {{ . | quote }}
+  {{- end }}
   # GitHub App auth / diff fetch. github_app_id is public-ish,
   # not sensitive — github_app_private_key below
   # is the sensitive counterpart, rendered via templates/secret.yaml

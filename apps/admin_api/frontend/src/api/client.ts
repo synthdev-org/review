@@ -16,9 +16,12 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  /** From a 429's Retry-After header (whole seconds), when the server sent one. */
+  readonly retryAfterSeconds?: number;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, retryAfterSeconds?: number) {
     super(detail);
+    this.retryAfterSeconds = retryAfterSeconds;
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
@@ -106,7 +109,12 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   }
 
   if (!response.ok) {
-    throw new ApiError(response.status, await parseErrorDetail(response));
+    const retryAfter = Number.parseInt(response.headers.get("Retry-After") ?? "", 10);
+    throw new ApiError(
+      response.status,
+      await parseErrorDetail(response),
+      response.status === 429 && retryAfter > 0 ? retryAfter : undefined,
+    );
   }
 
   if (response.status === 204) {

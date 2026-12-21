@@ -181,6 +181,15 @@ everyone sharing one login.
   that user's existing sessions are revoked and they can no longer log in,
   though their historical actions (e.g. past Memory approvals) remain
   attributed to them for audit purposes.
+- Given an authenticated Admin, When they change another user's role
+  (`PATCH /api/v1/users/{id}/role`, body `{"role": "admin"|"viewer"}`), Then
+  the new role applies on that user's next request and the change is audited.
+  An Admin cannot demote or deactivate their own account (409
+  `cannot_change_own_role` / `cannot_deactivate_self`), and no change may
+  leave the platform without an active Admin (409 `last_active_admin`).
+- Given a deactivated user, When an Admin reactivates them
+  (`POST /api/v1/users/{id}/reactivate`), Then they can log in again; their
+  earlier sessions stay revoked.
 
 **US-A5 — Viewer role is enforced server-side, not just hidden in the UI**
 As a platform admin who assigns a colleague the Viewer role, I want them
@@ -203,7 +212,9 @@ that the login form isn't a practical brute-force target.
   short window, When the configured attempt ceiling is exceeded, Then
   further attempts for that username are rejected for a cooldown period,
   independent of whether the credentials would otherwise have been
-  correct.
+  correct. The rejection is a 429 with a `Retry-After` header (seconds
+  until the current window ends); the sign-in screen counts that wait down
+  and blocks submitting meanwhile.
 
 **US-A24 — An admin signs in through an OIDC identity provider**
 > **Amended 2026-12-17:** the criteria below that depend on environment-variable
@@ -310,6 +321,12 @@ without querying the database directly.
   screen, Then I see the org → repo → team hierarchy and, for each scope,
   its current `OrgRepoTeamSetting` key/value entries (empty scopes show
   clearly as "using platform defaults," not as an error).
+- Layout: `/config/organizations` lists the orgs; each org has its own pages
+  (`/config/organizations/:orgId/settings`, `/product-knowledge`,
+  `/classifier`, `/repositories`, `/teams`) behind an "Organization" tab bar,
+  and each repo and team has its own page
+  (`/repositories/:repoId`, `/teams/:teamId`). The bare org URL redirects to
+  `/settings`. Large orgs therefore never produce one very long page.
 
 **US-A13 — Update a setting at a chosen scope**
 As a platform admin, I want to set a configuration value at the
@@ -325,6 +342,14 @@ deploy.
 - Given an invalid value for a known setting key, When an Admin submits
   it, Then the write is rejected (422) with a clear validation error —
   never silently coerced or stored malformed.
+- Given a setting that an Admin has set at a scope, When they remove it
+  (`DELETE /api/v1/config/{scope}/{key}`), Then the override row is deleted
+  (204) and the value is inherited from the broader scope again. Removing a
+  key that is not set at that exact scope is a 404; a malformed scope is a
+  400, and an unknown key or one invalid at that scope is a 422, exactly as
+  for the write. The removal is audited (`config_setting_deleted`).
+- Given a login rejected by the rate limit (429), Then the response carries a
+  `Retry-After` header with the seconds until the current window ends.
 
 ### Model routing
 
@@ -560,6 +585,27 @@ implementation decision, not fixed here.
   disabled/hidden in the UI too, so the server-side 403 is a defense
   Viewers should never actually encounter in normal use, not their only
   signal that an action isn't available.
+- **Forms and choices:** two to five exclusive choices (role, severity,
+  memory status filter, rule kind, routing stage, classifier mode) are
+  visible radio groups (`RadioGroup`), one on/off setting is a checkbox, and a
+  native select is kept for six or more or dynamic options (credentials,
+  repositories, the routing scope when it has more than five). Forms are real
+  `<form>` elements with a submit button; fields validate on blur, clear the
+  error on input, tie errors to the field (`aria-describedby`, `aria-invalid`)
+  and move focus to the first error on submit. Password fields use
+  `PasswordField` (show/hide). Server errors use one wording helper
+  (`api/errorText.ts`) so an unreachable server reads differently from a
+  rejection.
+- **Navigation:** the left navigation is grouped under Review, Configuration
+  and Administration headings (Viewers do not see Administration). The
+  organization area is split into pages (Settings, Product knowledge,
+  Classifier, Repositories, Teams). A path with no page shows a "Page not
+  found" screen with a link to the Dashboard instead of redirecting.
+- **Settings list:** the per-scope settings page lists every setting as its
+  own small form (checkbox or radios, a Save button disabled until the value
+  changes, an inherited value shown with its source). **Reset to inherited**
+  calls `DELETE /api/v1/config/{scope}/{key}` and is offered only for a value
+  set at that scope and only to an Admin.
 - **Consistency:** since this is the first frontend surface, it
   establishes the baseline visual/interaction language any future
   review-owned UI surface would follow — no prior pattern to conform to.
@@ -675,15 +721,26 @@ Per `testing.md`'s pyramid.
 | US-A1 | Correct credentials issue a session with no license/plugin dependency; incorrect credentials are rejected without revealing username validity | `apps/admin_api/test_auth_routes.py` (new) | Integration |
 | US-A2 | Idle session expires; explicit logout revokes server-side immediately | `apps/admin_api/test_auth_routes.py` | Integration |
 | US-A3 | Fresh deployment bootstraps exactly one Admin account from operator-supplied credentials; re-running is a no-op | `apps/admin_api/test_main.py` (new) | Integration |
-| US-A4 | Admin creates/deactivates other local users with a role; deactivated user's sessions are revoked | `apps/admin_api/test_user_routes.py` (new) | Integration |
+| US-A4 | Admin creates/deactivates other local users with a role; deactivated user's sessions are revoked; role change, reactivation and last-admin/self guards | `apps/admin_api/test_user_routes.py`, `adapter/storage/test_sso_repositories.py` | Integration |
 | US-A5 | Viewer session rejected (403) on every mutating endpoint; identical read access to Admin | `apps/admin_api/test_role_enforcement.py` (new) | Integration |
-| US-A6 | Repeated failed logins for one username are throttled after the configured ceiling | `apps/admin_api/test_auth_routes.py` | Integration |
+| US-A6 | Repeated failed logins for one username are throttled after the configured ceiling; the 429 carries a `Retry-After` header (seconds) | `apps/admin_api/test_auth_routes.py` | Integration |
 | US-A7 | Old static Bearer token rejected on migrated Memory routes; new session accepted; action attributed to acting user | `apps/admin_api/test_memory_routes.py` (migrated from `apps/webhook_api/test_admin_routes.py`) | Integration |
 | US-A8–A11 | List/approve/reject/delete behave identically to `docs/specs/spec-memory.md`'s US-M4/US-M5/US-M8, now under real session auth | `apps/admin_api/test_memory_routes.py` | Integration |
 | US-A23 | Bulk-approve/reject applies the existing per-entry behavior to each selected entry; one entry's failure doesn't block the rest | `apps/admin_api/test_memory_routes.py` | Integration |
 | US-A23 | Same scenario, against the real queue-screen bulk-select UI and the real built stack | `tests/e2e/test_admin_ui.py` | E2E |
 | US-A12 | Config screen shows org → repo → team hierarchy with current `OrgRepoTeamSetting` values, empty scopes shown as "using defaults" | `apps/admin_api/test_config_routes.py` (new) | Integration |
-| US-A13 | Setting a value at a scope writes/updates `OrgRepoTeamSetting`; invalid value rejected (422); narrower scope overrides broader at read time | `apps/admin_api/test_config_routes.py` | Integration |
+| US-A13 | Setting a value at a scope writes/updates `OrgRepoTeamSetting`; invalid value rejected (422); narrower scope overrides broader at read time; DELETE removes the override (204/404/400/422, audited) | `apps/admin_api/test_config_routes.py` | Integration |
+| US-A12, US-A13 | The org/repo/team screens: org URL redirects to `/settings`, tab bar marks the current page, repo and team lists link to detail pages, team pages have no product-knowledge panel, unknown ids show a not-found state, a save on any sub-page shows the notice | `apps/admin_api/frontend/src/screens/Organization.test.tsx`, `Config.test.tsx` | Component |
+| US-A4 | The Users screen: role change with visible radios and last-admin explanation, no role change or Deactivate on your own row, Deactivate needs a confirm step, reactivate, deactivated users hidden behind a toggle | `apps/admin_api/frontend/src/screens/Users.test.tsx`, `UserCreate.test.tsx`, `UserInvite.test.tsx` | Component |
+| US-A6 | Login screen shows the rate-limit message and counts down `Retry-After` (the API client parses the header into `ApiError.retryAfterSeconds`); ChangePassword validates on blur and ties errors to fields | `apps/admin_api/frontend/src/screens/Login.test.tsx`, `ChangePassword.test.tsx`, `apps/admin_api/frontend/src/api/client.test.ts` | Component |
+| US-A24 | SSO settings form validates on blur and ties errors to fields | `apps/admin_api/frontend/src/screens/SsoSettings.test.tsx` | Component |
+| US-A13 | Settings list: checkboxes and radios (no dropdowns), Save on an unchanged value explains why nothing was saved, Reset to inherited calls DELETE and is Admin-only | `apps/admin_api/frontend/src/screens/SettingsList.test.tsx` | Component |
+| US-A14, US-A15 | Routing screen: one scope control (a select only above five options), stage as visible radios, blur validation of the model name | `apps/admin_api/frontend/src/screens/ModelRouting.test.tsx` | Component |
+| US-A8–A11, US-A23 | Memory queue: status filter as radios, learning text and repository name, bulk bar needs a classification and states the count | `apps/admin_api/frontend/src/screens/MemoryQueue.test.tsx` | Component |
+| US-A17 | Dashboard: first-run card, section empty states, specific error with next step, in-place refresh | `apps/admin_api/frontend/src/screens/Dashboard.test.tsx` | Component |
+| US-A18–A20 (architecture rules, see `spec-architecture-review.md`) | Rules screen: status and kind as radios, form validation, bulk actions report partial failure | `apps/admin_api/frontend/src/screens/ArchitectureRules.test.tsx` | Component |
+| US-A12, US-A13 (shell) | Navigation groups, Viewer sees no Administration group, focus moves to main on route change, unknown path shows Page not found | `apps/admin_api/frontend/src/components/Layout.test.tsx`, `apps/admin_api/frontend/src/App.test.tsx` | Component |
+| (shared) | `RadioGroup`, `PasswordField`, `describeError`, state views and `useAsyncData` (keeps data during a reload) | `components/RadioGroup.test.tsx`, `PasswordField.test.tsx`, `StateViews.test.tsx`, `api/errorText.test.ts`, `hooks/useAsyncData.test.tsx` (under `apps/admin_api/frontend/src/`) | Component |
 | US-A14 | Model routing screen shows effective model per stage with its source (org/platform/static default) | `apps/admin_api/test_model_routing_routes.py` (new) | Integration |
 | US-A15 | Setting a model for a stage/org writes/updates `ModelRoutingConfig` | `apps/admin_api/test_model_routing_routes.py` | Integration |
 | US-A16 | A routing change changes which model a real Worker job requests, with no restart, following the org → platform → static fallback chain | `apps/worker/test_model_routing_integration.py` (new) | Integration |

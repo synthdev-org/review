@@ -23,19 +23,20 @@ from contextlib import AbstractContextManager, contextmanager
 
 from opentelemetry import metrics, trace
 
-# Shared by ``review_generation`` (smell/none) and ``spec_review`` (spec): one
-# definition so the two modules cannot drift into conflicting instruments.
+# Shared by ``review_generation`` (smell/none), ``spec_review`` (spec) and
+# ``architecture_review`` (architecture, including its rule-based boundary findings):
+# one definition so the modules cannot drift into conflicting instruments.
 # Catalog: docs/specs/spec-observability.md. ``category`` is the closed set
-# {smell, spec, none}, never free text.
+# {smell, spec, architecture, none}, never free text.
 findings_produced_total = metrics.get_meter("review.findings").create_counter(
     "review.findings.produced_total",
-    description="LLM-sourced findings produced, by category.",
+    description="Findings produced by the review steps (LLM-sourced and rule-based), by category.",
 )
 
 
 def category_label(category: str | None) -> str:
     """The closed metric-attribute value for a ``Finding.category``: ``smell``,
-    ``spec`` or ``none``. One definition so every counter that breaks findings
+    ``spec``, ``architecture`` or ``none``. One definition so every counter that breaks findings
     down by category (produced, judged, rejected, posted, dropped) uses the
     same set and the series can be joined.
     """

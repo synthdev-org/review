@@ -168,6 +168,18 @@ async def _column_names(dsn: str, table_name: str) -> set[str]:
         await engine.dispose()
 
 
+async def _unique_constraint_names(dsn: str) -> set[str]:
+    engine = create_storage_engine(dsn)
+    try:
+        async with engine.connect() as connection:
+            found = await connection.run_sync(
+                lambda c: inspect(c).get_indexes("index_module_import")
+            )
+            return {u["name"] for u in found if u["unique"] and u["name"]}
+    finally:
+        await engine.dispose()
+
+
 async def _pgvector_extension_present(dsn: str) -> bool:
     engine = create_storage_engine(dsn)
     try:
@@ -279,5 +291,74 @@ async def test_0011_up_and_down_on_a_populated_database(pgvector_container) -> N
         assert not {"admin_invitation", "oidc_config", "oidc_identity"} & await _table_names(dsn)
         assert "email" not in await _column_names(dsn, "admin_user")
         assert await _scalar(dsn, "SELECT count(*) FROM admin_user") == 1
+    finally:
+        await asyncio.to_thread(command.downgrade, config, "base")
+
+
+@pytest.mark.asyncio
+async def test_0012_up_and_down_adds_and_drops_only_architecture_rule(pgvector_container) -> None:  # type: ignore[no-untyped-def]
+    dsn = pgvector_container.get_connection_url()
+    config = alembic_config_for(dsn)
+    await asyncio.to_thread(command.upgrade, config, "0011")
+    try:
+        assert "architecture_rule" not in await _table_names(dsn)
+        await asyncio.to_thread(command.upgrade, config, "0012")
+        assert {"architecture_rule", "memory_entry"} <= await _table_names(dsn)
+        assert {
+            "kind",
+            "source",
+            "status",
+            "source_pattern",
+            "target_pattern",
+            "guidance_text",
+            "evidence_import_count",
+            "evidence_file_count",
+            "created_by_user_id",
+            "approved_by_user_id",
+        } <= await _column_names(dsn, "architecture_rule")
+        with pytest.raises(Exception, match="ck_architecture_rule_kind"):
+            await _execute(
+                dsn,
+                "INSERT INTO architecture_rule (id, kind, source, status) "
+                "VALUES (gen_random_uuid(), 'bogus', 'authored', 'approved')",
+            )
+        assert await _scalar(
+            dsn,
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_architecture_rule_guidance'",
+        ) == (
+            "CREATE UNIQUE INDEX uq_architecture_rule_guidance ON public.architecture_rule "
+            "USING btree (repo_id, md5((guidance_text)::text)) "
+            "WHERE ((kind)::text = 'guidance'::text)"
+        )
+
+        await asyncio.to_thread(command.downgrade, config, "0011")
+        tables = await _table_names(dsn)
+        assert "architecture_rule" not in tables
+        assert "memory_entry" in tables
+    finally:
+        await asyncio.to_thread(command.downgrade, config, "base")
+
+
+@pytest.mark.asyncio
+async def test_0013_up_and_down_adds_and_drops_only_index_module_import(pgvector_container) -> None:  # type: ignore[no-untyped-def]
+    dsn = pgvector_container.get_connection_url()
+    config = alembic_config_for(dsn)
+    await asyncio.to_thread(command.upgrade, config, "0012")
+    try:
+        assert "index_module_import" not in await _table_names(dsn)
+        await asyncio.to_thread(command.upgrade, config, "0013")
+        assert {
+            "index_module_import",
+            "index_module_import_file",
+            "architecture_rule",
+        } <= await _table_names(dsn)
+        assert {"repo_id", "pr_number", "file_path", "raw_specifier", "resolved_path", "line"} <= (
+            await _column_names(dsn, "index_module_import")
+        )
+        assert "uq_index_module_import_site" in await _unique_constraint_names(dsn)
+        await asyncio.to_thread(command.downgrade, config, "0012")
+        tables = await _table_names(dsn)
+        assert not {"index_module_import", "index_module_import_file"} & tables
+        assert "architecture_rule" in tables
     finally:
         await asyncio.to_thread(command.downgrade, config, "base")

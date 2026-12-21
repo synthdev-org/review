@@ -327,3 +327,38 @@ async def test_v2_layout_instruments_use_closed_set_labels(
     assert by_attrs("review.findings.posted_by_tier_total") == {(("tier", "blocker"),): 1}
     assert by_attrs("review.findings.collapsed_total") == {(("reason", "nit_hidden"),): 1}
     assert by_attrs("review.findings.deduped_total") == {(("kind", "root_cause"),): 1}
+
+
+@pytest.mark.parametrize("v2", [False, True])
+async def test_smell_architecture_dedupe_is_counted_in_v1_and_v2(
+    in_memory_metric_reader: InMemoryMetricReader, v2: bool
+) -> None:
+    """US-A10: the dedupe and its counter run in both layouts."""
+    base = {"file": "a.py", "line": 5, "source": "llm", "severity": "medium"}
+    findings = [
+        Finding(message="forbidden import of infra", category="smell", **base),
+        Finding(message="forbidden import of infra.", category="architecture", **base),
+    ]
+    publisher = _FakeFindingsPublisher()
+    step_input = {
+        "findings": findings,
+        "org_id": "org-1",
+        "repo_id": "repo-1",
+        "installation_id": _INSTALLATION_ID,
+        "repo_full_name": _OWNER_REPO,
+        "pr_number": _PR_NUMBER,
+        "head_sha": _HEAD_SHA,
+    }
+    step = (
+        FindingsOutputStep(publisher, depends_on="verification")
+        if v2
+        else FindingsOutputStep(publisher)
+    )
+
+    await step.run(step_input, StepContext(job_id="job-1", review_quality_v2=v2))
+
+    points = _metric_data_points(in_memory_metric_reader, "review.findings.deduped_total")
+    assert {tuple(a.items()): v for v, a in points} == {
+        (("kind", "smell_architecture"), ("winner", "architecture")): 1
+    }
+    assert len(publisher.posted_reviews[0]) == 1

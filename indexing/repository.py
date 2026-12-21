@@ -55,12 +55,13 @@ than expecting it embedded in a ``RepoTreeEntry``.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
-from typing import Protocol
+from collections.abc import Callable, Sequence
+from typing import Protocol, runtime_checkable
 
 from indexing.chunk import Chunk
 from indexing.embedding import EmbeddingVector
 from indexing.graph import GraphEdge, GraphNode
+from indexing.module_imports import ModuleImport
 
 
 class IndexingRepositoryError(Exception):
@@ -119,6 +120,13 @@ class IndexRepository(Protocol):
     # step, not just an upsert, since a symbol's outgoing edges can shrink
     # between pushes.
     #
+    # Module imports: when ``pr_number == 0`` the file's ``index_module_import``
+    # rows are replaced by ``module_imports`` in the same transaction (delete-then-
+    # insert; ``None`` means a transient extraction failure, so the file's existing rows are kept
+    # and no coverage marker is written; ``None`` with ``module_imports_failed`` means a
+    # permanent failure: rows are kept and a ``failed`` coverage marker is written);
+    # for ``pr_number > 0`` the parameter is ignored and nothing is written.
+    #
     # Raises ``IndexingRepositoryError`` on a Postgres-level failure —
     # either both the chunk and graph writes land, or neither does.
     async def upsert_file(
@@ -131,6 +139,8 @@ class IndexRepository(Protocol):
         embeddings: Sequence[EmbeddingVector],
         nodes: Sequence[GraphNode],
         edges: Sequence[GraphEdge],
+        module_imports: Sequence[ModuleImport] | None = (),
+        module_imports_failed: bool = False,
     ) -> None: ...
 
     async def delete_file(self, *, repo_id: uuid.UUID, pr_number: int, file_path: str) -> None:
@@ -144,6 +154,33 @@ class IndexRepository(Protocol):
         ``IndexingRepositoryError`` on a Postgres-level failure.
         """
         ...
+
+
+class ImportReresolver(Protocol):
+    """Refreshes a repo's stored default-branch import rows after files were added or
+    removed: rows pointing at a removed file lose their ``resolved_path``, and unresolved
+    rows are retried through ``resolve(file_path, raw_specifier)``; with ``added`` given, only
+    rows an added path could satisfy are retried (``None`` retries all). Returns rows changed."""
+
+    async def reresolve_imports(
+        self,
+        *,
+        repo_id: uuid.UUID,
+        resolve: Callable[[str, str], str | None],
+        removed: Sequence[str],
+        added: Sequence[str] | None = None,
+    ) -> int: ...
+
+
+@runtime_checkable
+class PackageImporters(Protocol):
+    """Finds the default-branch files whose stored imports resolve to one of the given
+    package ``__init__.py`` paths (``from pkg import a`` binds there until ``pkg/a.py``
+    exists). The stored row keeps no imported names, so these files must be re-extracted."""
+
+    async def package_importers(
+        self, *, repo_id: uuid.UUID, init_paths: Sequence[str]
+    ) -> list[str]: ...
 
 
 class IndexCommitTracker(Protocol):

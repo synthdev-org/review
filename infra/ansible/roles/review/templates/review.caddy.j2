@@ -1,0 +1,18 @@
+# Managed by Ansible (infra/ansible/roles/review) - do not edit by hand.
+# Imported by the main Caddyfile (knowhow's ingress role); the Cloudflare DNS-01 token
+# comes from Caddy's own environment, set up by that role.
+{{ review_domain }} {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1
+	}
+	# GitHub's delivery endpoint and the App-manifest setup flow: webhook_api.
+	@webhook path /webhooks/github /setup/*
+	handle @webhook {
+		reverse_proxy 127.0.0.1:{{ review_webhook_port }}
+	}
+	# Admin UI and API: admin_api.
+	handle {
+		reverse_proxy 127.0.0.1:{{ review_admin_port }}
+	}
+}

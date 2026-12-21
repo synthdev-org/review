@@ -7,7 +7,11 @@ import { ApiError } from "../api/client";
 import { UserInviteScreen } from "./UserInvite";
 
 const createInvitation = vi.fn();
-vi.mock("../api/endpoints", () => ({ createInvitation: (...a: unknown[]) => createInvitation(...a) }));
+const getSsoConfig = vi.fn();
+vi.mock("../api/endpoints", () => ({
+  createInvitation: (...a: unknown[]) => createInvitation(...a),
+  getSsoConfig: (...a: unknown[]) => getSsoConfig(...a),
+}));
 
 let mockIsAdmin = true;
 const handleSessionExpired = vi.fn();
@@ -27,6 +31,8 @@ function submit(email = "bob@example.com") {
 describe("UserInviteScreen", () => {
   beforeEach(() => {
     createInvitation.mockReset();
+    getSsoConfig.mockReset();
+    getSsoConfig.mockResolvedValue({ enabled: true });
     handleSessionExpired.mockReset();
     mockIsAdmin = true;
   });
@@ -41,7 +47,7 @@ describe("UserInviteScreen", () => {
   it("sends the invitation and says no email was sent", async () => {
     createInvitation.mockResolvedValue({});
     renderInvite();
-    fireEvent.change(screen.getByLabelText(/role/i), { target: { value: "admin" } });
+    fireEvent.click(screen.getByRole("radio", { name: /admin/i }));
     submit();
     await waitFor(() => expect(createInvitation).toHaveBeenCalledWith("bob@example.com", "admin"));
     const status = await screen.findByRole("status");
@@ -55,7 +61,7 @@ describe("UserInviteScreen", () => {
     submit();
     expect(await screen.findByRole("alert")).toHaveTextContent("user already exists");
     const field = screen.getByLabelText(/^email/i);
-    expect(field).toHaveAccessibleDescription("user already exists");
+    expect(field).toHaveAccessibleDescription(/user already exists/);
     expect(field).toHaveFocus();
   });
 
@@ -90,5 +96,43 @@ describe("UserInviteScreen", () => {
     );
     fireEvent.click(screen.getByRole("link", { name: /cancel/i }));
     expect(screen.getByText("Users list")).toBeInTheDocument();
+  });
+
+  it("says up front that no email is sent, and Viewer is the default role", () => {
+    renderInvite();
+    expect(screen.getByLabelText(/^email/i)).toHaveAccessibleDescription(/no email is sent/i);
+    expect(screen.getByRole("radio", { name: /viewer/i })).toBeChecked();
+  });
+
+  it("clears the success message when typing again, and links to the invitations", async () => {
+    createInvitation.mockResolvedValue({});
+    renderInvite();
+    submit();
+    expect(await screen.findByRole("link", { name: /view invitations/i })).toHaveAttribute("href", "/users#invitations");
+    fireEvent.change(screen.getByLabelText(/^email/i), { target: { value: "c@example.com" } });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("keeps the field read-only (not disabled) and the form busy while sending", async () => {
+    createInvitation.mockReturnValue(new Promise(() => {}));
+    const { container } = renderInvite();
+    submit();
+    const field = screen.getByLabelText(/^email/i);
+    await waitFor(() => expect(field).toHaveAttribute("readonly"));
+    expect(field).toBeEnabled();
+    expect(container.querySelector("form")).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("warns with a link to SSO setup when SSO is off", async () => {
+    getSsoConfig.mockResolvedValue({ enabled: false });
+    renderInvite();
+    expect(await screen.findByRole("link", { name: /set up sso/i })).toHaveAttribute("href", "/sso");
+  });
+
+  it("shows no SSO warning when the status cannot be read", async () => {
+    getSsoConfig.mockRejectedValue(new ApiError(500, "boom"));
+    renderInvite();
+    await waitFor(() => expect(getSsoConfig).toHaveBeenCalled());
+    expect(screen.queryByRole("link", { name: /set up sso/i })).not.toBeInTheDocument();
   });
 });

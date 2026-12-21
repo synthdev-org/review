@@ -102,11 +102,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import posixpath
 import time
 import uuid
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from opentelemetry import metrics, trace
 from pydantic import BaseModel, ConfigDict
@@ -122,8 +123,24 @@ from indexing.chunk import (
 )
 from indexing.embedding import EmbeddingClient, EmbeddingError
 from indexing.graph import GraphExtractionError, GraphResult, extract_graph
+from indexing.import_manifests import MAX_MANIFEST_BYTES, ImportManifests, parse_manifests
+from indexing.module_imports import (
+    ContentTooLargeError,
+    ModuleImport,
+    ModuleImportError,
+    ParseTimeoutError,
+    UnsupportedLanguageError,
+    extract_module_imports,
+    resolve_specifier,
+)
 from indexing.prefilter import filter_indexable_paths
-from indexing.repository import IndexCommitTracker, IndexingRepositoryError, IndexRepository
+from indexing.repository import (
+    ImportReresolver,
+    IndexCommitTracker,
+    IndexingRepositoryError,
+    IndexRepository,
+    PackageImporters,
+)
 from indexing.tree import (
     RepoTreeContentFetchError,
     RepoTreeEntry,
@@ -180,6 +197,19 @@ _chunks_created_counter = meter.create_counter(
 _edges_created_counter = meter.create_counter(
     "review.indexing.edges_created_total",
     description="Call/import graph edges created by an indexing job.",
+)
+_module_imports_counter = meter.create_counter(
+    "review.indexing.module_imports_total",
+    description="Module imports extracted from default-branch files, by language and whether "
+    "the import resolved to an in-repo path.",
+)
+_module_imports_skipped_counter = meter.create_counter(
+    "review.indexing.module_imports_skipped_total",
+    description="Files whose module-import extraction was skipped, by reason.",
+)
+_stale_reindex_counter = meter.create_counter(
+    "review.indexing.stale_reindex_total",
+    description="Full re-index jobs skipped because the repo's last indexed commit moved on.",
 )
 _duration_histogram = meter.create_histogram(
     "review.indexing.duration_ms",
@@ -245,6 +275,8 @@ class IndexingJobPayload(BaseModel):
     removed: tuple[str, ...] = ()
     modified: tuple[str, ...] = ()
     force_full_tree_fallback: bool = False
+    # Index every in-scope file, not just the diff since the last indexed commit (backfill).
+    reindex_all: bool = False
 
 
 class IndexingResult(BaseModel):
@@ -299,6 +331,194 @@ class IndexingJobDependencies:
     embedding_client: EmbeddingClient
     index_repository: IndexRepository
     commit_tracker: IndexCommitTracker
+    # Kill switch (``index_module_imports_enabled``): off means no extraction, no writes.
+    module_imports_enabled: bool = True
+    import_reresolver: ImportReresolver | None = None
+
+
+@dataclass(slots=True)
+class _ImportContext:
+    """Per-job inputs of module-import resolution; ``None`` means "do not extract"."""
+
+    repo_paths: frozenset[str]
+    manifests: ImportManifests
+    imports_extracted: int = 0
+    manifest_failed: bool = False  # PHP/Go resolve via manifests: keep existing rows then
+
+
+_MANIFEST_NAMES = ("composer.json", "go.mod")
+_MAX_MANIFESTS = 3
+_MANIFEST_TIMEOUT_SECONDS = 15.0
+
+
+async def _build_import_context(
+    file_set: _ResolvedFileSet,
+    *,
+    parsed: IndexingJobPayload,
+    deps: IndexingJobDependencies,
+    job_id: str,
+) -> _ImportContext | None:
+    if not deps.module_imports_enabled or parsed.pr_number != 0:
+        return None
+    candidates = sorted(
+        (
+            e
+            for p, e in file_set.tree_by_path.items()
+            if p.rsplit("/", 1)[-1] in _MANIFEST_NAMES and (e.size or 0) <= MAX_MANIFEST_BYTES
+        ),
+        key=lambda e: (e.path.count("/"), e.path),
+    )
+    if len(candidates) > _MAX_MANIFESTS:  # deeper packages stay unresolved: make that visible
+        logger.warning(
+            "index job: manifest limit reached; deeper PHP/Go imports stay unresolved",
+            extra={"job_id": job_id, "manifests": len(candidates), "used": _MAX_MANIFESTS},
+        )
+        candidates = candidates[:_MAX_MANIFESTS]
+    manifests = ImportManifests()
+    manifest_failed = False
+    if candidates:
+        try:
+            fetched = await asyncio.wait_for(
+                deps.tree_fetcher.fetch_content(
+                    installation_id=parsed.installation_id,
+                    repo_full_name=parsed.repo_full_name,
+                    paths_with_blob_sha=candidates,
+                ),
+                timeout=_MANIFEST_TIMEOUT_SECONDS,
+            )
+            manifests = parse_manifests(
+                {p: c.decode("utf-8", "replace") for p, c in fetched.items()}
+            )
+        except (RepoTreeContentFetchError, RepoTreeFetchError, TimeoutError):
+            manifest_failed = True
+            logger.warning("index job: manifest fetch failed; PHP/Go imports left unchanged")
+    return _ImportContext(
+        frozenset(file_set.tree_by_path), manifests, manifest_failed=manifest_failed
+    )
+
+
+async def _with_package_importers(
+    file_set: _ResolvedFileSet, *, parsed: IndexingJobPayload, deps: IndexingJobDependencies
+) -> _ResolvedFileSet:
+    """A new ``pkg/a.py`` changes where ``from pkg import a`` points (it was bound to
+    ``pkg/__init__.py``); the stored row has no imported names, so re-process the importers."""
+    finder = deps.import_reresolver
+    added_py = [p for p in parsed.added if p.endswith(".py") and not p.endswith("/__init__.py")]
+    # A new `<dir>/__init__.py` also changes where `from <parent> import <dir>` points.
+    added_pkg = [p for p in parsed.added if p.endswith("/__init__.py")]
+    if (
+        parsed.pr_number != 0
+        or not (added_py or added_pkg)
+        or not isinstance(finder, PackageImporters)
+    ):
+        return file_set
+    inits = {posixpath.join(posixpath.dirname(p), "__init__.py") for p in added_py}
+    inits |= {
+        posixpath.join(posixpath.dirname(posixpath.dirname(p)), "__init__.py") for p in added_pkg
+    }
+    try:
+        importers = await finder.package_importers(repo_id=parsed.repo_id, init_paths=sorted(inits))
+    except Exception:  # optional enrichment: stale rows are tolerable, a failed job is not
+        logger.warning("index job: package importer lookup failed", exc_info=True)
+        return file_set
+    extra = tuple(
+        p
+        for p in sorted(importers)
+        if p in file_set.tree_by_path and p not in file_set.added_or_modified
+    )
+    return replace(file_set, added_or_modified=file_set.added_or_modified + extra)
+
+
+async def _reresolve_imports(
+    file_set: _ResolvedFileSet,
+    import_ctx: _ImportContext | None,
+    *,
+    parsed: IndexingJobPayload,
+    deps: IndexingJobDependencies,
+    job_id: str,
+) -> None:
+    """Stored rows were resolved against an older tree; once per default-branch job that
+    adds or removes files (or diffed the whole tree), refresh them. Never fails the job."""
+    if (
+        import_ctx is None
+        or deps.import_reresolver is None
+        or not (parsed.added or file_set.removed_unfiltered or file_set.used_full_tree_fallback)
+    ):
+        return
+
+    def resolve(file_path: str, spec: str) -> str | None:
+        language = language_for_path(file_path)
+        if language is None or (import_ctx.manifest_failed and language in ("php", "go")):
+            return None
+        return resolve_specifier(
+            spec, language, file_path, import_ctx.repo_paths, import_ctx.manifests
+        )
+
+    try:
+        changed = await deps.import_reresolver.reresolve_imports(
+            repo_id=parsed.repo_id,
+            resolve=resolve,
+            removed=file_set.removed_unfiltered,
+            added=None if file_set.used_full_tree_fallback else parsed.added,
+        )
+    except Exception:  # optional enrichment: stale rows are tolerable, a failed job is not
+        logger.warning(
+            "index job: import re-resolution failed", extra={"job_id": job_id}, exc_info=True
+        )
+        return
+    logger.info("index job: imports re-resolved", extra={"job_id": job_id, "changed": changed})
+
+
+def _extract_imports(
+    path: str,
+    language: ChunkLanguage,
+    content: bytes,
+    import_ctx: _ImportContext | None,
+    *,
+    job_id: str,
+) -> tuple[tuple[ModuleImport, ...] | None, bool]:
+    """Never raises. Returns ``(imports, permanent_failure)``. ``imports`` is ``None`` (distinct
+    from ``()``, "no imports") when nothing should be written: the feature is off, or
+    extraction failed, so the repository keeps that file's existing rows. Only a permanent
+    failure (oversize, parse error, deadline) sets the flag, so the file still gets a coverage
+    marker; a transient one (manifest fetch failure) leaves it unmarked to be retried."""
+    if import_ctx is None:
+        return None, False
+    if import_ctx.manifest_failed and language in ("php", "go"):
+        return None, False  # raw rows would overwrite resolved ones
+    try:
+        imports = extract_module_imports(
+            content, language, path, import_ctx.repo_paths, import_ctx.manifests
+        )
+    except ModuleImportError as exc:
+        reason = (
+            "unsupported_language"
+            if isinstance(exc, UnsupportedLanguageError)
+            else "size"
+            if isinstance(exc, ContentTooLargeError)
+            else "parse_timeout"
+            if isinstance(exc, ParseTimeoutError)
+            else "parse_failure"
+        )
+        _module_imports_skipped_counter.add(1, {"reason": reason})
+        logger.warning(
+            "index job: module-import extraction skipped",
+            extra={"job_id": job_id, "file_path": path, "reason": reason},
+        )
+        return None, reason != "unsupported_language"
+    except Exception:  # optional enrichment: an unexpected extractor bug must not fail indexing
+        _module_imports_skipped_counter.add(1, {"reason": "parse_failure"})
+        logger.warning(
+            "index job: module-import extraction crashed; skipped",
+            extra={"job_id": job_id, "file_path": path},
+            exc_info=True,
+        )
+        return None, True
+    for imp in imports:
+        _module_imports_counter.add(
+            1, {"language": language, "resolved": imp.resolved_path is not None}
+        )
+    return imports, False
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +534,8 @@ class _ResolvedFileSet:
     removed: tuple[str, ...]
     used_full_tree_fallback: bool
     tree_by_path: dict[str, RepoTreeEntry]
+    # Unfiltered: import targets may be non-indexable (.js, .mjs, ...) yet still need nulling.
+    removed_unfiltered: tuple[str, ...] = ()
 
 
 def _diff_trees(
@@ -374,7 +596,7 @@ async def _raw_changed_paths(
     """Returns (added, removed, modified) before reconciliation: the payload's
     own lists, or the full-tree diff when ``force_full_tree_fallback`` is set."""
     if payload.force_full_tree_fallback:
-        if previous_commit_sha is None:
+        if previous_commit_sha is None or payload.reindex_all:
             # No prior index exists — the degenerate "every in-scope file
             # changed" full-run case, per spec-indexing.md's Rollout &
             # Release Safety section: no separate initial-index job type,
@@ -483,6 +705,7 @@ async def _resolve_file_set(
         removed=filter_indexable_paths(removed_paths),
         used_full_tree_fallback=payload.force_full_tree_fallback,
         tree_by_path=tree_by_path,
+        removed_unfiltered=removed_paths,
     )
 
 
@@ -589,6 +812,8 @@ async def _embed_and_upsert(
     language: ChunkLanguage,
     chunk_result: ChunkResult,
     graph_result: GraphResult,
+    module_imports: tuple[ModuleImport, ...] | None,
+    module_imports_failed: bool,
     *,
     parsed: IndexingJobPayload,
     deps: IndexingJobDependencies,
@@ -617,6 +842,8 @@ async def _embed_and_upsert(
             embeddings=embeddings,
             nodes=graph_result.nodes,
             edges=graph_result.edges,
+            module_imports=module_imports,
+            module_imports_failed=module_imports_failed,
         )
     except IndexingRepositoryError as exc:
         _log_stage_failure(
@@ -635,6 +862,7 @@ async def _process_one_added_or_modified_file(
     parsed: IndexingJobPayload,
     deps: IndexingJobDependencies,
     job_id: str,
+    import_ctx: _ImportContext | None = None,
 ) -> tuple[int, int] | None:
     """Runs one file's four isolated stages (chunk, graph, embed, upsert)
     in strict sequence — see this module's own docstring for the full
@@ -667,8 +895,22 @@ async def _process_one_added_or_modified_file(
         )
         return None
 
+    module_imports, module_imports_failed = await asyncio.to_thread(
+        _extract_imports, path, language, content, import_ctx, job_id=job_id
+    )
+    if import_ctx is not None:  # on the event loop: no shared mutation from the thread
+        import_ctx.imports_extracted += len(module_imports or ())
+
     if not await _embed_and_upsert(
-        path, language, chunk_result, graph_result, parsed=parsed, deps=deps, job_id=job_id
+        path,
+        language,
+        chunk_result,
+        graph_result,
+        module_imports,
+        module_imports_failed,
+        parsed=parsed,
+        deps=deps,
+        job_id=job_id,
     ):
         return None
 
@@ -779,6 +1021,7 @@ async def _process_files(
     parsed: IndexingJobPayload,
     deps: IndexingJobDependencies,
     job_id: str,
+    import_ctx: _ImportContext | None = None,
 ) -> None:
     for path in added_or_modified:
         entry = file_set.tree_by_path.get(path)
@@ -799,7 +1042,7 @@ async def _process_files(
             continue
 
         outcome = await _process_one_added_or_modified_file(
-            path, language, content, parsed=parsed, deps=deps, job_id=job_id
+            path, language, content, parsed=parsed, deps=deps, job_id=job_id, import_ctx=import_ctx
         )
         if outcome is None:
             tally.files_failed += 1
@@ -846,6 +1089,26 @@ async def _advance_cursor(
             extra={"job_id": job_id, "repo_id": str(parsed.repo_id), "error": str(exc)},
         )
         raise IndexingJobFailedError(detail=str(exc)) from exc
+
+
+async def _reindex_is_stale(
+    parsed: IndexingJobPayload, deps: IndexingJobDependencies, *, job_id: str
+) -> bool:
+    """A full re-index of an older commit would overwrite newer index data and move the
+    cursor backwards: it only runs while the cursor still equals its commit."""
+    try:
+        current = await deps.commit_tracker.get_last_indexed_commit(repo_id=parsed.repo_id)
+    except IndexingRepositoryError as exc:
+        raise IndexingJobFailedError(detail=str(exc)) from exc
+    if current == parsed.commit_sha:
+        return False
+    logger.warning(
+        "index job: full re-index is stale (last indexed commit moved on); skipped",
+        extra={"job_id": job_id, "repo_id": str(parsed.repo_id)},
+    )
+    with suppress_telemetry_errors(logger, "index job: stale re-index telemetry failed"):
+        _stale_reindex_counter.add(1)
+    return True
 
 
 async def _resolve_file_set_or_fail(
@@ -1025,14 +1288,36 @@ async def run_indexing_job(
     with _start_span("review.indexing.job.run") as root_span:
         _tag_root_span(root_span, parsed, job_id=job_id)
 
+        if (
+            parsed.reindex_all
+            and parsed.pr_number == 0
+            and await _reindex_is_stale(parsed, deps, job_id=job_id)
+        ):
+            return IndexingResult(
+                job_id=job_id,
+                repo_id=parsed.repo_id,
+                pr_number=parsed.pr_number,
+                commit_sha=parsed.commit_sha,
+                used_full_tree_fallback=False,
+                files_processed=0,
+                files_skipped=0,
+                files_failed=0,
+                chunks_created=0,
+                edges_created=0,
+                duration_seconds=time.monotonic() - started,
+            )
+
         file_set = await _resolve_file_set_or_fail(parsed, deps, job_id=job_id)
 
+        file_set = await _with_package_importers(file_set, parsed=parsed, deps=deps)
         added_or_modified, entries = _select_entries(file_set, job_id=job_id)
         files_skipped = len(file_set.added_or_modified) - len(added_or_modified)
 
         content_by_path, content_fetch_error = await _fetch_contents(
             entries, parsed=parsed, deps=deps, job_id=job_id
         )
+
+        import_ctx = await _build_import_context(file_set, parsed=parsed, deps=deps, job_id=job_id)
 
         tally = _Tally(files_skipped=files_skipped)
         with _start_span("review.indexing.stage.process_files"):
@@ -1045,10 +1330,19 @@ async def run_indexing_job(
                 parsed=parsed,
                 deps=deps,
                 job_id=job_id,
+                import_ctx=import_ctx,
+            )
+
+        if import_ctx is not None:
+            logger.info(
+                "index job: module imports extracted",
+                extra={"job_id": job_id, "imports": import_ctx.imports_extracted},
             )
 
         with _start_span("review.indexing.stage.delete_removed_files"):
             await _delete_removed(file_set.removed, tally, parsed=parsed, deps=deps, job_id=job_id)
+
+        await _reresolve_imports(file_set, import_ctx, parsed=parsed, deps=deps, job_id=job_id)
 
         if parsed.pr_number == 0:
             with _start_span("review.indexing.stage.advance_cursor"):
