@@ -1,6 +1,6 @@
 import type { JSX } from "react";
 import { useEffect } from "react";
-import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 
 import { AuthProvider } from "./auth/AuthContext";
 import { ProtectedRoute } from "./components/ProtectedRoute";
@@ -44,7 +44,20 @@ const ORG_TABS: Readonly<Record<string, string>> = {
 
 function titleFor(pathname: string): string | undefined {
   const m = /^\/config\/organizations\/[^/]+\/([^/]+)/.exec(pathname);
-  return m ? ORG_TABS[m[1]] : TITLES[pathname];
+  if (m) return ORG_TABS[m[1]];
+  if (pathname in TITLES) return TITLES[pathname];
+  // Redirect-only paths keep the default title; anything else is the not-found screen.
+  return /^\/(config(\/organizations\/[^/]+)?)?\/?$/.test(pathname) ? undefined : "Page not found";
+}
+
+function NotFound(): JSX.Element {
+  return (
+    <div>
+      <h1>Page not found</h1>
+      <p>There is no page at this address. It may have moved, or the link may be wrong.</p>
+      <p><Link to="/dashboard">Go to the Dashboard</Link></p>
+    </div>
+  );
 }
 
 export function App(): JSX.Element {
@@ -58,92 +71,22 @@ export function App(): JSX.Element {
     <AuthProvider>
       <Routes>
         <Route path="/login" element={<LoginScreen />} />
-        <Route
-          path="/dashboard"
-          element={
-            <ProtectedRoute>
-              <DashboardScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/memory"
-          element={
-            <ProtectedRoute>
-              <MemoryQueueScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/architecture-rules"
-          element={
-            <ProtectedRoute>
-              <ArchitectureRulesScreen />
-            </ProtectedRoute>
-          }
-        />
+        <Route element={<ProtectedRoute />}>
+          <Route path="/dashboard" element={<DashboardScreen />} />
+          <Route path="/memory" element={<MemoryQueueScreen />} />
+          <Route path="/architecture-rules" element={<ArchitectureRulesScreen />} />
+          <Route path="/config/platform" element={<PlatformConfigScreen />} />
+          <Route path="/config/organizations" element={<OrganizationsScreen />} />
+          {organizationRoutes()}
+          <Route path="/model-routing" element={<ModelRoutingScreen />} />
+          <Route path="/users" element={<UsersScreen />} />
+          <Route path="/users/new" element={<UserCreateScreen />} />
+          <Route path="/users/invite" element={<UserInviteScreen />} />
+          <Route path="/sso" element={<SsoSettingsScreen />} />
+          <Route path="*" element={<NotFound />} />
+        </Route>
         <Route path="/config" element={<Navigate to="/config/platform" replace />} />
-        <Route
-          path="/config/platform"
-          element={
-            <ProtectedRoute>
-              <PlatformConfigScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/config/organizations"
-          element={
-            <ProtectedRoute>
-              <OrganizationsScreen />
-            </ProtectedRoute>
-          }
-        />
-        {organizationRoutes((page) => (
-          <ProtectedRoute>{page}</ProtectedRoute>
-        ))}
-        <Route
-          path="/model-routing"
-          element={
-            <ProtectedRoute>
-              <ModelRoutingScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/users"
-          element={
-            <ProtectedRoute>
-              <UsersScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/users/new"
-          element={
-            <ProtectedRoute>
-              <UserCreateScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/users/invite"
-          element={
-            <ProtectedRoute>
-              <UserInviteScreen />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/sso"
-          element={
-            <ProtectedRoute>
-              <SsoSettingsScreen />
-            </ProtectedRoute>
-          }
-        />
         <Route path="/" element={<Navigate to="/dashboard" replace />} />
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Routes>
     </AuthProvider>
   );

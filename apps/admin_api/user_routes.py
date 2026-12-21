@@ -50,7 +50,12 @@ from adapter.auth.argon2_hasher import Argon2PasswordHasher
 from adapter.storage.iam import PostgresAuditLogRepository
 from apps.admin_api.dependencies import AuthenticatedSession, RequireAdminRoleDependency
 from apps.admin_api.input_types import Password, Username
-from iam.auth import SessionStore, UsernameAlreadyExistsError, UserRepository
+from iam.auth import (
+    LastActiveAdminError,
+    SessionStore,
+    UsernameAlreadyExistsError,
+    UserRepository,
+)
 from iam.models import Role, User
 from iam.sso import InvalidEmailError, normalize_email
 
@@ -110,6 +115,10 @@ class _SetEmailRequest(BaseModel):
             raise ValueError(str(exc)) from exc
 
 
+class _SetRoleRequest(BaseModel):
+    role: Role
+
+
 class _ListUsersResponse(BaseModel):
     users: tuple[_UserResponse, ...]
 
@@ -165,7 +174,12 @@ async def _deactivate_user(
     session_store: SessionStore,
     audit_log_repository: PostgresAuditLogRepository,
 ) -> _UserResponse:
-    user = await user_repository.deactivate(user_id=user_id)
+    if user_id == authenticated.user.id:
+        raise HTTPException(status_code=409, detail="cannot_deactivate_self")
+    try:
+        user = await user_repository.deactivate(user_id=user_id)
+    except LastActiveAdminError as exc:
+        raise HTTPException(status_code=409, detail="last_active_admin") from exc
     if user is None:
         raise HTTPException(status_code=404, detail=f"user {user_id!r} not found")
 
@@ -237,6 +251,53 @@ def create_user_router(
             session_store=session_store,
             audit_log_repository=audit_log_repository,
         )
+
+    @router.patch("/{user_id}/role")
+    async def set_user_role(
+        user_id: str,
+        payload: _SetRoleRequest,
+        authenticated: AuthenticatedSession = Depends(require_admin_role),
+    ) -> _UserResponse:
+        # An admin may not demote themselves (they would lose the access to undo it).
+        if user_id == authenticated.user.id and payload.role != "admin":
+            raise HTTPException(status_code=409, detail="cannot_change_own_role")
+        try:
+            before = await user_repository.get_by_id(user_id=user_id)
+            user = await user_repository.set_role(user_id=user_id, role=payload.role)
+        except LastActiveAdminError as exc:
+            raise HTTPException(status_code=409, detail="last_active_admin") from exc
+        if user is None:
+            raise HTTPException(status_code=404, detail=f"user {user_id!r} not found")
+        # Roles are re-read on every request, so no session revocation is needed.
+        await audit_log_repository.record(
+            actor_user_id=authenticated.user.id,
+            action="user_role_changed",
+            resource_type="admin_user",
+            resource_id=user.id,
+            metadata={
+                "username": user.username,
+                "old_role": before.role if before else None,
+                "new_role": user.role,
+            },
+        )
+        return _UserResponse.from_domain(user)
+
+    @router.post("/{user_id}/reactivate")
+    async def reactivate_user(
+        user_id: str,
+        authenticated: AuthenticatedSession = Depends(require_admin_role),
+    ) -> _UserResponse:
+        user = await user_repository.reactivate(user_id=user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail=f"user {user_id!r} not found")
+        await audit_log_repository.record(
+            actor_user_id=authenticated.user.id,
+            action="user_reactivated",
+            resource_type="admin_user",
+            resource_id=user.id,
+            metadata={"username": user.username},
+        )
+        return _UserResponse.from_domain(user)
 
     @router.patch("/{user_id}/email")
     async def set_user_email(

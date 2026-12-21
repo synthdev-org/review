@@ -35,7 +35,7 @@ describe("AuthProvider session check", () => {
   it("a 500 shows a retry state, and retry recovers without signing in again", async () => {
     vi.mocked(endpoints.getSession).mockRejectedValueOnce(new ApiError(500, "boom"));
     renderApp();
-    expect(await screen.findByText(/could not check your session/i)).toBeInTheDocument();
+    expect(await screen.findByText(/could not confirm your session/i)).toBeInTheDocument();
     expect(screen.queryByText("login page")).not.toBeInTheDocument();
     vi.mocked(endpoints.getSession).mockResolvedValue({ username: "a", role: "admin", must_change_password: false });
     fireEvent.click(screen.getByRole("button", { name: /retry/i }));

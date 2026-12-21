@@ -94,13 +94,15 @@ describe("PlatformConfigScreen", () => {
     render(<PlatformConfigScreen />);
 
     await screen.findByRole("heading", { level: 1, name: "Platform settings" });
-    fireEvent.click(screen.getAllByRole("button", { name: /save setting/i })[0]);
+    const form = screen.getByRole("form", { name: "Memory suppression" });
+    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
 
     await waitFor(() =>
       expect(setConfig).toHaveBeenCalledWith("platform", "memory_suppression_enabled", {
         enabled: true,
       })
     );
+    expect(await within(form).findByRole("status")).toHaveTextContent("Saved.");
     expect(await screen.findByTestId("notice")).toHaveTextContent(/saved memory_suppression_enabled/i);
   });
 
@@ -110,11 +112,8 @@ describe("PlatformConfigScreen", () => {
     const { container } = render(<PlatformConfigScreen />);
     await screen.findByRole("heading", { level: 1, name: "Platform settings" });
 
-    const select = document.querySelector<HTMLSelectElement>("select[id^='setting-key-']")!;
-    expect(Array.from(select.options).map((o) => o.value)).toContain("architecture_use_product_knowledge");
-    fireEvent.change(select, { target: { value: "architecture_use_product_knowledge" } });
-
-    const help = screen.getByText(ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP);
+    const form = screen.getByRole("form", { name: "Product knowledge in architecture review" });
+    const help = within(form).getByText(ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP);
     expect(help.textContent).toMatch(/configured/);
     expect(help.textContent).toMatch(/Product knowledge panel/);
     expect(help.textContent).toMatch(/review LLM endpoint/);
@@ -122,7 +121,8 @@ describe("PlatformConfigScreen", () => {
     expect(help.textContent).toMatch(/never evidence/);
     expect(await axe(container)).toHaveNoViolations();
 
-    fireEvent.click(screen.getAllByRole("button", { name: /save setting/i })[0]);
+    fireEvent.click(within(form).getByRole("checkbox"));
+    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(setConfig).toHaveBeenCalledWith("platform", "architecture_use_product_knowledge", { enabled: true })
     );
@@ -135,7 +135,8 @@ describe("PlatformConfigScreen", () => {
     render(<PlatformConfigScreen />);
 
     await screen.findByRole("heading", { level: 1, name: "Platform settings" });
-    fireEvent.click(screen.getAllByRole("button", { name: /save setting/i })[0]);
+    const form = screen.getByRole("form", { name: "Memory suppression" });
+    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(handleSessionExpired).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId("notice")).not.toBeInTheDocument();
@@ -148,7 +149,7 @@ describe("PlatformConfigScreen", () => {
     render(<PlatformConfigScreen />);
 
     await screen.findByRole("heading", { level: 1, name: "Platform settings" });
-    expect(screen.queryByRole("button", { name: /save setting/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
     expect(screen.getAllByText(/viewers can see configuration but not change it/i).length).toBeGreaterThan(0);
   });
 
@@ -174,13 +175,14 @@ describe("PlatformConfigScreen", () => {
     });
     render(<PlatformConfigScreen />);
     await screen.findByRole("heading", { level: 1, name: "Platform settings" });
-    expect(screen.getByText("Memory suppression")).toBeInTheDocument();
-    expect(screen.getByText("Off")).toBeInTheDocument();
-    expect(screen.getByText("Severity threshold")).toBeInTheDocument();
-    expect(screen.getByText("Medium")).toBeInTheDocument();
-    expect(screen.getByText(/from platform default/)).toBeInTheDocument();
-    expect(screen.getByText("mystery_key")).toBeInTheDocument();
-    expect(screen.getByText('{"a":1}')).toBeInTheDocument();
+    const memory = screen.getByRole("form", { name: "Memory suppression" });
+    expect(within(memory).getByRole("checkbox")).not.toBeChecked();
+    expect(within(memory).getByText("Off")).toBeInTheDocument();
+    expect(within(memory).getByText("Set here")).toBeInTheDocument();
+    const severity = screen.getByRole("form", { name: "Severity threshold" });
+    expect(within(severity).getByRole("radio", { name: "Medium" })).toBeChecked();
+    // Unknown stored keys are not displayed anywhere in the new UI (only the closed registry gets rows).
+    expect(screen.queryByText("mystery_key")).not.toBeInTheDocument();
   });
 
   it("shows On for an enabled memory suppression setting", async () => {
@@ -314,12 +316,15 @@ describe("ProductKnowledgePanel", () => {
   it("the generic setting select and SETTING_KEYS omit product_knowledge_provider", async () => {
     expect(SETTING_KEYS).not.toContain(PK);
     await renderPanel();
-    for (const select of document.querySelectorAll<HTMLSelectElement>("select[id^='setting-key-']")) {
-      const values = Array.from(select.options).map((o) => o.value);
-      expect(values).not.toContain(PK);
-      expect(values.length).toBeGreaterThan(0);
-    }
-    expect(document.querySelectorAll("select[id^='setting-key-']").length).toBeGreaterThan(0);
+    const labels = [
+      "Memory suppression",
+      "Severity threshold",
+      "Show nit findings",
+      "Product knowledge in architecture review",
+    ];
+    for (const name of labels) expect(screen.getByRole("form", { name })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Setting")).not.toBeInTheDocument();
+    expect(screen.queryByText(PK)).not.toBeInTheDocument();
   });
 
   it("the credential select stays enabled and None selectable while credentials load", async () => {
@@ -344,7 +349,7 @@ describe("ProductKnowledgePanel", () => {
     getConfig.mockResolvedValue(platformTree({ ...savedProvider, credential_ref: "gone" }));
     getCredentials.mockResolvedValue(credentials);
     render(<PlatformConfigScreen />);
-    const option = await screen.findByRole("option", { name: /unknown credential `gone` \(removed by operator\)/i });
+    const option = await screen.findByRole("option", { name: /unknown credential .gone. \(removed by operator\)/i });
     expect(option).toBeDisabled();
     expect(screen.getByLabelText("Credential")).toHaveValue("gone");
   });
@@ -404,19 +409,19 @@ describe("ProductKnowledgePanel", () => {
     getCredentials.mockResolvedValue(credentials);
     renderOrgs(`${ORG}/teams/t1`);
     await screen.findByRole("heading", { level: 2, name: "core" });
-    const team = screen.getByLabelText("Setting") as HTMLSelectElement;
-    expect(Array.from(team.options).map((o) => o.value)).not.toContain("architecture_use_product_knowledge");
+    const name = "Product knowledge in architecture review";
+    expect(screen.getByRole("form", { name: "Memory suppression" })).toBeInTheDocument();
+    expect(screen.queryByRole("form", { name })).not.toBeInTheDocument();
     cleanup();
     await renderPanel(orgTree(), `${ORG}/repositories/r1`);
-    const repo = screen.getByLabelText("Setting") as HTMLSelectElement;
-    expect(Array.from(repo.options).map((o) => o.value)).toContain("architecture_use_product_knowledge");
+    expect(screen.getByRole("form", { name })).toBeInTheDocument();
   });
 
   it("saves the form value and maps a 422 to the field with focus + aria", async () => {
     const { ApiError } = await import("../api/client");
     await renderPanel(platformTree(null));
-    const enabled = within(screen.getAllByRole("group", { name: "Product knowledge" })[0]).getByRole("checkbox", { name: "Enabled" });
-    expect(enabled).not.toBeChecked(); // unsaved provider starts off
+    const enabled = within(screen.getAllByRole("group", { name: "Product knowledge" })[0]).getByRole("checkbox", { name: "Use this provider in reviews" });
+    expect(enabled).toBeChecked(); // saving a new provider expresses intent to use it
     fireEvent.click(enabled);
     fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Wiki" } });
     fireEvent.change(endpointField(), { target: { value: "https://wiki.example.com/mcp" } });
@@ -425,7 +430,7 @@ describe("ProductKnowledgePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
 
     await waitFor(() => expect(setConfig).toHaveBeenCalledWith("platform", PK, {
-      enabled: true,
+      enabled: false,
       display_name: "Wiki",
       endpoint_url: "https://wiki.example.com/mcp",
       credential_ref: "other",
@@ -452,6 +457,7 @@ describe("ProductKnowledgePanel", () => {
     const { ApiError } = await import("../api/client");
     await renderPanel(platformTree(null));
     fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Wiki" } });
+    fireEvent.change(endpointField(), { target: { value: "https://wiki.example.com/mcp" } });
     setConfig.mockRejectedValueOnce(new ApiError(422, "unauthenticated_host_not_allowed"));
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     await waitFor(() => expect(endpointField()).toHaveAttribute("aria-invalid", "true"));
@@ -479,6 +485,7 @@ describe("ProductKnowledgePanel", () => {
     const { ApiError } = await import("../api/client");
     await renderPanel(platformTree(null));
     fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Wiki" } });
+    fireEvent.change(endpointField(), { target: { value: "https://wiki.example.com/mcp" } });
     setConfig.mockRejectedValueOnce(new ApiError(422, "endpoint_url: Value error, bad; display_name: too short"));
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     await waitFor(() => expect(endpointField()).toHaveAttribute("aria-invalid", "true"));
@@ -491,6 +498,7 @@ describe("ProductKnowledgePanel", () => {
   it("reports a successful save through the shared notice", async () => {
     await renderPanel(platformTree(null));
     fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Wiki" } });
+    fireEvent.change(endpointField(), { target: { value: "https://wiki.example.com/mcp" } });
     setConfig.mockResolvedValue({});
     fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
     expect(await screen.findByTestId("notice")).toHaveTextContent(`Saved ${PK}.`);
@@ -500,8 +508,9 @@ describe("ProductKnowledgePanel", () => {
     await renderPanel(platformTree());
     expect(screen.getByRole("button", { name: "Save provider" })).toHaveAttribute("data-intent", "primary");
     expect(testButton()).not.toHaveAttribute("aria-describedby");
-    fireEvent.change(endpointField(), { target: { value: "https://changed.example.com/mcp" } });
-    const reason = screen.getByText("Save the provider first to test it.");
+    fireEvent.change(endpointField(), { target: { value: "" } });
+    const reason = screen.getByText("Enter an endpoint URL to test it.");
+    expect(testButton()).toBeDisabled();
     expect(testButton()).toHaveAttribute("aria-describedby", reason.id);
     cleanup();
     mockIsAdmin = false;
@@ -511,12 +520,16 @@ describe("ProductKnowledgePanel", () => {
     mockIsAdmin = true;
   });
 
-  it("test-connection is disabled and relabelled while the form is dirty", async () => {
+  it("test-connection stays available while the form is dirty and says the test was not saved", async () => {
+    testConnection.mockResolvedValue({ status: "ok", message: "Connected: fine." });
     await renderPanel();
-    expect(testButton()).toBeEnabled();
     fireEvent.change(endpointField(), { target: { value: "https://other.example.com/mcp" } });
-    const button = screen.getByRole("button", { name: /save changes to test connection/i });
-    expect(button).toBeDisabled();
+    expect(testButton()).toBeEnabled();
+    fireEvent.click(testButton());
+    expect(await screen.findByText("Tested the values on screen. Not saved yet.")).toBeInTheDocument();
+    expect(testConnection).toHaveBeenCalledWith(
+      "https://other.example.com/mcp", "wiki-prod", expect.any(AbortSignal), undefined, { discoverTools: true }
+    );
   });
 
   it("test-connection walks idle -> pending -> result and back to idle when the form goes dirty", async () => {
@@ -681,7 +694,7 @@ describe("ProductKnowledgePanel", () => {
   it("Viewer: controls are disabled but values and preview still render", async () => {
     mockIsAdmin = false;
     await renderPanel();
-    expect(endpointField()).toBeDisabled();
+    expect(endpointField()).toHaveAttribute("readonly");
     expect(endpointField()).toHaveValue("https://wiki.example.com/mcp");
     expect(screen.getByRole("button", { name: "Save provider" })).toBeDisabled();
     expect(testButton()).toBeDisabled();

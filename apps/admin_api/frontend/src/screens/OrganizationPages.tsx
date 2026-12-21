@@ -3,19 +3,19 @@ import { Link } from "react-router-dom";
 
 import { EmptyState } from "../components/StateViews";
 import type { ScopeSettings } from "../api/types";
-import { ChangeSetting, CurrentSettings } from "./Config";
 import { ClassifierPanel } from "./ClassifierPanel";
 import { useOrgPage } from "./OrganizationLayout";
+import { SettingsList } from "./SettingsList";
 import { ProductKnowledgePanel } from "./ProductKnowledgePanel";
 
 // /config/organizations/:orgId/settings
 export function OrganizationSettings(): JSX.Element {
   const { org, onSaved } = useOrgPage();
   return (
-    <>
-      <CurrentSettings node={org} level={2} />
-      <ChangeSetting node={org} onSaved={onSaved} level={2} />
-    </>
+    <section aria-labelledby="org-settings-heading">
+      <h2 id="org-settings-heading">Settings</h2>
+      <SettingsList node={org} onSaved={onSaved} />
+    </section>
   );
 }
 

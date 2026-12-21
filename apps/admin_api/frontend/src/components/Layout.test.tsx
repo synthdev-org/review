@@ -2,8 +2,8 @@
 // Viewer session — apps/admin_api/user_routes.py gates every route in
 // that module (including the list read) behind require_admin_role, so
 // there is nothing for a Viewer to usefully reach there.
-import { render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { Link, MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
 
@@ -86,6 +86,15 @@ describe("Layout", () => {
     mockUseAuth.mockReturnValue({ username: "a", role: "admin", isAdmin: true, logout: vi.fn() });
     render(<MemoryRouter initialEntries={["/config/organizations/abc"]}><Layout><div /></Layout></MemoryRouter>);
     expect(screen.getByRole("link", { name: "Organizations" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("links the brand to the Dashboard and focuses main on route change", () => {
+    mockUseAuth.mockReturnValue({ username: "a", role: "admin", isAdmin: true, logout: vi.fn() });
+    render(<MemoryRouter><Layout><Link to="/memory">go</Link></Layout></MemoryRouter>);
+    expect(screen.getByRole("link", { name: "Review" })).toHaveAttribute("href", "/dashboard");
+    expect(screen.getByRole("main")).not.toHaveFocus();
+    fireEvent.click(screen.getByRole("link", { name: "go" }));
+    expect(screen.getByRole("main")).toHaveFocus();
   });
 
   it("has no detectable accessibility violations", async () => {

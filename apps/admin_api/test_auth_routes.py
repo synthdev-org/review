@@ -240,6 +240,8 @@ def test_login_rate_limit_ceiling_reads_and_writes_login_attempt_not_audit_log(
             "/api/v1/auth/login", json={"username": username, "password": "irrelevant"}
         )
         assert limited_response.status_code == 429
+        # The fixed 15-minute window frees within (0, 900] seconds.
+        assert 1 <= int(limited_response.headers["Retry-After"]) <= 15 * 60
 
     # The aggregate, unlabeled `review.auth.login_failed_total` counter
     # must increment on every failed login attempt, including the two that

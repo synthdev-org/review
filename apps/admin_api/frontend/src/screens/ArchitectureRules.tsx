@@ -1,9 +1,10 @@
 import type { JSX } from "react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import * as api from "../api/endpoints";
 import { ApiError, isSessionExpiredError } from "../api/client";
 import { Notice } from "../components/Notice";
+import { RadioGroup } from "../components/RadioGroup";
 import { EmptyState, ErrorState, LoadingState } from "../components/StateViews";
 import { useAsyncData } from "../hooks/useAsyncData";
 import { useNotice } from "../hooks/useNotice";
@@ -16,11 +17,23 @@ const MAX_GUIDANCE_LENGTH = 2000;
 const PAGE_SIZE = 200;
 
 const STATUS_FILTERS: { label: string; value: MemoryStatus | "" }[] = [
-  { label: "All", value: "" },
   { label: "Pending", value: "pending" },
   { label: "Approved", value: "approved" },
   { label: "Rejected", value: "rejected" },
+  { label: "All", value: "" },
 ];
+
+const STATUS_LABEL: Record<MemoryStatus, string> = { pending: "Pending", approved: "Approved", rejected: "Rejected" };
+const KIND_LABEL: Record<ArchitectureRuleKind, string> = { boundary: "Boundary", guidance: "Guidance" };
+const SOURCE_LABEL: Record<ArchitectureRule["source"], string> = { authored: "Authored", inferred: "Inferred" };
+const LONG_TEXT = 160;
+
+// Plain-text description of a rule, used in accessible names so they never show UUIDs.
+function ruleSummary(rule: ArchitectureRule): string {
+  if (rule.kind === "boundary") return `${rule.source_pattern} must not import ${rule.target_pattern}`;
+  const text = rule.guidance_text ?? "";
+  return text.length > 60 ? `${text.slice(0, 60)}…` : text;
+}
 
 type Field = "repo" | "source" | "target" | "guidance";
 type FormErrors = Partial<Record<Field, string>>;
@@ -58,20 +71,25 @@ function validate(values: FormValues, editing: boolean): FormErrors {
 }
 
 const statusIntent = (status: MemoryStatus) =>
-  status === "approved" ? "success" : status === "pending" ? "warning" : "neutral";
+  status === "approved" ? "success" : status === "pending" ? "warning" : "danger";
 
 // US-A18..A20: the architecture rules screen. Every write control is hidden
 // for a Viewer (`isAdmin`), not disabled. Rule text renders as plain text only.
 export function ArchitectureRulesScreen(): JSX.Element {
   const { isAdmin, handleSessionExpired } = useAuth();
-  const [statusFilter, setStatusFilter] = useState<MemoryStatus | "">("");
+  // Inferred rules awaiting review are the work, so Pending is the default view.
+  const [statusFilter, setStatusFilter] = useState<MemoryStatus | "">("pending");
   const [formOpen, setFormOpen] = useState(false);
   // The rule object itself, so a reload (Load more, row action) cannot unmount the open form.
   const [editing, setEditing] = useState<ArchitectureRule | null>(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const { notice, showSuccess, showError, dismiss } = useNotice();
+  const root = useRef<HTMLDivElement>(null);
+  // Which trigger ("add" or a rule id) gets focus back once the form closes.
+  const restoreFocusTo = useRef<string | null>(null);
 
   // Pages accumulate ("Load more"), so bulk actions can reach every pending rule.
   const [pageCount, setPageCount] = useState(1);
@@ -96,6 +114,24 @@ export function ArchitectureRulesScreen(): JSX.Element {
   const total = state.status === "success" ? state.data.total : 0;
   const repoName = (id: string | null) => repos.find((r) => r.id === id)?.name ?? id ?? "-";
 
+  const formShown = isAdmin && (formOpen || editing !== null);
+  useEffect(() => {
+    if (formShown || restoreFocusTo.current === null) return;
+    const key = restoreFocusTo.current;
+    // The trigger may not be rendered yet (list reloading): keep the request until it is.
+    const target = root.current?.querySelector<HTMLElement>(`[data-focus-key="${key}"]`);
+    if (target) {
+      target.focus();
+      restoreFocusTo.current = null;
+    }
+  });
+
+  function closeForm() {
+    restoreFocusTo.current = editing ? editing.id : "add";
+    setFormOpen(false);
+    setEditing(null);
+  }
+
   async function run(action: () => Promise<unknown>, success: string): Promise<boolean> {
     setBusy(true);
     try {
@@ -105,7 +141,7 @@ export function ArchitectureRulesScreen(): JSX.Element {
       return true;
     } catch (error) {
       if (isSessionExpiredError(error)) handleSessionExpired();
-      else showError(error instanceof ApiError ? error.detail : "action failed");
+      else showError(error instanceof ApiError ? error.detail : "The action failed. Try again.");
       return false;
     } finally {
       setBusy(false);
@@ -113,26 +149,38 @@ export function ArchitectureRulesScreen(): JSX.Element {
     }
   }
 
-  async function runBulk(action: "approve" | "reject", pastTense: string) {
+  async function runBulk(action: "approve" | "reject") {
+    const [verb, pastTense] = action === "approve" ? ["Approving", "approved"] : ["Rejecting", "rejected"];
     setBusy(true);
-    let failed = 0;
     const ids = Array.from(selectedIds);
-    for (const id of ids) {
+    const failed: string[] = [];
+    for (const [index, id] of ids.entries()) {
+      setProgress(`${verb} ${index + 1} of ${ids.length}…`);
       try {
         await api.setArchitectureRuleStatus(id, action);
       } catch (error) {
         if (isSessionExpiredError(error)) {
           handleSessionExpired();
+          setProgress(null);
           setBusy(false);
           return;
         }
-        failed += 1;
+        failed.push(id);
       }
     }
-    const ok = ids.length - failed;
-    if (failed === 0) showSuccess(`${ok} ${pastTense}.`);
-    else showError(`${ok} ${pastTense}, ${failed} failed.`);
-    setSelectedIds(new Set());
+    const ok = ids.length - failed.length;
+    if (failed.length === 0) {
+      showSuccess(`${ok} ${pastTense}.`);
+    } else {
+      const names = failed.map((id) => {
+        const rule = rules.find((r) => r.id === id);
+        return rule ? ruleSummary(rule) : "an unknown rule";
+      });
+      const shown = names.slice(0, 3).join("; ") + (names.length > 3 ? `; and ${names.length - 3} more` : "");
+      showError(`${ok} ${pastTense}, ${failed.length} failed: ${shown}. The failed rules stay selected so you can retry.`);
+    }
+    setSelectedIds(new Set(failed));
+    setProgress(null);
     setBusy(false);
     reload();
   }
@@ -147,41 +195,40 @@ export function ArchitectureRulesScreen(): JSX.Element {
   const pendingIds = rules.filter((r) => r.status === "pending").map((r) => r.id);
 
   return (
-    <div>
+    <div ref={root}>
       <h1>Architecture rules</h1>
       <Notice notice={notice} onDismiss={dismiss} />
 
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <label htmlFor="rule-status-filter">Status</label>
-        <select
-          className="ds-select"
-          id="rule-status-filter"
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-4">
+        <RadioGroup
+          legend="Status"
+          name="rule-status-filter"
+          inline
           value={statusFilter}
-          onChange={(event) => {
+          options={STATUS_FILTERS.map((o) => ({ value: o.value, label: o.label }))}
+          disabled={busy}
+          onChange={(value) => {
             // Same handler as the filter, so one render and one fetch (no stale pageCount).
-            setStatusFilter(event.target.value as MemoryStatus | "");
+            setStatusFilter(value as MemoryStatus | "");
             setPageCount(1);
             setSelectedIds(new Set());
           }}
-        >
-          {STATUS_FILTERS.map((o) => (
-            <option key={o.value} value={o.value}>{o.label}</option>
-          ))}
-        </select>
+        />
         {isAdmin && !formOpen && !editing && (
-          <button className="ds-button" type="button" onClick={() => { setFormOpen(true); }}>
+          <button className="ds-button" type="button" data-focus-key="add"
+            onClick={() => { restoreFocusTo.current = null; setFormOpen(true); }}>
             Add rule
           </button>
         )}
       </div>
 
-      {isAdmin && (formOpen || editing) && (
+      {formShown && (
         <RuleForm
           key={editing?.id ?? "new"}
           rule={editing}
           repos={repos}
           busy={busy}
-          onCancel={() => { setFormOpen(false); setEditing(null); }}
+          onCancel={closeForm}
           onSubmit={async (values) => {
             const body =
               values.kind === "boundary"
@@ -193,7 +240,7 @@ export function ArchitectureRulesScreen(): JSX.Element {
                   () => api.createArchitectureRule(values.repoId, { kind: values.kind, ...body }),
                   "Rule created."
                 );
-            if (ok) { setFormOpen(false); setEditing(null); }
+            if (ok) closeForm();
           }}
         />
       )}
@@ -202,12 +249,12 @@ export function ArchitectureRulesScreen(): JSX.Element {
         <div className="mb-4 flex flex-wrap items-center gap-2" role="region" aria-label="Bulk actions">
           <span>{selectedIds.size} selected</span>
           <button className="ds-button" data-intent="secondary" type="button" disabled={busy}
-            onClick={() => void runBulk("approve", "approved")}>
-            Approve selected
+            onClick={() => void runBulk("approve")}>
+            Approve {selectedIds.size} selected
           </button>
           <button className="ds-button" data-intent="secondary" type="button" disabled={busy}
-            onClick={() => void runBulk("reject", "rejected")}>
-            Reject selected
+            onClick={() => void runBulk("reject")}>
+            Reject {selectedIds.size} selected
           </button>
           <button className="ds-button" data-intent="secondary" type="button" disabled={busy}
             onClick={() => { setSelectedIds(new Set()); }}>
@@ -215,6 +262,7 @@ export function ArchitectureRulesScreen(): JSX.Element {
           </button>
         </div>
       )}
+      <p role="status" className="mb-4 empty:hidden">{progress}</p>
 
       {repoState.status === "error" && (
         <p role="alert" className="text-danger">
@@ -250,7 +298,7 @@ export function ArchitectureRulesScreen(): JSX.Element {
       {state.status === "success" &&
         (rules.length === 0 ? (
           <EmptyState
-            title="No architecture rules yet."
+            title={statusFilter === "pending" ? "No rules are waiting for review." : "No architecture rules here."}
             description={
               "A rule tells the review which imports a package must not use (boundary) or what to watch for in a repository (guidance)." +
               (isAdmin ? " Choose Add rule to create one." : "")
@@ -263,17 +311,20 @@ export function ArchitectureRulesScreen(): JSX.Element {
               <tr>
                 {isAdmin && (
                   <th scope="col">
-                    <input
-                      type="checkbox"
-                      aria-label="Select all pending rules"
-                      checked={pendingIds.length > 0 && pendingIds.every((id) => selectedIds.has(id))}
-                      disabled={pendingIds.length === 0 || busy}
-                      onChange={() =>
-                        { setSelectedIds(
-                          pendingIds.every((id) => selectedIds.has(id)) ? new Set() : new Set(pendingIds)
-                        ); }
-                      }
-                    />
+                    <label className="inline-flex min-h-11 min-w-11 items-center justify-center align-middle"
+                      title="Applies to the rows loaded on this page">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select all ${pendingIds.length} loaded pending rules`}
+                        checked={pendingIds.length > 0 && pendingIds.every((id) => selectedIds.has(id))}
+                        disabled={pendingIds.length === 0 || busy}
+                        onChange={() =>
+                          { setSelectedIds(
+                            pendingIds.every((id) => selectedIds.has(id)) ? new Set() : new Set(pendingIds)
+                          ); }
+                        }
+                      />
+                    </label>
                   </th>
                 )}
                 <th scope="col">Kind</th>
@@ -302,7 +353,7 @@ export function ArchitectureRulesScreen(): JSX.Element {
                     }); }
                   }
                   onStatus={(action, msg) => void run(() => api.setArchitectureRuleStatus(rule.id, action), msg)}
-                  onEdit={() => { setFormOpen(false); setEditing(rule); }}
+                  onEdit={() => { restoreFocusTo.current = null; setFormOpen(false); setEditing(rule); }}
                   onAskDelete={() => { setConfirmingDeleteId(rule.id); }}
                   onCancelDelete={() => { setConfirmingDeleteId(null); }}
                   onDelete={() => void run(() => api.deleteArchitectureRule(rule.id), "Rule deleted.")}
@@ -331,29 +382,46 @@ function RuleRow(props: {
 }): JSX.Element {
   const { rule, isAdmin, busy } = props;
   const pending = rule.status === "pending";
-  const btn = (label: string, onClick: () => void, extra = "") => (
-    <button className={`ds-button ${extra}`.trim()} data-intent="secondary" type="button" disabled={busy} onClick={onClick}>
+  const summary = ruleSummary(rule);
+  const [expanded, setExpanded] = useState(false);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const deleteRef = useRef<HTMLButtonElement>(null);
+  const wasConfirming = useRef(false);
+  useEffect(() => {
+    // Move focus into the confirmation; hand it back to Delete when it closes.
+    if (props.confirmingDelete) cancelRef.current?.focus();
+    else if (wasConfirming.current) deleteRef.current?.focus();
+    wasConfirming.current = props.confirmingDelete;
+  }, [props.confirmingDelete]);
+  const btn = (label: string, onClick: () => void, extra = "", ref?: React.Ref<HTMLButtonElement>, key?: string) => (
+    <button className={`ds-button ${extra}`.trim()} data-intent="secondary" type="button" disabled={busy}
+      ref={ref} data-focus-key={key} aria-label={`${label} rule: ${summary}`} onClick={onClick}>
       {label}
     </button>
   );
+  const text = rule.kind === "boundary" ? `${rule.source_pattern} must not import ${rule.target_pattern}` : (rule.guidance_text ?? "");
+  const long = text.length > LONG_TEXT;
   return (
     <tr>
       {isAdmin && (
         <td>
           {pending && (
-            <input type="checkbox" aria-label={`Select rule ${rule.id}`} checked={props.selected}
-              disabled={busy} onChange={props.onSelect} />
+            <label className="inline-flex min-h-11 min-w-11 items-center justify-center align-middle">
+              <input type="checkbox" aria-label={`Select rule: ${summary}`} checked={props.selected}
+                disabled={busy} onChange={props.onSelect} />
+            </label>
           )}
         </td>
       )}
-      <td data-label="Kind">{rule.kind}</td>
-      <td data-label="Rule">
-        {rule.kind === "boundary" ? (
-          <span>
-            {rule.source_pattern} must not import {rule.target_pattern}
-          </span>
-        ) : (
-          <span>{rule.guidance_text}</span>
+      <td data-label="Kind">{KIND_LABEL[rule.kind]}</td>
+      <td data-label="Rule" className="max-w-md min-w-48 whitespace-normal [overflow-wrap:anywhere]">
+        <span className={long && !expanded ? "line-clamp-3" : undefined}>{text}</span>
+        {long && (
+          <button type="button" className="ds-button min-h-11" data-intent="ghost" aria-expanded={expanded}
+            aria-label={`${expanded ? "Show less" : "Show more"} of rule: ${summary}`}
+            onClick={() => { setExpanded((v) => !v); }}>
+            {expanded ? "Show less" : "Show more"}
+          </button>
         )}
         {rule.source === "inferred" && (
           <div className="text-muted">
@@ -363,29 +431,36 @@ function RuleRow(props: {
       </td>
       <td data-label="Scope">{props.scope}</td>
       <td data-label="Status">
-        <span className="ds-badge" data-intent={statusIntent(rule.status)}>{rule.status}</span>
+        <span className="ds-badge" data-intent={statusIntent(rule.status)}>{STATUS_LABEL[rule.status]}</span>
       </td>
-      <td data-label="Source"><span className="ds-badge" data-intent="neutral">{rule.source}</span></td>
+      <td data-label="Source"><span className="ds-badge" data-intent="neutral">{SOURCE_LABEL[rule.source]}</span></td>
       {isAdmin && (
-        <td data-label="Actions">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {pending && btn("Approve", () => { props.onStatus("approve", "Rule approved."); })}
-            {pending && btn("Reject", () => { props.onStatus("reject", "Rule rejected."); })}
-            {rule.status === "approved" &&
-              btn("Disable", () => { props.onStatus("disable", "Rule disabled."); })}
-            {rule.status === "rejected" &&
-              btn("Enable", () => { props.onStatus("enable", "Rule enabled."); })}
-            {rule.source === "authored" && btn("Edit", props.onEdit)}
+        <td data-label="Actions" className="min-w-64">
+          <div className="flex min-h-11 flex-wrap items-center gap-1.5">
             {props.confirmingDelete ? (
-              <>
-                <span>Delete this rule?</span>
-                {btn("Confirm delete", props.onDelete, "text-danger")}
-                {btn("Cancel", props.onCancelDelete)}
-              </>
+              <div role="group" aria-label={`Confirm deleting rule: ${summary}`} className="flex flex-wrap items-center gap-1.5">
+                <span role="alert">Delete this rule?</span>
+                <button className="ds-button text-danger" data-intent="secondary" type="button" disabled={busy}
+                  aria-label={`Confirm delete rule: ${summary}`} onClick={props.onDelete}>
+                  Confirm delete
+                </button>
+                <button className="ds-button" data-intent="secondary" type="button" disabled={busy}
+                  ref={cancelRef} aria-label={`Cancel deleting rule: ${summary}`} onClick={props.onCancelDelete}>
+                  Cancel
+                </button>
+              </div>
             ) : (
-              // An inferred rule is rejected, never deleted: rejection is the "do not propose again" marker.
-              rule.source !== "inferred" &&
-              btn("Delete", props.onAskDelete, "text-danger")
+              <>
+                {pending && btn("Approve", () => { props.onStatus("approve", "Rule approved."); })}
+                {pending && btn("Reject", () => { props.onStatus("reject", "Rule rejected."); })}
+                {rule.status === "approved" &&
+                  btn("Disable", () => { props.onStatus("disable", "Rule disabled."); })}
+                {rule.status === "rejected" &&
+                  btn("Enable", () => { props.onStatus("enable", "Rule enabled."); })}
+                {rule.source === "authored" && btn("Edit", props.onEdit, "", undefined, rule.id)}
+                {/* An inferred rule is rejected, never deleted: rejection is the "do not propose again" marker. */}
+                {rule.source !== "inferred" && btn("Delete", props.onAskDelete, "text-danger", deleteRef)}
+              </>
             )}
           </div>
         </td>
@@ -410,13 +485,20 @@ function RuleForm(props: {
     guidance: rule?.guidance_text ?? "",
   });
   const [errors, setErrors] = useState<FormErrors>({});
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const refs = {
     repo: useRef<HTMLSelectElement>(null),
     source: useRef<HTMLInputElement>(null),
     target: useRef<HTMLInputElement>(null),
     guidance: useRef<HTMLTextAreaElement>(null),
   };
-  const set = (patch: Partial<FormValues>) => { setValues((v) => ({ ...v, ...patch })); };
+  useEffect(() => { headingRef.current?.focus(); }, []);
+  // Typing clears that field's error; leaving a field validates it.
+  const set = (patch: Partial<FormValues>, field?: Field) => {
+    setValues((v) => ({ ...v, ...patch }));
+    if (field) setErrors((e) => ({ ...e, [field]: undefined }));
+  };
+  const blur = (field: Field) => { setErrors((e) => ({ ...e, [field]: validate(values, rule !== null)[field] })); };
 
   function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -430,51 +512,70 @@ function RuleForm(props: {
     void props.onSubmit(values);
   }
 
-  const err = (f: Field) => errors[f] ? { "aria-invalid": true, "aria-describedby": `rule-${f}-error` } : {};
+  const describe = (f: Field, hint?: string) => {
+    const ids = [hint, errors[f] ? `rule-${f}-error` : undefined].filter(Boolean).join(" ") || undefined;
+    return { "aria-invalid": errors[f] ? true : undefined, "aria-describedby": ids };
+  };
   const errMsg = (f: Field) => errors[f] && <p id={`rule-${f}-error`} className="text-danger">{errors[f]}</p>;
+  const hintClass = "text-muted text-sm";
+  const req = <span aria-hidden="true"> *</span>;
+  const prefixProps = { autoCapitalize: "none", autoCorrect: "off", spellCheck: false, required: true } as const;
+  const title = rule ? "Edit rule" : "Add rule";
 
   return (
-    <form className="ds-card mb-4 flex flex-col gap-3 p-4" onSubmit={submit} noValidate aria-label={rule ? "Edit rule" : "Add rule"}>
-      <h2>{rule ? "Edit rule" : "Add rule"}</h2>
+    <form className="ds-card mb-4 flex flex-col gap-3 p-4" onSubmit={submit} noValidate aria-labelledby="rule-form-title">
+      <h2 id="rule-form-title" ref={headingRef} tabIndex={-1}>{title}</h2>
       {!rule && (
         <>
-          <label htmlFor="rule-repo">Repository</label>
-          <select ref={refs.repo} id="rule-repo" className="ds-select" value={values.repoId}
-            onChange={(e) => { set({ repoId: e.target.value }); }} {...err("repo")}>
+          <label htmlFor="rule-repo">Repository{req}</label>
+          <select ref={refs.repo} id="rule-repo" className="ds-select" value={values.repoId} required
+            onChange={(e) => { set({ repoId: e.target.value }, "repo"); }}
+            onBlur={() => { blur("repo"); }} {...describe("repo")}>
             <option value="">Select a repository</option>
             {props.repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
           </select>
           {errMsg("repo")}
-          <label htmlFor="rule-kind">Kind</label>
-          <select id="rule-kind" className="ds-select" value={values.kind}
-            onChange={(e) => { set({ kind: e.target.value as ArchitectureRuleKind }); }}>
-            <option value="boundary">boundary</option>
-            <option value="guidance">guidance</option>
-          </select>
+          <RadioGroup
+            legend="Kind"
+            name="rule-kind"
+            value={values.kind}
+            onChange={(kind) => { set({ kind: kind as ArchitectureRuleKind }); setErrors({}); }}
+            options={[
+              { value: "boundary", label: "Boundary", description: "Files under the source path must not import from the target path." },
+              { value: "guidance", label: "Guidance", description: "A free-text instruction the reviewer applies." },
+            ]}
+          />
         </>
       )}
       {values.kind === "boundary" ? (
         <>
-          <label htmlFor="rule-source">Source prefix</label>
-          <input ref={refs.source} id="rule-source" className="ds-input" value={values.source}
-            onChange={(e) => { set({ source: e.target.value }); }} {...err("source")} />
+          <label htmlFor="rule-source">Source prefix{req}</label>
+          <p id="rule-source-hint" className={hintClass}>Files under this path must not import from the target path, e.g. apps/web</p>
+          <input ref={refs.source} id="rule-source" className="ds-input" value={values.source} {...prefixProps}
+            onChange={(e) => { set({ source: e.target.value }, "source"); }}
+            onBlur={() => { blur("source"); }} {...describe("source", "rule-source-hint")} />
           {errMsg("source")}
-          <label htmlFor="rule-target">Target prefix</label>
-          <input ref={refs.target} id="rule-target" className="ds-input" value={values.target}
-            onChange={(e) => { set({ target: e.target.value }); }} {...err("target")} />
+          <label htmlFor="rule-target">Target prefix{req}</label>
+          <p id="rule-target-hint" className={hintClass}>The path the source files must not import from, e.g. apps/db</p>
+          <input ref={refs.target} id="rule-target" className="ds-input" value={values.target} {...prefixProps}
+            onChange={(e) => { set({ target: e.target.value }, "target"); }}
+            onBlur={() => { blur("target"); }} {...describe("target", "rule-target-hint")} />
           {errMsg("target")}
         </>
       ) : (
         <>
-          <label htmlFor="rule-guidance">Guidance text</label>
-          <textarea ref={refs.guidance} id="rule-guidance" className="ds-input" rows={4} value={values.guidance}
-            onChange={(e) => { set({ guidance: e.target.value }); }} {...err("guidance")} />
+          <label htmlFor="rule-guidance">Guidance text{req}</label>
+          <textarea ref={refs.guidance} id="rule-guidance" className="ds-input" rows={4} value={values.guidance} required
+            onChange={(e) => { set({ guidance: e.target.value }, "guidance"); }}
+            onBlur={() => { blur("guidance"); }} {...describe("guidance")} />
           <p aria-live="polite">{values.guidance.length} / {MAX_GUIDANCE_LENGTH} characters</p>
           {errMsg("guidance")}
         </>
       )}
       <div className="flex gap-2">
-        <button className="ds-button" type="submit" disabled={props.busy}>Save</button>
+        <button className="ds-button" type="submit" disabled={props.busy}>
+          {props.busy ? "Saving..." : rule ? "Save changes" : "Create rule"}
+        </button>
         <button className="ds-button" data-intent="secondary" type="button" onClick={props.onCancel}>Cancel</button>
       </div>
     </form>

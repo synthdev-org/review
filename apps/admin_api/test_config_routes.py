@@ -464,6 +464,88 @@ def test_config_write_is_recorded_in_the_audit_log(
     asyncio.run(_assert_logged())
 
 
+# --- DELETE /api/v1/config/{scope}/{key}: remove an override -----------------
+
+_DEL_KEY = "memory_suppression_enabled"
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_the_override_so_the_value_is_inherited_and_audits_it(
+    migrated_engine: AsyncEngine,
+    session_factory: async_sessionmaker[Any],
+    org_repo_team: tuple[uuid.UUID, uuid.UUID, uuid.UUID],
+) -> None:
+    org_id = org_repo_team[0]
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        csrf = _login_and_csrf(client)
+        headers = {CSRF_HEADER_NAME: csrf}
+        client.put(
+            f"/api/v1/config/platform/{_DEL_KEY}",
+            json={"value": {"enabled": True}},
+            headers=headers,
+        )
+        client.put(
+            f"/api/v1/config/org:{org_id}/{_DEL_KEY}",
+            json={"value": {"enabled": False}},
+            headers=headers,
+        )
+
+        deleted = client.delete(f"/api/v1/config/org:{org_id}/{_DEL_KEY}", headers=headers)
+        again = client.delete(f"/api/v1/config/org:{org_id}/{_DEL_KEY}", headers=headers)
+        tree = client.get("/api/v1/config").json()
+
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+    assert again.status_code == 404
+    # Platform override is untouched; the org scope no longer sets its own value.
+    assert tree["platform_settings"] == {_DEL_KEY: {"enabled": True}}
+    assert tree["orgs"][0]["settings"] == {}
+
+    async with session_factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(AdminAuditLogRow).where(
+                        AdminAuditLogRow.action == "config_setting_deleted"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [r.resource_id for r in rows] == [f"org:{org_id}:{_DEL_KEY}"]
+
+
+def test_delete_mirrors_put_validation_for_scope_and_key(migrated_engine: AsyncEngine) -> None:
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        headers = {CSRF_HEADER_NAME: _login_and_csrf(client)}
+        bad_scope = client.delete(f"/api/v1/config/nope/{_DEL_KEY}", headers=headers)
+        bad_key = client.delete("/api/v1/config/platform/not_a_real_setting_key", headers=headers)
+        not_set = client.delete(f"/api/v1/config/platform/{_DEL_KEY}", headers=headers)
+
+    assert bad_scope.status_code == 400
+    assert bad_key.status_code == 422
+    assert not_set.status_code == 404
+
+
+def test_delete_requires_csrf_and_admin_role(
+    migrated_engine: AsyncEngine, session_factory: async_sessionmaker[Any]
+) -> None:
+    asyncio.run(_seed_viewer(session_factory))
+    with TestClient(create_app(_settings(dsn=_dsn(migrated_engine)))) as client:
+        client.post(
+            "/api/v1/auth/login", json={"username": _VIEWER_USERNAME, "password": _VIEWER_PASSWORD}
+        )
+        viewer_csrf = client.cookies[CSRF_COOKIE_NAME]
+        no_csrf = client.delete(f"/api/v1/config/platform/{_DEL_KEY}")
+        viewer = client.delete(
+            f"/api/v1/config/platform/{_DEL_KEY}", headers={CSRF_HEADER_NAME: viewer_csrf}
+        )
+
+    assert no_csrf.status_code == 403
+    assert viewer.status_code == 403
+
+
 # --- The product_knowledge_provider key — US-PK8, US-PK9, Amendments A2/A4 ------------
 
 _PK_KEY = "product_knowledge_provider"

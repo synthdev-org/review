@@ -23,7 +23,7 @@ from adapter.storage.iam import (
     PostgresUserRepository,
 )
 from adapter.storage.models import AdminUserRow, OidcConfigRow
-from iam.auth import UsernameAlreadyExistsError
+from iam.auth import LastActiveAdminError, UsernameAlreadyExistsError
 from iam.sso import IdentityConflictError, InvitationNotUsableError
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -357,6 +357,7 @@ async def test_register_invited_rechecks_that_the_sender_is_still_an_active_admi
         expires_at=_NOW + timedelta(days=7),
     )
     assert await repo.find_usable(email="late@example.com", now=_NOW) is not None
+    await _admin(factory, "other-admin")  # deactivating the last active admin is refused
     await PostgresUserRepository(factory).deactivate(user_id=sender)  # races the callback
     with pytest.raises(InvitationNotUsableError):
         await PostgresSsoRegistrationStore(factory).register_invited(
@@ -386,3 +387,41 @@ async def test_config_clear_secret_removes_only_when_asked(
         **common,  # type: ignore[arg-type]
     )
     assert cleared.client_secret_ciphertext is None
+
+
+async def test_the_last_active_admin_cannot_be_demoted_or_deactivated(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    users = PostgresUserRepository(factory)
+    only = await _admin(factory, "only-admin")
+    with pytest.raises(LastActiveAdminError):
+        await users.set_role(user_id=only, role="viewer")
+    with pytest.raises(LastActiveAdminError):
+        await users.deactivate(user_id=only)
+
+    second = await _admin(factory, "second-admin")
+    demoted = await users.set_role(user_id=second, role="viewer")
+    assert demoted is not None and demoted.role == "viewer"
+    # `second` is now a viewer, so `only` is last again; reactivating is always allowed.
+    with pytest.raises(LastActiveAdminError):
+        await users.deactivate(user_id=only)
+    viewer_off = await users.deactivate(user_id=second)
+    assert viewer_off is not None and not viewer_off.is_active
+    back = await users.reactivate(user_id=second)
+    assert back is not None and back.is_active
+
+
+async def test_concurrent_demotions_cannot_remove_every_admin(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    users = PostgresUserRepository(factory)
+    a = await _admin(factory, "race-a")
+    b = await _admin(factory, "race-b")
+    results = await asyncio.gather(
+        users.set_role(user_id=a, role="viewer"),
+        users.set_role(user_id=b, role="viewer"),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(r, LastActiveAdminError) for r in results) >= 1
+    active_admins = [u for u in await users.list_all() if u.role == "admin" and u.is_active]
+    assert len(active_admins) >= 1

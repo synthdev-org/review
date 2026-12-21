@@ -582,3 +582,11 @@ class SettingRepository(Protocol):
         value: dict[str, object],
     ) -> SettingRow:
         raise NotImplementedError
+
+    async def delete(
+        self, *, org_id: str | None, repo_id: str | None, team_id: str | None, key: str
+    ) -> SettingRow | None:
+        """Remove the override at exactly this scope so the value is inherited
+        again. Returns the removed row, or ``None`` if the key was not set there.
+        """
+        raise NotImplementedError

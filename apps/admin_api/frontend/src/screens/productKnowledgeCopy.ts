@@ -61,3 +61,16 @@ export const PIN_HELP_COPY =
 
 export const SAVE_CHECK_COPY =
   "Saving checks the tool name only. The tool's description and hints are checked again on Test connection and on every review.";
+
+export const PURPOSE_COPY = "Optional: gives reviewers context from tickets and docs.";
+
+export const NO_CONTRACT_NEXT_COPY =
+  "This server does not speak the review contract. Choose its search tool below, then save.";
+
+export const NO_CONTRACT_NEXT_NO_LIST_COPY =
+  "This server does not speak the review contract. Type its search tool under Advanced: tool mapping, then save.";
+
+export const TESTED_UNSAVED_COPY = "Tested the values on screen. Not saved yet.";
+
+export const NO_CREDENTIALS_COPY =
+  "No credentials are set up. An operator adds them to the review deployment's secret settings (REVIEW_WORKER_PRODUCT_KNOWLEDGE_CREDENTIALS, or productKnowledge.credentials in the Helm chart). Each one is tied to the hosts it may be sent to. Leave this on None if the server needs no sign-in.";

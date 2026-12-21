@@ -1,5 +1,5 @@
 """apps.admin_api.config_routes — ``GET /api/v1/config``,
-``PUT /api/v1/config/{scope}/{key}`` (US-A12, US-A13).
+``PUT``/``DELETE /api/v1/config/{scope}/{key}`` (US-A12, US-A13).
 
 ``create_config_router(...)`` follows ``apps/admin_api/memory_routes.py``'s
 exact factory-router shape (constructor injection, no module-level state),
@@ -166,18 +166,7 @@ async def _write_setting(
     key: str,
     value: dict[str, object],
 ) -> SettingRow:
-    try:
-        org_id, repo_id, team_id = parse_scope_descriptor(scope)
-    except ScopeDescriptorError as exc:
-        raise HTTPException(status_code=400, detail=exc.detail) from exc
-
-    if key in PLATFORM_OR_ORG_SCOPE_ONLY_KEYS and (repo_id is not None or team_id is not None):
-        _record_write(key, "validation_rejected")
-        raise HTTPException(status_code=422, detail="platform_or_org_scope_only")
-    # The classifier's own write hook answers a team write with the more specific org_scope_only.
-    if key in TEAM_SCOPE_UNSUPPORTED_KEYS - {CLASSIFIER_PROVIDER_KEY} and team_id is not None:
-        _record_write(key, "validation_rejected")
-        raise HTTPException(status_code=422, detail="team_scope_not_supported")
+    org_id, repo_id, team_id = _check_scope_for_key(scope, key)
 
     metadata: dict[str, object] = {"scope": scope, "key": key}
     try:
@@ -208,6 +197,60 @@ async def _write_setting(
         extra={"scope": scope, "key": key, "actor": authenticated.user.username},
     )
     return row
+
+
+def _check_scope_for_key(scope: str, key: str) -> tuple[str | None, str | None, str | None]:
+    """Shared scope parsing and scope-validity checks for PUT and DELETE."""
+    try:
+        org_id, repo_id, team_id = parse_scope_descriptor(scope)
+    except ScopeDescriptorError as exc:
+        raise HTTPException(status_code=400, detail=exc.detail) from exc
+    if key in PLATFORM_OR_ORG_SCOPE_ONLY_KEYS and (repo_id is not None or team_id is not None):
+        _record_write(key, "validation_rejected")
+        raise HTTPException(status_code=422, detail="platform_or_org_scope_only")
+    if key in TEAM_SCOPE_UNSUPPORTED_KEYS - {CLASSIFIER_PROVIDER_KEY} and team_id is not None:
+        _record_write(key, "validation_rejected")
+        raise HTTPException(status_code=422, detail="team_scope_not_supported")
+    return org_id, repo_id, team_id
+
+
+async def _delete_setting(
+    repository: SettingRepository,
+    audit_log_repository: PostgresAuditLogRepository,
+    authenticated: AuthenticatedSession,
+    scope: str,
+    key: str,
+) -> None:
+    org_id, repo_id, team_id = _check_scope_for_key(scope, key)
+    if key not in SETTING_KEY_REGISTRY:
+        _record_write(key, "validation_rejected")
+        raise HTTPException(status_code=422, detail=f"unknown setting key {key!r}")
+    try:
+        removed = await repository.delete(org_id=org_id, repo_id=repo_id, team_id=team_id, key=key)
+    except SettingStoreError as exc:
+        _record_write(key, "store_error")
+        raise HTTPException(status_code=400, detail=exc.detail) from exc
+    if removed is None:
+        _record_write(key, "not_found")
+        raise HTTPException(status_code=404, detail="setting_not_set_at_scope")
+    _record_write(key, "deleted")
+
+    metadata: dict[str, object] = {"scope": scope, "key": key}
+    audit_view = _AUDIT_VIEWS.get(key)
+    if audit_view is not None:
+        metadata["old"] = audit_view(removed.value)
+        metadata["new"] = None
+    await audit_log_repository.record(
+        actor_user_id=authenticated.user.id,
+        action="config_setting_deleted",
+        resource_type="org_repo_team_setting",
+        resource_id=f"{scope}:{key}",
+        metadata=metadata,
+    )
+    logger.info(
+        "config setting deleted",
+        extra={"scope": scope, "key": key, "actor": authenticated.user.username},
+    )
 
 
 # Build the always-registered org/repo/team configuration router.
@@ -260,5 +303,17 @@ def create_config_router(
             key,
             payload.value,
         )
+
+    @router.delete("/{scope}/{key}", status_code=204)
+    async def delete_config(
+        scope: str,
+        key: str,
+        authenticated: AuthenticatedSession = Depends(require_admin_role),
+    ) -> None:
+        """Remove ``key``'s override at exactly ``scope`` so the value is
+        inherited again: 204 on removal, 404 if it was not set there; the 400
+        and 422 cases match ``PUT``.
+        """
+        await _delete_setting(repository, audit_log_repository, authenticated, scope, key)
 
     return router

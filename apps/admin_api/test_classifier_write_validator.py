@@ -162,6 +162,9 @@ class _Repo:
         self.rows.append(row)
         return row
 
+    async def delete(self, **_: object) -> SettingRow | None:
+        return None
+
 
 class _Audit:
     async def record(self, **_: Any) -> None:

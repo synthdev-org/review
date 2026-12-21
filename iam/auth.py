@@ -46,6 +46,12 @@ def is_admin(user: User) -> bool:
     return user.role == "admin"
 
 
+class LastActiveAdminError(Exception):
+    """Raised when a deactivation or role change would leave no active admin.
+    ``apps/admin_api/user_routes.py`` translates it into an HTTP 409.
+    """
+
+
 class UsernameAlreadyExistsError(Exception):
     """Raised by ``UserRepository.create`` when ``username`` already exists
     — a distinct, business-level outcome, never conflated with a generic
@@ -177,9 +183,22 @@ class UserRepository(Protocol):
         ``ON DELETE CASCADE``) keeps resolving to their
         username afterward (US-A4's second Given/When/Then). Returns the
         updated ``User``, or ``None`` if no such user exists (translated to
-        an HTTP 404 by the route) — never raises for the not-found case,
+        an HTTP 404 by the route) — never raises for the not-found case
+        (it raises ``LastActiveAdminError`` if this is the last active admin),
         the same "caller decides what missing means" contract
         ``get_by_username`` above establishes.
+        """
+        ...
+
+    async def set_role(self, *, user_id: str, role: Role) -> User | None:
+        """Sets the role; ``None`` if no such user. Raises ``LastActiveAdminError``
+        if it would demote the last active admin.
+        """
+        ...
+
+    async def reactivate(self, *, user_id: str) -> User | None:
+        """Flips ``is_active`` back to ``True`` (a no-op if already active);
+        ``None`` if no such user. Sessions are not restored: deactivation revoked them.
         """
         ...
 

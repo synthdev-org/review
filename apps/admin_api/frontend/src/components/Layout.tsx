@@ -1,6 +1,7 @@
 import type { JSX } from "react";
 import type { ReactNode } from "react";
-import { NavLink } from "react-router-dom";
+import { useEffect, useRef } from "react";
+import { Link, NavLink, useLocation } from "react-router-dom";
 
 import { useAuth } from "../auth/AuthContext";
 
@@ -16,6 +17,18 @@ const navLink =
 // every other screen here where Viewers retain read access.
 export function Layout({ children }: { children: ReactNode }): JSX.Element {
   const { username, role, isAdmin, logout } = useAuth();
+  const { pathname } = useLocation();
+  const main = useRef<HTMLElement>(null);
+  const firstRender = useRef(true);
+  // A route change replaces the content without a page load: move focus to
+  // the new content so keyboard and screen-reader users are not left on the nav.
+  useEffect(() => {
+    if (firstRender.current) {
+      firstRender.current = false;
+      return;
+    }
+    main.current?.focus();
+  }, [pathname]);
   const groups = [
     { id: "nav-review", label: "Review", links: [["/dashboard", "Dashboard"], ["/memory", "Memory review"], ["/architecture-rules", "Architecture rules"]] },
     { id: "nav-config", label: "Configuration", links: [["/config/platform", "Platform settings"], ["/config/organizations", "Organizations"], ["/model-routing", "Model routing"]] },
@@ -28,7 +41,7 @@ export function Layout({ children }: { children: ReactNode }): JSX.Element {
         Skip to main content
       </a>
       <header className="sticky top-0 flex h-screen w-56 shrink-0 flex-col self-start overflow-y-auto narrow:static narrow:h-auto gap-6 border-r border-border bg-surface px-4 py-6 narrow:w-auto narrow:border-r-0 narrow:border-b narrow:gap-3 narrow:py-3">
-        <span className="px-0.5 text-lg font-semibold">Review</span>
+        <Link to="/dashboard" className="px-0.5 text-lg font-semibold text-foreground no-underline">Review</Link>
         <nav aria-label="Primary" className="flex flex-col gap-4 narrow:flex-row narrow:flex-wrap narrow:gap-x-6">
           {groups.map((group) => (
             <div key={group.label}>
@@ -49,12 +62,12 @@ export function Layout({ children }: { children: ReactNode }): JSX.Element {
           <span className="px-0.5">
             {username} <span className="ds-badge" data-intent="neutral">{role}</span>
           </span>
-          <button className="ds-button px-0.5" data-intent="ghost" type="button" onClick={() => void logout()}>
+          <button className="ds-button" data-intent="ghost" type="button" onClick={() => void logout()}>
             Log out
           </button>
         </div>
       </header>
-      <main id="main-content" className="min-w-0">{children}</main>
+      <main id="main-content" ref={main} tabIndex={-1} className="min-w-0 focus:outline-none">{children}</main>
     </div>
   );
 }

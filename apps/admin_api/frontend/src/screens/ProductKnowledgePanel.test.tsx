@@ -439,4 +439,101 @@ describe("ProductKnowledgePanel tool mapping", () => {
       expect(await axe(document.body, { rules: { region: { enabled: false } } })).toHaveNoViolations();
     });
   });
+
+  describe("first-time setup flow", () => {
+    it("starts a new provider enabled, with the switch next to Save, and keeps a saved off value", async () => {
+      renderPanel(null);
+      const use = screen.getByRole("checkbox", { name: "Use this provider in reviews" });
+      expect(use).toBeChecked();
+      expect(screen.getByRole("button", { name: "Save provider" }).closest("form")).toContainElement(use);
+      cleanup();
+      renderPanel({ ...base, enabled: false });
+      expect(screen.getByRole("checkbox", { name: "Use this provider in reviews" })).not.toBeChecked();
+    });
+
+    it("saves an enabled new provider and shows the unsaved cue while editing", async () => {
+      renderPanel(null);
+      expect(screen.queryByText("Unsaved changes")).toBeNull();
+      fireEvent.change(field("Display name"), { target: { value: "Wiki" } });
+      fireEvent.change(field("Endpoint URL"), { target: { value: "https://wiki.example.com/mcp" } });
+      expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
+      await waitFor(() => expect(setConfig).toHaveBeenCalled());
+      expect(setConfig.mock.calls[0][2]).toMatchObject({ enabled: true });
+    });
+
+    it("tests unsaved values, keeps the button label, and says they are not saved", async () => {
+      testConnection.mockResolvedValue({ status: "ok", message: "Connected" });
+      renderPanel(null);
+      fireEvent.change(field("Endpoint URL"), { target: { value: "https://wiki.example.com/mcp" } });
+      const button = screen.getByRole("button", { name: "Test connection" });
+      expect(button).toBeEnabled();
+      fireEvent.click(button);
+      expect(await screen.findByText("Tested the values on screen. Not saved yet.")).toBeInTheDocument();
+      expect(testConnection.mock.calls[0][0]).toBe("https://wiki.example.com/mcp");
+      expect(setConfig).not.toHaveBeenCalled();
+    });
+
+    it("keeps a successful test visible although the pin is pre-filled", async () => {
+      testConnection.mockResolvedValue({ status: "ok", message: "Connected", mapped_tool_sha256: "cd".repeat(32) });
+      renderPanel({ ...base, tool_mapping: { search_tool: "kb_search", query_arg: "q", top_k_arg: null } });
+      fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+      expect(await screen.findByText(/Connected/)).toBeInTheDocument();
+    });
+
+    it("is a real form: a missing required field blocks the save and is announced on the field", async () => {
+      renderPanel(null);
+      fireEvent.click(screen.getByRole("button", { name: "Save provider" }));
+      expect(await screen.findByText("Display name is required.")).toBeInTheDocument();
+      expect(field("Display name")).toHaveAttribute("aria-invalid", "true");
+      expect(field("Display name")).toHaveFocus();
+      expect(setConfig).not.toHaveBeenCalled();
+      fireEvent.change(field("Display name"), { target: { value: "W" } });
+      expect(field("Display name")).toHaveAttribute("aria-invalid", "false");
+    });
+
+    it("validates the web address on blur", () => {
+      renderPanel(null);
+      fireEvent.change(field("Endpoint URL"), { target: { value: "not a url" } });
+      fireEvent.blur(field("Endpoint URL"));
+      expect(screen.getByText(/Enter a full web address/)).toBeInTheDocument();
+    });
+
+    it("groups the fields and renders no empty status paragraph", () => {
+      renderPanel(null);
+      for (const name of ["Connection", "When to use it"]) expect(screen.getByRole("group", { name })).toBeInTheDocument();
+      expect(screen.getByText("Optional: gives reviewers context from tickets and docs.")).toBeInTheDocument();
+      expect(document.querySelectorAll("[role=status]:empty:not(.pk-test-result)").length).toBe(0);
+    });
+
+    it("explains the next step after no_contract and keeps the suggestion secondary", async () => {
+      testConnection.mockResolvedValue({
+        status: "no_contract",
+        message: "No contract",
+        discovery: { status: "ok", tools: [{ name: "kb_search", description: null, params: [], params_truncated: false, write_risk: false, score: 9, reasons: [], selectable: true, query_arg: "q", top_k_arg: null }], total_tools: 1, truncated: false, suggestion: { search_tool: "kb_search", query_arg: "q", top_k_arg: null, confidence: "high" } },
+      });
+      renderPanel();
+      fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+      expect(await screen.findByText(/Choose its search tool below, then save/)).toBeInTheDocument();
+      const suggest = screen.getByRole("button", { name: /Use suggestion/ });
+      expect(suggest).toHaveAttribute("data-intent", "secondary");
+      fireEvent.click(suggest);
+      expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+      expect(screen.getByText("Best match")).toBeInTheDocument();
+    });
+
+    it("says how credentials are provisioned when none exist, without backticks", () => {
+      renderPanel(null);
+      expect(screen.getByText(/REVIEW_WORKER_PRODUCT_KNOWLEDGE_CREDENTIALS/)).toBeInTheDocument();
+    });
+
+    it("sets identifier hints on the URL and tool fields", () => {
+      renderPanel();
+      for (const el of [field("Endpoint URL"), field("Search tool name")]) {
+        expect(el).toHaveAttribute("autocapitalize", "none");
+        expect(el).toHaveAttribute("autocorrect", "off");
+        expect(el).toHaveAttribute("spellcheck", "false");
+      }
+    });
+  });
 });

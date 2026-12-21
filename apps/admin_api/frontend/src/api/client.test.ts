@@ -21,3 +21,16 @@ describe("apiRequest path guard", () => {
     expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/users/a%2Fb/deactivate");
   });
 });
+
+describe("apiRequest Retry-After", () => {
+  it("surfaces a 429's Retry-After seconds on the ApiError", async () => {
+    const response = new Response(JSON.stringify({ detail: "too many" }), { status: 429, headers: { "Retry-After": "42" } });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    await expect(apiRequest("/auth/login")).rejects.toMatchObject({ status: 429, retryAfterSeconds: 42 });
+  });
+
+  it("leaves it unset without a usable header", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 429 })));
+    await expect(apiRequest("/auth/login")).rejects.toMatchObject({ status: 429, retryAfterSeconds: undefined });
+  });
+});

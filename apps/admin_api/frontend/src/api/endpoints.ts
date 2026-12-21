@@ -71,6 +71,17 @@ export function deactivateUser(userId: string): Promise<AdminUser> {
   });
 }
 
+export function setUserRole(userId: string, role: Role): Promise<AdminUser> {
+  return apiRequest<AdminUser>(`/users/${encodeURIComponent(userId)}/role`, {
+    method: "PATCH",
+    body: { role },
+  });
+}
+
+export function reactivateUser(userId: string): Promise<AdminUser> {
+  return apiRequest<AdminUser>(`/users/${encodeURIComponent(userId)}/reactivate`, { method: "POST" });
+}
+
 export function setUserEmail(userId: string, email: string | null): Promise<AdminUser> {
   return apiRequest<AdminUser>(`/users/${encodeURIComponent(userId)}/email`, {
     method: "PATCH",
@@ -214,6 +225,12 @@ export function deleteArchitectureRule(ruleId: string): Promise<{ deleted: boole
 
 export function getConfig(): Promise<ConfigTree> {
   return apiRequest<ConfigTree>("/config");
+}
+
+export function deleteConfig(scope: string, key: string): Promise<void> {
+  return apiRequest<void>(`/config/${encodeURIComponent(scope)}/${encodeURIComponent(key)}`, {
+    method: "DELETE",
+  });
 }
 
 export function setConfig(

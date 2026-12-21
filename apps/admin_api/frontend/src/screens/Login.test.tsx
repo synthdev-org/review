@@ -33,10 +33,24 @@ describe("LoginScreen", () => {
     vi.mocked(endpoints.getOidcConfig).mockResolvedValue({ enabled: false });
   });
 
-  it("tells a first-time user where the bootstrap credentials are", () => {
+  it("keeps the bootstrap hint collapsed under 'First sign-in?'", () => {
     mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
     renderLogin();
-    expect(screen.getByText(/bootstrap username and password/i)).toBeInTheDocument();
+    const details = screen.getByText("First sign-in?").closest("details")!;
+    expect(details).not.toHaveAttribute("open");
+    expect(details).toHaveTextContent(/bootstrap username and password/i);
+  });
+
+  it("lets the user show the password and separates SSO with an or divider", async () => {
+    mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
+    vi.mocked(endpoints.getOidcConfig).mockResolvedValue({ enabled: true });
+    renderLogin();
+    const password = screen.getByLabelText(/^password$/i);
+    expect(password).toHaveAttribute("type", "password");
+    fireEvent.click(screen.getByRole("button", { name: "Show password" }));
+    expect(password).toHaveAttribute("type", "text");
+    await screen.findByRole("link", { name: /sign in with sso/i });
+    expect(screen.getByText("or")).toBeInTheDocument();
   });
 
   it("shows the SSO link only when the server reports OIDC enabled", async () => {
@@ -83,7 +97,7 @@ describe("LoginScreen", () => {
     renderLogin();
 
     fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
-    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "hunter2hunter2" } });
+    fireEvent.change(screen.getByLabelText(/^password$/i), { target: { value: "hunter2hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
 
     expect(await screen.findByRole("button", { name: /signing in/i })).toHaveAttribute("aria-disabled", "true");
@@ -96,19 +110,27 @@ describe("LoginScreen", () => {
       login: vi.fn().mockRejectedValue(new ApiError(401, "invalid username or password")),
     });
     renderLogin();
-    const password = screen.getByLabelText(/password/i);
+    const password = screen.getByLabelText(/^password$/i);
     fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
     fireEvent.change(password, { target: { value: "wrong-password" } });
-    password.focus();
     fireEvent.submit(password.closest("form")!);
-    const alert = await screen.findByRole("alert");
-    await waitFor(() => expect(alert).toHaveFocus());
+    await screen.findByRole("alert");
+    await waitFor(() => expect(password).toHaveFocus());
+    expect(password).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByLabelText(/username/i)).toHaveAttribute("aria-invalid", "true");
+    expect(password).toHaveAttribute("aria-describedby", "password-error");
+    expect(screen.getByLabelText(/username/i)).toHaveAttribute("aria-describedby", "password-error");
+    fireEvent.change(password, { target: { value: "x" } });
+    expect(password).not.toHaveAttribute("aria-invalid");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("explains an expired session", () => {
     mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn(), sessionExpired: true });
     renderLogin();
-    expect(screen.getByText(/your session expired/i)).toBeInTheDocument();
+    const note = screen.getByText(/your session expired/i);
+    expect(note).toHaveAttribute("role", "status");
+    expect(note).not.toHaveClass("text-danger");
   });
 
   it("shows a distinct error state on invalid credentials, with no username-existence detail", async () => {
@@ -119,10 +141,10 @@ describe("LoginScreen", () => {
     renderLogin();
 
     fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
-    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "wrong-password" } });
+    fireEvent.change(screen.getByLabelText(/^password$/i), { target: { value: "wrong-password" } });
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("invalid username or password");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not sign in. Check your username and password, or ask an admin.");
   });
 
   it("shows a distinct rate-limit message on 429", async () => {
@@ -133,10 +155,25 @@ describe("LoginScreen", () => {
     renderLogin();
 
     fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
-    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "hunter2hunter2" } });
+    fireEvent.change(screen.getByLabelText(/^password$/i), { target: { value: "hunter2hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/too many login attempts/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/too many sign-in attempts.*15 minutes/i);
+  });
+
+  it("counts down a Retry-After wait and blocks submitting meanwhile", async () => {
+    const login = vi.fn().mockRejectedValue(new ApiError(429, "too many login attempts", 2));
+    mockUseAuth.mockReturnValue({ status: "unauthenticated", login });
+    renderLogin();
+    fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "alice" } });
+    fireEvent.change(screen.getByLabelText(/^password$/i), { target: { value: "hunter2hunter2" } });
+    fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Try again in 2 seconds.");
+    const button = screen.getByRole("button", { name: "Try again in 2s" });
+    fireEvent.click(button);
+    expect(login).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole("button", { name: "Try again in 1s" }, { timeout: 2000 })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Sign in" }, { timeout: 3000 })).toBeInTheDocument();
   });
 
   it("redirects once the session becomes authenticated (success)", async () => {

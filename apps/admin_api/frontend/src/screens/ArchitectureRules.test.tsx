@@ -55,21 +55,21 @@ describe("ArchitectureRulesScreen", () => {
     render(<ArchitectureRulesScreen />);
     expect(await screen.findByText(/app\/domain must not import app\/infra/)).toBeInTheDocument();
     expect(await screen.findByText("Acme / api")).toBeInTheDocument();
-    expect(screen.getByText("approved")).toBeInTheDocument();
-    expect(screen.getByText("authored")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "rejected" } });
+    expect(within(screen.getByRole("table")).getByText("Approved")).toBeInTheDocument();
+    expect(within(screen.getByRole("table")).getByText("Authored")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "Rejected" }));
     await waitFor(() => expect(listArchitectureRules).toHaveBeenLastCalledWith({ status: "rejected", limit: 200 }));
   });
 
   it("US-A18: empty state offers Add rule to an Admin only", async () => {
     listArchitectureRules.mockResolvedValue({ rules: [], total: 0 });
     const { unmount } = render(<ArchitectureRulesScreen />);
-    expect(await screen.findByText(/no architecture rules yet/i)).toBeInTheDocument();
+    expect(await screen.findByText(/no rules are waiting for review/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /add rule/i })).toBeInTheDocument();
     unmount();
     mockIsAdmin = false;
     render(<ArchitectureRulesScreen />);
-    expect(await screen.findByText(/no architecture rules yet/i)).toBeInTheDocument();
+    expect(await screen.findByText(/no rules are waiting for review/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /add rule/i })).not.toBeInTheDocument();
   });
 
@@ -104,9 +104,9 @@ describe("ArchitectureRulesScreen", () => {
     render(<ArchitectureRulesScreen />);
     fireEvent.click(await screen.findByRole("button", { name: /load more/i }));
     await waitFor(() =>
-      expect(listArchitectureRules).toHaveBeenLastCalledWith({ status: undefined, limit: 200, offset: 200 })
+      expect(listArchitectureRules).toHaveBeenLastCalledWith({ status: "pending", limit: 200, offset: 200 })
     );
-    expect(await screen.findByRole("button", { name: /^approve$/i })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /^approve rule:/i })).toBeInTheDocument();
   });
 
   it("US-A20: Load all pending fetches every pending page so select-all reaches every pending rule", async () => {
@@ -122,26 +122,27 @@ describe("ArchitectureRulesScreen", () => {
         : { rules: [base], total: 900 }
     );
     render(<ArchitectureRulesScreen />);
+    fireEvent.click(await screen.findByRole("radio", { name: "All" }));
     fireEvent.click(await screen.findByRole("button", { name: /load all pending/i }));
     await waitFor(() =>
       expect(listArchitectureRules).toHaveBeenCalledWith({ status: "pending", limit: 200, offset: 400 })
     );
     expect(listArchitectureRules).not.toHaveBeenCalledWith({ status: "pending", limit: 200, offset: 600 });
-    expect(await screen.findByLabelText("Status")).toHaveValue("pending");
-    fireEvent.click(await screen.findByRole("checkbox", { name: /select all pending/i }));
+    expect(await screen.findByRole("radio", { name: "Pending" })).toBeChecked();
+    fireEvent.click(await screen.findByRole("checkbox", { name: /^select all \d+ loaded pending rules/i }));
     expect(await screen.findByText("450 selected")).toBeInTheDocument();
   });
 
   it("US-A19: an open Edit form keeps its input when Load more reloads the list", async () => {
     listArchitectureRules.mockResolvedValue({ rules: [base], total: 201 });
     render(<ArchitectureRulesScreen />);
-    fireEvent.click(await screen.findByRole("button", { name: /^edit$/i }));
-    fireEvent.change(await screen.findByLabelText("Target prefix"), { target: { value: "typed/draft" } });
+    fireEvent.click(await screen.findByRole("button", { name: /^edit rule:/i }));
+    fireEvent.change(await screen.findByLabelText(/^Target prefix/), { target: { value: "typed/draft" } });
     fireEvent.click(screen.getByRole("button", { name: /load more/i }));
     await waitFor(() =>
-      expect(listArchitectureRules).toHaveBeenLastCalledWith({ status: undefined, limit: 200, offset: 200 })
+      expect(listArchitectureRules).toHaveBeenLastCalledWith({ status: "pending", limit: 200, offset: 200 })
     );
-    expect(await screen.findByLabelText("Target prefix")).toHaveValue("typed/draft");
+    expect(await screen.findByLabelText(/^Target prefix/)).toHaveValue("typed/draft");
   });
 
   it("US-A20: changing the filter after Load more fetches the new filter once, from page one", async () => {
@@ -151,7 +152,10 @@ describe("ArchitectureRulesScreen", () => {
     await waitFor(() => expect(listArchitectureRules).toHaveBeenCalledTimes(3));
     await screen.findByRole("button", { name: /load more/i });
     listArchitectureRules.mockClear();
-    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "pending" } });
+    fireEvent.click(screen.getByRole("radio", { name: "All" }));
+    await screen.findByRole("button", { name: /load more/i });
+    listArchitectureRules.mockClear();
+    fireEvent.click(screen.getByRole("radio", { name: "Pending" }));
     await screen.findByRole("button", { name: /load more/i });
     expect(listArchitectureRules.mock.calls.map(([q]) => q)).toEqual([{ status: "pending", limit: 200 }]);
   });
@@ -160,7 +164,7 @@ describe("ArchitectureRulesScreen", () => {
     listArchitectureRules.mockResolvedValue({ rules: [pending, { ...pending, id: "r-3", status: "rejected" as const }], total: 2 });
     render(<ArchitectureRulesScreen />);
     await screen.findAllByText(/pkg\/a must not import/);
-    expect(screen.queryByRole("button", { name: /^delete$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^delete rule:/i })).toBeNull();
   });
 
   it("US-A19: inferred rules offer disable/enable too; a rejected authored rule can be enabled and edited", async () => {
@@ -170,13 +174,13 @@ describe("ArchitectureRulesScreen", () => {
     setArchitectureRuleStatus.mockResolvedValue(base);
     editArchitectureRule.mockResolvedValue(base);
     render(<ArchitectureRulesScreen />);
-    const disables = await screen.findAllByRole("button", { name: /^disable$/i });
+    const disables = await screen.findAllByRole("button", { name: /^disable rule:/i });
     expect(disables).toHaveLength(2); // the approved inferred rule and the approved authored rule
-    fireEvent.click(screen.getByRole("button", { name: /^enable$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^enable rule:/i }));
     await waitFor(() => expect(setArchitectureRuleStatus).toHaveBeenCalledWith("r-9", "enable"));
-    fireEvent.click(screen.getAllByRole("button", { name: /^edit$/i })[0]);
-    fireEvent.change(await screen.findByLabelText("Target prefix"), { target: { value: "new/target" } });
-    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /^edit rule:/i })[0]);
+    fireEvent.change(await screen.findByLabelText(/^Target prefix/), { target: { value: "new/target" } });
+    fireEvent.click(screen.getByRole("button", { name: /create rule|save changes/i }));
     await waitFor(() => expect(editArchitectureRule).toHaveBeenCalledWith("r-9",
       { source_pattern: "x/y", target_pattern: "new/target" }));
     expect(await screen.findByTestId("notice")).toHaveTextContent(/rule updated/i);
@@ -187,7 +191,7 @@ describe("ArchitectureRulesScreen", () => {
     listArchitectureRules.mockResolvedValue({ rules: [base], total: 1 });
     setArchitectureRuleStatus.mockRejectedValue(new ApiError(401, "expired"));
     render(<ArchitectureRulesScreen />);
-    fireEvent.click(await screen.findByRole("button", { name: /^disable$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^disable rule:/i }));
     await waitFor(() => expect(handleSessionExpired).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId("notice")).not.toBeInTheDocument();
   });
@@ -207,10 +211,10 @@ describe("ArchitectureRulesScreen", () => {
     render(<ArchitectureRulesScreen />);
     fireEvent.click(await screen.findByRole("button", { name: /add rule/i }));
     await screen.findByRole("option", { name: "Acme / api" });
-    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-1" } });
-    fireEvent.change(screen.getByLabelText("Source prefix"), { target: { value: "app/domain" } });
-    fireEvent.change(screen.getByLabelText("Target prefix"), { target: { value: "app/infra" } });
-    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    fireEvent.change(screen.getByLabelText(/^Repository/), { target: { value: "repo-1" } });
+    fireEvent.change(screen.getByLabelText(/^Source prefix/), { target: { value: "app/domain" } });
+    fireEvent.change(screen.getByLabelText(/^Target prefix/), { target: { value: "app/infra" } });
+    fireEvent.click(screen.getByRole("button", { name: /create rule|save changes/i }));
     await waitFor(() => expect(createArchitectureRule).toHaveBeenCalledWith("repo-1",
       { kind: "boundary", source_pattern: "app/domain", target_pattern: "app/infra" }));
     expect(await screen.findByTestId("notice")).toHaveTextContent(/rule created/i);
@@ -221,15 +225,15 @@ describe("ArchitectureRulesScreen", () => {
     render(<ArchitectureRulesScreen />);
     fireEvent.click(await screen.findByRole("button", { name: /add rule/i }));
     await screen.findByRole("option", { name: "Acme / api" });
-    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-1" } });
-    fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "guidance" } });
+    fireEvent.change(screen.getByLabelText(/^Repository/), { target: { value: "repo-1" } });
+    fireEvent.click(screen.getByRole("radio", { name: /^Guidance/ }));
     expect(screen.getByText(/0 \/ 2000 characters/)).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Guidance text"), { target: { value: "   " } });
-    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    fireEvent.change(screen.getByLabelText(/^Guidance text/), { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: /create rule|save changes/i }));
     expect(await screen.findByText(/guidance text is required/i)).toBeInTheDocument();
-    expect(screen.getByLabelText("Guidance text")).toHaveFocus();
-    fireEvent.change(screen.getByLabelText("Guidance text"), { target: { value: "x".repeat(2001) } });
-    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(screen.getByLabelText(/^Guidance text/)).toHaveFocus();
+    fireEvent.change(screen.getByLabelText(/^Guidance text/), { target: { value: "x".repeat(2001) } });
+    fireEvent.click(screen.getByRole("button", { name: /create rule|save changes/i }));
     expect(await screen.findByText(/at most 2000/i)).toBeInTheDocument();
     expect(createArchitectureRule).not.toHaveBeenCalled();
   });
@@ -239,12 +243,12 @@ describe("ArchitectureRulesScreen", () => {
     render(<ArchitectureRulesScreen />);
     fireEvent.click(await screen.findByRole("button", { name: /add rule/i }));
     await screen.findByRole("option", { name: "Acme / api" });
-    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-1" } });
-    fireEvent.change(screen.getByLabelText("Source prefix"), { target: { value: "app/domain" } });
-    fireEvent.change(screen.getByLabelText("Target prefix"), { target: { value: "./app//domain/" } });
-    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    fireEvent.change(screen.getByLabelText(/^Repository/), { target: { value: "repo-1" } });
+    fireEvent.change(screen.getByLabelText(/^Source prefix/), { target: { value: "app/domain" } });
+    fireEvent.change(screen.getByLabelText(/^Target prefix/), { target: { value: "./app//domain/" } });
+    fireEvent.click(screen.getByRole("button", { name: /create rule|save changes/i }));
     expect(await screen.findByText(/must differ from the source/i)).toBeInTheDocument();
-    expect(screen.getByLabelText("Target prefix")).toHaveFocus();
+    expect(screen.getByLabelText(/^Target prefix/)).toHaveFocus();
     expect(createArchitectureRule).not.toHaveBeenCalled();
   });
 
@@ -255,12 +259,12 @@ describe("ArchitectureRulesScreen", () => {
     render(<ArchitectureRulesScreen />);
     fireEvent.click(await screen.findByRole("button", { name: /add rule/i }));
     await screen.findByRole("option", { name: "Acme / api" });
-    fireEvent.change(screen.getByLabelText("Repository"), { target: { value: "repo-1" } });
-    fireEvent.change(screen.getByLabelText("Source prefix"), { target: { value: "a" } });
-    fireEvent.change(screen.getByLabelText("Target prefix"), { target: { value: "b" } });
-    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    fireEvent.change(screen.getByLabelText(/^Repository/), { target: { value: "repo-1" } });
+    fireEvent.change(screen.getByLabelText(/^Source prefix/), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText(/^Target prefix/), { target: { value: "b" } });
+    fireEvent.click(screen.getByRole("button", { name: /create rule|save changes/i }));
     expect(await screen.findByText(/identical rule already exists/i)).toBeInTheDocument();
-    expect(screen.getByLabelText("Source prefix")).toHaveValue("a");
+    expect(screen.getByLabelText(/^Source prefix/)).toHaveValue("a");
   });
 
   it("US-A19: disable updates via the API; delete asks for confirmation first", async () => {
@@ -268,12 +272,12 @@ describe("ArchitectureRulesScreen", () => {
     setArchitectureRuleStatus.mockResolvedValue({ ...base, status: "rejected" });
     deleteArchitectureRule.mockResolvedValue({ deleted: true });
     render(<ArchitectureRulesScreen />);
-    fireEvent.click(await screen.findByRole("button", { name: /^disable$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^disable rule:/i }));
     await waitFor(() => expect(setArchitectureRuleStatus).toHaveBeenCalledWith("r-1", "disable"));
     expect(await screen.findByTestId("notice")).toHaveTextContent(/rule disabled/i);
-    fireEvent.click(await screen.findByRole("button", { name: /^delete$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^delete rule:/i }));
     expect(deleteArchitectureRule).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: /confirm delete/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^confirm delete rule/i }));
     await waitFor(() => expect(deleteArchitectureRule).toHaveBeenCalledWith("r-1"));
   });
 
@@ -285,9 +289,9 @@ describe("ArchitectureRulesScreen", () => {
     const rows = screen.getAllByRole("row");
     expect(within(rows[1]).getByText(/pkg\/a must not import/)).toBeInTheDocument();
     expect(within(rows[1]).getByText(/7 files, 3 imports/)).toBeInTheDocument();
-    fireEvent.click(within(rows[1]).getByRole("button", { name: /^approve$/i }));
+    fireEvent.click(within(rows[1]).getByRole("button", { name: /^approve rule:/i }));
     await waitFor(() => expect(setArchitectureRuleStatus).toHaveBeenCalledWith("r-2", "approve"));
-    fireEvent.click(await screen.findByRole("button", { name: /^reject$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^reject rule:/i }));
     await waitFor(() => expect(setArchitectureRuleStatus).toHaveBeenCalledWith("r-2", "reject"));
   });
 
@@ -299,10 +303,10 @@ describe("ArchitectureRulesScreen", () => {
       .mockRejectedValueOnce(new ApiError(409, "not allowed"));
     render(<ArchitectureRulesScreen />);
     await screen.findByText(/pkg\/a must not import/);
-    fireEvent.click(screen.getByRole("checkbox", { name: /select all pending/i }));
-    fireEvent.click(screen.getByRole("button", { name: /approve selected/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /^select all \d+ loaded pending rules/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^approve 2 selected/i }));
     await waitFor(() => expect(setArchitectureRuleStatus).toHaveBeenCalledTimes(2));
-    expect(await screen.findByTestId("notice")).toHaveTextContent("1 approved, 1 failed.");
+    expect(await screen.findByTestId("notice")).toHaveTextContent("1 approved, 1 failed: pkg/c must not import pkg/b");
   });
 
   it("US-A20: bulk reject works and Clear selection empties the selection", async () => {
@@ -310,13 +314,142 @@ describe("ArchitectureRulesScreen", () => {
     setArchitectureRuleStatus.mockResolvedValue(pending);
     render(<ArchitectureRulesScreen />);
     await screen.findByText(/pkg\/a must not import/);
-    fireEvent.click(screen.getByRole("checkbox", { name: /select all pending/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /^select all \d+ loaded pending rules/i }));
     fireEvent.click(screen.getByRole("button", { name: /clear selection/i }));
-    expect(screen.queryByRole("button", { name: /reject selected/i })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("checkbox", { name: /select all pending/i }));
-    fireEvent.click(screen.getByRole("button", { name: /reject selected/i }));
+    expect(screen.queryByRole("button", { name: /^reject 2 selected/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: /^select all \d+ loaded pending rules/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^reject 2 selected/i }));
     await waitFor(() => expect(setArchitectureRuleStatus).toHaveBeenCalledWith("r-3", "reject"));
     expect(await screen.findByTestId("notice")).toHaveTextContent("2 rejected.");
+  });
+
+  it("US-A18: Status is a radio group defaulting to Pending, not a select", async () => {
+    listArchitectureRules.mockResolvedValue({ rules: [], total: 0 });
+    render(<ArchitectureRulesScreen />);
+    await screen.findByText(/no rules are waiting/i);
+    expect(screen.getByRole("group", { name: "Status" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Pending" })).toBeChecked();
+    expect(screen.queryByRole("combobox", { name: "Status" })).toBeNull();
+    expect(listArchitectureRules).toHaveBeenCalledWith({ status: "pending", limit: 200 });
+  });
+
+  it("US-A19: Kind is a radio group with descriptions; guidance shows its field", async () => {
+    listArchitectureRules.mockResolvedValue({ rules: [], total: 0 });
+    render(<ArchitectureRulesScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: /add rule/i }));
+    expect(screen.getByRole("radio", { name: /Boundary/ })).toHaveAccessibleDescription(/must not import from the target path/);
+    fireEvent.click(screen.getByRole("radio", { name: /Guidance/ }));
+    expect(screen.getByRole("radio", { name: /Guidance/ })).toHaveAccessibleDescription(/free-text instruction/);
+    expect(screen.getByLabelText(/^Guidance text/)).toBeInTheDocument();
+  });
+
+  it("US-A18: badges and kind are humanised and rejected is danger", async () => {
+    const rejected = { ...pending, id: "r-7", status: "rejected" as const };
+    listArchitectureRules.mockResolvedValue({ rules: [rejected], total: 1 });
+    render(<ArchitectureRulesScreen />);
+    const table = await screen.findByRole("table");
+    expect(within(table).getByText("Rejected")).toHaveAttribute("data-intent", "danger");
+    expect(within(table).getByText("Inferred")).toBeInTheDocument();
+    expect(within(table).getByText("Boundary")).toBeInTheDocument();
+  });
+
+  it("US-A18: long guidance wraps in a capped cell and has an expand control", async () => {
+    const long = { ...base, kind: "guidance" as const, guidance_text: "g".repeat(500), source_pattern: null, target_pattern: null };
+    listArchitectureRules.mockResolvedValue({ rules: [long], total: 1 });
+    render(<ArchitectureRulesScreen />);
+    const more = await screen.findByRole("button", { name: /^show more/i });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("cell", { name: /g{500}/ })).toHaveClass("whitespace-normal", "max-w-md");
+    fireEvent.click(more);
+    expect(screen.getByRole("button", { name: /^show less/i })).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("US-A19: form has hints, required markers, input hints; validates on blur and clears on input", async () => {
+    listArchitectureRules.mockResolvedValue({ rules: [], total: 0 });
+    render(<ArchitectureRulesScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: /add rule/i }));
+    expect(screen.getByRole("heading", { name: "Add rule" })).toHaveFocus();
+    const source = screen.getByLabelText(/^Source prefix/);
+    expect(source).toBeRequired();
+    expect(source).toHaveAttribute("autocapitalize", "none");
+    expect(source).toHaveAttribute("autocorrect", "off");
+    expect(source).toHaveAttribute("spellcheck", "false");
+    expect(source).toHaveAccessibleDescription(/e\.g\. apps\/web/);
+    fireEvent.blur(source);
+    expect(await screen.findByText(/source prefix is required/i)).toBeInTheDocument();
+    expect(source).toBeInvalid();
+    fireEvent.change(source, { target: { value: "a" } });
+    expect(screen.queryByText(/source prefix is required/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Create rule" })).toBeInTheDocument();
+  });
+
+  it("US-A19: submit shows Saving... while busy; Cancel returns focus to Add rule", async () => {
+    listArchitectureRules.mockResolvedValue({ rules: [], total: 0 });
+    createArchitectureRule.mockReturnValue(new Promise(() => {}));
+    render(<ArchitectureRulesScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: /add rule/i }));
+    await screen.findByRole("option", { name: "Acme / api" });
+    fireEvent.change(screen.getByLabelText(/^Repository/), { target: { value: "repo-1" } });
+    fireEvent.change(screen.getByLabelText(/^Source prefix/), { target: { value: "a" } });
+    fireEvent.change(screen.getByLabelText(/^Target prefix/), { target: { value: "b" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }));
+    expect(await screen.findByRole("button", { name: "Saving..." })).toBeDisabled();
+  });
+
+  it("US-A19: closing the form returns focus to the Add rule button", async () => {
+    listArchitectureRules.mockResolvedValue({ rules: [], total: 0 });
+    render(<ArchitectureRulesScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: /add rule/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /add rule/i })).toHaveFocus());
+  });
+
+  it("US-A19: closing the Edit form returns focus to that rule's Edit button", async () => {
+    listArchitectureRules.mockResolvedValue({ rules: [{ ...base, status: "rejected" as const }], total: 1 });
+    render(<ArchitectureRulesScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: /^edit rule:/i }));
+    expect(screen.getByRole("heading", { name: "Edit rule" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^edit rule:/i })).toHaveFocus());
+  });
+
+  it("US-A20: bulk shows progress, names failures and keeps them selected for retry", async () => {
+    const { ApiError } = await import("../api/client");
+    listArchitectureRules.mockResolvedValue({ rules: [pending, pending2], total: 2 });
+    let release: () => void = () => {};
+    setArchitectureRuleStatus
+      .mockReturnValueOnce(new Promise((r) => { release = () => { r(pending); }; }))
+      .mockRejectedValueOnce(new ApiError(409, "nope"));
+    render(<ArchitectureRulesScreen />);
+    await screen.findByText(/pkg\/a must not import/);
+    fireEvent.click(screen.getByRole("checkbox", { name: /^select all 2 loaded pending rules/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Approve 2 selected" }));
+    expect(await screen.findByText("Approving 1 of 2…")).toBeInTheDocument();
+    release();
+    expect(await screen.findByTestId("notice")).toHaveTextContent(/1 failed: pkg\/c must not import pkg\/b.*stay selected/);
+    expect(screen.getByText("1 selected")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /select rule: pkg\/c/i })).toBeChecked();
+    expect(screen.getByRole("button", { name: "Approve 1 selected" })).toBeInTheDocument();
+  });
+
+  it("US-A19: delete confirm takes focus on Cancel, is announced, and Cancel returns focus to Delete", async () => {
+    listArchitectureRules.mockResolvedValue({ rules: [base], total: 1 });
+    render(<ArchitectureRulesScreen />);
+    fireEvent.click(await screen.findByRole("button", { name: /^delete rule:/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Delete this rule?");
+    const cancel = screen.getByRole("button", { name: /^cancel deleting rule/i });
+    expect(cancel).toHaveFocus();
+    fireEvent.click(cancel);
+    await waitFor(() => expect(screen.getByRole("button", { name: /^delete rule:/i })).toHaveFocus());
+  });
+
+  it("US-A18: row controls are named after the rule, never its id, with 44px checkbox targets", async () => {
+    listArchitectureRules.mockResolvedValue({ rules: [pending], total: 1 });
+    render(<ArchitectureRulesScreen />);
+    expect(await screen.findByRole("button", { name: "Approve rule: pkg/a must not import pkg/b" })).toBeInTheDocument();
+    const box = screen.getByRole("checkbox", { name: "Select rule: pkg/a must not import pkg/b" });
+    expect(box.closest("label")).toHaveClass("min-h-11", "min-w-11");
+    expect(screen.queryByLabelText(/r-2/)).toBeNull();
   });
 
   it("has no detectable accessibility violations (list and form)", async () => {
@@ -325,9 +458,9 @@ describe("ArchitectureRulesScreen", () => {
     await screen.findByText(/pkg\/a must not import/);
     expect(await axe(container)).toHaveNoViolations();
     fireEvent.click(screen.getByRole("button", { name: /add rule/i }));
-    fireEvent.click(await screen.findByRole("button", { name: /save/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /create rule|save changes/i }));
     expect(await axe(container)).toHaveNoViolations();
-    fireEvent.click(screen.getAllByRole("button", { name: /^delete$/i })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /^delete rule:/i })[0]);
     expect(await axe(container)).toHaveNoViolations();
   });
 });

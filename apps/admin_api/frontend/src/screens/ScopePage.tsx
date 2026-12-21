@@ -2,8 +2,8 @@ import type { JSX } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { EmptyState } from "../components/StateViews";
-import { ChangeSetting, CurrentSettings } from "./Config";
 import { useOrgPage } from "./OrganizationLayout";
+import { SettingsList } from "./SettingsList";
 import { ProductKnowledgePanel } from "./ProductKnowledgePanel";
 
 function ScopePage({ kind }: { kind: "repo" | "team" }): JSX.Element {
@@ -28,8 +28,7 @@ function ScopePage({ kind }: { kind: "repo" | "team" }): JSX.Element {
     <>
       {back}
       <h2>{node.name}</h2>
-      <CurrentSettings node={node} level={3} />
-      <ChangeSetting node={node} onSaved={onSaved} level={3} />
+      <SettingsList node={node} onSaved={onSaved} />
       {/* Provider settings are team-scope-unsupported (tenancy.settings). */}
       {kind === "repo" && <ProductKnowledgePanel node={node} support={support} onSaved={onSaved} headingLevel={3} />}
     </>

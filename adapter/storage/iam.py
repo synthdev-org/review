@@ -17,7 +17,9 @@ on avoiding).
 
 from __future__ import annotations
 
+import math
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from sqlalchemy import delete, func, select, update
@@ -37,7 +39,7 @@ from adapter.storage.models import (
     OidcIdentityRow,
 )
 from adapter.storage.unit_of_work import run_in_session
-from iam.auth import UsernameAlreadyExistsError
+from iam.auth import LastActiveAdminError, UsernameAlreadyExistsError
 from iam.models import Role, Session, User
 from iam.sso import (
     IdentityConflictError,
@@ -188,34 +190,64 @@ class PostgresUserRepository:
 
         return await run_in_session(self._session_factory, None, _write)
 
-    async def deactivate(self, *, user_id: str) -> User | None:
+    async def _update_user(
+        self, user_id: str, change: Callable[[AdminUserRow], None], *, guard_last_admin: bool
+    ) -> User | None:
         try:
             parsed_user_id = uuid.UUID(user_id)
         except ValueError:
-            # Malformed input, not a real id — treated as "not found",
-            # matching this Protocol's own "never raises for the
-            # not-found case" contract (get_by_username's docstring).
+            # Malformed input, not a real id: "not found", per the Protocol contract.
             return None
 
         async def _write(session: AsyncSession) -> User | None:
             row = (
-                await session.execute(select(AdminUserRow).where(AdminUserRow.id == parsed_user_id))
+                await session.execute(
+                    select(AdminUserRow).where(AdminUserRow.id == parsed_user_id).with_for_update()
+                )
             ).scalar_one_or_none()
             if row is None:
                 return None
-            row.is_active = False
+            if guard_last_admin and row.role == AdminRole.ADMIN and row.is_active:
+                # Lock every active admin so two concurrent demotions cannot both pass.
+                active_admins = (
+                    (
+                        await session.execute(
+                            select(AdminUserRow.id)
+                            .where(AdminUserRow.role == AdminRole.ADMIN, AdminUserRow.is_active)
+                            .with_for_update()
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if len(active_admins) <= 1:
+                    raise LastActiveAdminError
+            change(row)
             await session.flush()
-            # updated_at's onupdate=func.now() is server-computed on the
-            # UPDATE this flush just issued — refresh so _user_from_row
-            # reads the real new value rather than triggering an
-            # unexpected lazy-load later (mirrors
-            # adapter/storage/memory_repository.py's set_status, the same
-            # "mutate then refresh before returning" shape for a row with
-            # a server-side onupdate column).
+            # Refresh: updated_at's onupdate=func.now() is computed server-side.
             await session.refresh(row)
             return _user_from_row(row)
 
         return await run_in_session(self._session_factory, None, _write)
+
+    async def deactivate(self, *, user_id: str) -> User | None:
+        def _off(row: AdminUserRow) -> None:
+            row.is_active = False
+
+        return await self._update_user(user_id, _off, guard_last_admin=True)
+
+    async def reactivate(self, *, user_id: str) -> User | None:
+        def _on(row: AdminUserRow) -> None:
+            row.is_active = True
+
+        return await self._update_user(user_id, _on, guard_last_admin=False)
+
+    async def set_role(self, *, user_id: str, role: Role) -> User | None:
+        def _set(row: AdminUserRow) -> None:
+            row.role = AdminRole(role)
+
+        # Only a demotion can strand the system; promoting never needs the guard.
+        return await self._update_user(user_id, _set, guard_last_admin=role != "admin")
 
 
 class PostgresSessionStore:
@@ -348,6 +380,11 @@ class PostgresLoginAttemptRepository:
         epoch_seconds = now.timestamp()
         floored_epoch_seconds = epoch_seconds - (epoch_seconds % window_seconds)
         return datetime.fromtimestamp(floored_epoch_seconds, tz=now.tzinfo)
+
+    def seconds_until_window_resets(self, *, now: datetime) -> int:
+        """Whole seconds (at least 1) until the current fixed window ends."""
+        window_end = self._window_start(now) + timedelta(minutes=self._window_minutes)
+        return max(1, math.ceil((window_end - now).total_seconds()))
 
     async def is_rate_limited(self, *, username: str, now: datetime) -> bool:
         """Read-only check — does **not** itself count as an attempt (no

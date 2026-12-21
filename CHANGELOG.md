@@ -24,9 +24,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 - Admins can invite people by email with a role. A person with a verified email in the allowed domain can register as a Viewer. Admins can set a user's email so an existing local user links to SSO.
 - New operator settings: `REVIEW_ADMIN_API_OIDC_ENCRYPTION_KEY`, `REVIEW_ADMIN_API_PUBLIC_BASE_URL` and `REVIEW_ADMIN_API_OIDC_ALLOW_PRIVATE_NETWORK`. The Helm chart has the matching `adminApi.oidc.encryptionKey`, `publicBaseUrl` and `allowPrivateNetwork` values.
 
+- `DELETE /api/v1/config/{scope}/{key}` removes a setting's override at exactly that scope so the value is inherited again (204; 404 `setting_not_set_at_scope` if it was not set there; 400 and 422 as for `PUT`). It is Admin-only and audited as `config_setting_deleted`. The Admin UI offers it as **Reset to inherited**.
+- Admins can change a user's role (`PATCH /api/v1/users/{id}/role`, audited as `user_role_changed`) and reactivate a deactivated user (`POST /api/v1/users/{id}/reactivate`, audited as `user_reactivated`; their old sessions stay revoked). The Users page has both. An Admin cannot demote or deactivate their own account (409 `cannot_change_own_role`, `cannot_deactivate_self`), and no change may remove the last active Admin (409 `last_active_admin`).
+- A login refused by the rate limit now returns a `Retry-After` header, and the sign-in screen counts the wait down.
+- Admin UI: a "Page not found" screen replaces the silent redirect to the Dashboard for unknown paths. Password fields have a show/hide button.
+
 ### Changed
 
 - The Admin UI organization page is split into smaller pages. `/config/organizations/:orgId` now redirects to `/settings`, and the org has tabs for Settings, Product knowledge, Classifier, Repositories and Teams. Each repository and team has its own page (`.../repositories/:repoId`, `.../teams/:teamId`).
+- Admin UI redesign. The left navigation is grouped under Review, Configuration and Administration headings. Choices of two to five options are visible radio groups instead of dropdowns (role, severity, memory status filter, architecture rule status and kind, routing stage, classifier mode). Per-scope settings are a list of small forms with a Save button each. Forms validate on blur, tie errors to their fields and move focus to the first error. Error messages say whether the server could not be reached or rejected the request. Reloading a screen keeps the data on screen instead of blanking it.
 - SSO sign-in is bound to the provider's account id and needs a verified email. It no longer matches the `preferred_username` claim to a local user name, and it no longer needs the user to exist first.
 
 ### Removed

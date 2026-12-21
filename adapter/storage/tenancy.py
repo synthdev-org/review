@@ -534,3 +534,35 @@ class PostgresSettingRepository:
 
         row = await self._run(operation="upsert", fn=_write)
         return _to_setting_row(row)
+
+    async def delete(
+        self, *, org_id: str | None, repo_id: str | None, team_id: str | None, key: str
+    ) -> SettingRow | None:
+        """Delete the row at the exact scope; ``None`` when there was none."""
+        try:
+            org_uuid = uuid.UUID(org_id) if org_id is not None else None
+            repo_uuid = uuid.UUID(repo_id) if repo_id is not None else None
+            team_uuid = uuid.UUID(team_id) if team_id is not None else None
+        except ValueError as exc:
+            raise SettingStoreError(operation="delete", detail=str(exc)) from exc
+
+        async def _delete(session: AsyncSession) -> SettingRow | None:
+            existing = (
+                await session.execute(
+                    select(OrgRepoTeamSetting)
+                    .where(
+                        (OrgRepoTeamSetting.key == key)
+                        & OrgRepoTeamSetting.org_id.isnot_distinct_from(org_uuid)
+                        & OrgRepoTeamSetting.repo_id.isnot_distinct_from(repo_uuid)
+                        & OrgRepoTeamSetting.team_id.isnot_distinct_from(team_uuid)
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                return None
+            removed = _to_setting_row(existing)
+            await session.delete(existing)
+            return removed
+
+        return await self._run(operation="delete", fn=_delete)

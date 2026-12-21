@@ -79,8 +79,8 @@ describe("organization pages", () => {
     renderAt(ORG);
     expect(await screen.findByRole("heading", { level: 1, name: "payments" })).toBeInTheDocument();
     await waitFor(() => expect(document.body.dataset.path).toBe(`${ORG}/settings`));
-    expect(screen.getByRole("heading", { level: 2, name: "Current settings" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 2, name: "Change a setting" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 2, name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "Memory suppression" })).toBeInTheDocument();
   });
 
   it("offers a tab bar that marks the current page and moves between pages", async () => {
@@ -123,8 +123,7 @@ describe("organization pages", () => {
     expect(link).toHaveAttribute("href", `${ORG}/repositories/r1`);
     fireEvent.click(link);
     expect(await screen.findByRole("heading", { level: 2, name: "ledger" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 3, name: "Current settings" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 3, name: "Change a setting" })).toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "Memory suppression" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 3, name: "Product knowledge" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /all repositories/i })).toHaveAttribute("href", `${ORG}/repositories`);
   });
@@ -134,7 +133,7 @@ describe("organization pages", () => {
     expect(await screen.findByText("1 team")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "core" }));
     expect(await screen.findByRole("heading", { level: 2, name: "core" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 3, name: "Change a setting" })).toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "Memory suppression" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Product knowledge" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /all teams/i })).toHaveAttribute("href", `${ORG}/teams`);
   });
@@ -166,7 +165,7 @@ describe("organization pages", () => {
     setConfig.mockResolvedValue({});
     renderAt(`${ORG}/repositories/r1`);
     await screen.findByRole("heading", { level: 2, name: "ledger" });
-    fireEvent.click(screen.getByRole("button", { name: /save setting/i }));
+    fireEvent.click(within(screen.getByRole("form", { name: "Memory suppression" })).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(setConfig).toHaveBeenCalledWith("repo:o1:r1", "memory_suppression_enabled", { enabled: true }));
     expect(await screen.findByTestId("notice")).toHaveTextContent(/saved memory_suppression_enabled/i);
   });
@@ -174,8 +173,8 @@ describe("organization pages", () => {
   it("saving a setting on the org settings page shows the saved notice", async () => {
     setConfig.mockResolvedValue({});
     renderAt(`${ORG}/settings`);
-    await screen.findByRole("heading", { level: 2, name: "Change a setting" });
-    fireEvent.click(screen.getByRole("button", { name: /save setting/i }));
+    await screen.findByRole("heading", { level: 2, name: "Settings" });
+    fireEvent.click(within(screen.getByRole("form", { name: "Memory suppression" })).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(setConfig).toHaveBeenCalledWith("org:o1", "memory_suppression_enabled", { enabled: true }));
     expect(await screen.findByTestId("notice")).toHaveTextContent(/saved memory_suppression_enabled/i);
   });
@@ -183,8 +182,8 @@ describe("organization pages", () => {
   it("clears the saved notice when moving to another tab", async () => {
     setConfig.mockResolvedValue({});
     renderAt(`${ORG}/settings`);
-    await screen.findByRole("heading", { level: 2, name: "Change a setting" });
-    fireEvent.click(screen.getByRole("button", { name: /save setting/i }));
+    await screen.findByRole("heading", { level: 2, name: "Settings" });
+    fireEvent.click(within(screen.getByRole("form", { name: "Memory suppression" })).getByRole("button", { name: "Save" }));
     await screen.findByTestId("notice");
     fireEvent.click(screen.getByRole("link", { name: "Teams" }));
     await waitFor(() => expect(screen.queryByTestId("notice")).not.toBeInTheDocument());
@@ -192,7 +191,7 @@ describe("organization pages", () => {
 
   it("has no detectable accessibility violations on the settings and repository pages", async () => {
     const view = renderAt(`${ORG}/settings`);
-    await screen.findByRole("heading", { level: 2, name: "Change a setting" });
+    await screen.findByRole("heading", { level: 2, name: "Settings" });
     expect(await axe(view.container)).toHaveNoViolations();
     view.unmount();
     const repo = renderAt(`${ORG}/repositories/r1`);

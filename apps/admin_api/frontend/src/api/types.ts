@@ -165,6 +165,7 @@ export const SETTING_KEYS = [
   "memory_suppression_enabled",
   "findings_severity_threshold",
   "architecture_use_product_knowledge",
+  "findings_show_nits",
 ] as const;
 export type SettingKey = (typeof SETTING_KEYS)[number];
 
