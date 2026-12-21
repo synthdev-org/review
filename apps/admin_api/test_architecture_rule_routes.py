@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -442,7 +442,7 @@ def _faulty_client(store: _FaultyStore, audit: _RecordingAudit) -> TestClient:
         updated_at=_NOW,
     )
 
-    async def session() -> AuthenticatedSession:
+    async def session(_request: Request) -> AuthenticatedSession:
         return AuthenticatedSession(session_id="s", user=user)
 
     app = FastAPI()

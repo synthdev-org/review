@@ -29,6 +29,8 @@ from adapter.storage.engine import create_session_factory
 from findings.models import Finding
 from indexing.conftest import FakeRepoTreeFetcher
 from indexing.import_manifests import MAX_MANIFEST_BYTES
+from indexing.module_imports import ModuleImportError, extract_module_imports
+from indexing.tree import RepoTreeFetchError
 from ingestion.diff import Diff
 from memory.architecture_rule import ArchitectureRuleStoreError
 from review.context_bundle import ContextBundle, ContextBundleItem, ContextItemKind
@@ -1268,7 +1270,7 @@ class _FaultyReader:
 
 class _TreeFetchFails(FakeRepoTreeFetcher):
     async def fetch_tree(self, **kwargs: Any) -> Any:
-        raise ar.RepoTreeFetchError(repo_full_name="acme/widgets", commit_sha=BASE_SHA, detail="x")
+        raise RepoTreeFetchError(repo_full_name="acme/widgets", commit_sha=BASE_SHA, detail="x")
 
 
 @pytest.mark.asyncio
@@ -1338,11 +1340,11 @@ async def test_us_a11_a_file_that_fails_import_extraction_is_degraded_logged_and
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     repo_id, _ = await _violating(repository, seeded)
-    real = ar.extract_module_imports
+    real = extract_module_imports
 
     def flaky(data: bytes, language: str, path: str, *rest: Any) -> Any:
         if path == "review/bad.py":  # fault injection at the parser seam
-            raise ar.ModuleImportError("SECRET_TOKEN_VALUE parse failed")
+            raise ModuleImportError("SECRET_TOKEN_VALUE parse failed")
         return real(data, language, path, *rest)
 
     monkeypatch.setattr(ar, "extract_module_imports", flaky)

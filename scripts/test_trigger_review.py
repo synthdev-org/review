@@ -15,6 +15,7 @@ def test_the_event_is_signed_like_a_github_webhook_and_gains_the_installation_id
         delivery_id="d-1",
     )
     body = request.data
+    assert isinstance(body, bytes)
     assert json.loads(body) == {**event, "installation": {"id": 42}}
     expected = "sha256=" + hmac.new(b"s3cret", body, hashlib.sha256).hexdigest()
     assert request.get_header("X-hub-signature-256") == expected

@@ -310,7 +310,7 @@ class _BackfillQueue:
 
     async def enqueue_if_none_within(
         self, _job_type: JobType, payload: dict[str, object], **_: Any
-    ):
+    ) -> uuid.UUID:
         if self.fail:
             raise RuntimeError("queue down")
         self.enqueued.append(payload)

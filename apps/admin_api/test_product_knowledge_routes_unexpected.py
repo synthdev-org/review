@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from adapter.egress.credentials import CredentialMap
@@ -65,7 +65,7 @@ def _post(probe: _Probe, **body: object) -> dict[str, Any]:
         created_at=now, updated_at=now,
     )  # fmt: skip
 
-    async def require_session() -> AuthenticatedSession:
+    async def require_session(_request: Request) -> AuthenticatedSession:
         return AuthenticatedSession(session_id="s1", user=user)
 
     app = FastAPI()
@@ -75,7 +75,7 @@ def _post(probe: _Probe, **body: object) -> dict[str, Any]:
                 credentials=CredentialMap.empty(),
                 enabled=True,
                 endpoint_allowlist=("wiki.test",),
-                probe_factory=lambda url, ref, mapping=None: probe,  # type: ignore[arg-type,return-value]
+                probe_factory=lambda url, ref, mapping=None: probe,  # type: ignore[arg-type]
             ),
             audit_log_repository=_Audit(),  # type: ignore[arg-type]
             require_session=require_session,

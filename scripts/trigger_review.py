@@ -13,10 +13,11 @@ import json
 import sys
 import urllib.request
 import uuid
+from typing import Any
 
 
 def build_request(
-    event: dict,
+    event: dict[str, Any],
     *,
     server_url: str,
     secret: str,
