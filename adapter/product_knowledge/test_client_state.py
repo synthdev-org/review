@@ -21,6 +21,7 @@ from adapter.egress.transport import (
     GuardedTransport,
     ProviderCredential,
 )
+from adapter.product_knowledge import client as client_module
 from adapter.product_knowledge.client import (
     EndpointGate,
     McpProductKnowledgeClient,
@@ -322,3 +323,53 @@ def test_endpoint_identity_malformed_url_is_unusable(url: str) -> None:
         "invalid://invalid",
         ("invalid://invalid", "r"),
     )
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.calls: list[tuple[float, dict[str, str]]] = []
+
+    def add(self, value: float, attributes: dict[str, str] | None = None) -> None:
+        self.calls.append((value, attributes or {}))
+
+    def record(self, value: float, attributes: dict[str, str] | None = None) -> None:
+        self.calls.append((value, attributes or {}))
+
+
+@pytest.mark.asyncio
+async def test_gate_counts_provider_rate_limit_signals_and_cooldown_skips_separately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counter = _Recorder()
+    monkeypatch.setattr(client_module, "_rate_limit_counter", counter)
+    gate = EndpointGate()
+
+    gate.start_cooldown("ep", 30.0)
+    with pytest.raises(ProductKnowledgeError):
+        async with gate.slot("ep"):
+            raise AssertionError("cooling")
+
+    assert [attrs["kind"] for _, attrs in counter.calls] == ["provider_signal", "cooldown_skip"]
+
+
+@pytest.mark.asyncio
+async def test_gate_records_how_long_a_call_waited_for_a_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits = _Recorder()
+    monkeypatch.setattr(client_module, "_slot_wait_histogram", waits)
+    gate = EndpointGate(max_in_flight=1)
+
+    async with gate.slot("ep"):
+        waiter = asyncio.create_task(_enter(gate))
+        await asyncio.sleep(0.05)
+    await waiter
+
+    first, queued = (value for value, _ in waits.calls)
+    assert first == 0
+    assert queued >= 40
+
+
+async def _enter(gate: EndpointGate) -> None:
+    async with gate.slot("ep"):
+        pass

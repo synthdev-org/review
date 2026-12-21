@@ -54,7 +54,9 @@ def test_a_global_rejection_does_not_consume_the_sessions_own_slots() -> None:
                 credentials=None,  # answers `disabled` once past the limiters
                 enabled=True,
                 endpoint_allowlist=(),
-                probe_factory=lambda url, ref: (_ for _ in ()).throw(AssertionError("no probe")),
+                probe_factory=lambda url, ref, mapping=None: (_ for _ in ()).throw(
+                    AssertionError("no probe")
+                ),
             ),
             audit_log_repository=_Audit(),  # type: ignore[arg-type]
             require_session=require_session,  # type: ignore[arg-type]
@@ -98,7 +100,9 @@ def test_session_limiter_trips_independently_of_the_user_limiter() -> None:
                 credentials=None,
                 enabled=True,
                 endpoint_allowlist=(),
-                probe_factory=lambda url, ref: (_ for _ in ()).throw(AssertionError("no probe")),
+                probe_factory=lambda url, ref, mapping=None: (_ for _ in ()).throw(
+                    AssertionError("no probe")
+                ),
             ),
             audit_log_repository=_Audit(),  # type: ignore[arg-type]
             require_session=require_session,  # type: ignore[arg-type]

@@ -50,9 +50,11 @@ import asyncpg
 import httpx
 import pytest
 
+from adapter.product_knowledge.testing.fake_provider import ForeignSearch
 from tests.e2e.conftest import base_compose_env, compose, compose_down, wait_for_healthy
+from tests.e2e.test_product_knowledge import _PROVIDER_TOKEN, PROVIDER_PORT, _ProviderProcess
 
-_ASSET_SCRIPT_RE = re.compile(r'src="\./assets/index-[\w-]+\.js"')
+_ASSET_SCRIPT_RE = re.compile(r'src="\.?/assets/index-[\w-]+\.js"')
 _DISCLOSURE_SOURCE = (
     Path(__file__).resolve().parents[2]
     / "apps/admin_api/frontend/src/screens/productKnowledgeCopy.ts"
@@ -61,6 +63,10 @@ _CLASSIFIER_DISCLOSURE_SOURCE = (
     Path(__file__).resolve().parents[2] / "apps/admin_api/frontend/src/screens/classifierCopy.ts"
 )
 _NONEXISTENT_ENTRY_ID = "00000000-0000-0000-0000-000000000000"
+_HELP_SOURCE = (
+    Path(__file__).resolve().parents[2]
+    / "apps/admin_api/frontend/src/screens/productKnowledgeCopy.ts"
+)
 
 
 @pytest.fixture
@@ -71,7 +77,11 @@ def admin_ui_stack() -> Iterator[dict[str, str]]:
     # host, and this stack configures no allow-list.
     env = base_compose_env(
         REVIEW_ADMIN_API_PRODUCT_KNOWLEDGE_CREDENTIALS=json.dumps(
-            {"e2e": {"token": "x", "allowed_hosts": ["wiki.invalid"]}}
+            {
+                "e2e": {"token": "x", "allowed_hosts": ["wiki.invalid"]},
+                # The host-process fake provider (US-PK22/PK23 discovery test).
+                "e2e-host": {"token": _PROVIDER_TOKEN, "allowed_hosts": ["host.docker.internal"]},
+            }
         )
     )
     compose_down(env)  # clean slate: no volume/container left by a prior run
@@ -495,3 +505,60 @@ def test_classifier_panel_disclosure_in_built_bundle_and_api_enforced_acknowledg
     assert unacknowledged.json()["detail"] == "disclosure_not_acknowledged"
     assert platform.status_code == 422
     assert platform.json()["detail"] == "org_scope_only"
+
+
+def test_test_connection_lists_tools_and_proposes_a_mapping_for_a_non_contract_server(
+    admin_ui_stack: dict[str, str],
+) -> None:
+    """
+    US-PK22/PK23 (+ US-A22 help text): Test connection with ``discover_tools`` against a real
+    non-contract MCP server (the fake provider as a host process). The probe is ``no_contract``
+    yet the tools are listed, a mapping is proposed and nothing is called but the probe's own
+    search; the provider token never reaches the response. The US-A22 switch help text ships in
+    the built bundle.
+    """
+    help_match = re.search(
+        r'ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP =\s*"([^"]+)"', _HELP_SOURCE.read_text()
+    )
+    assert help_match is not None
+
+    process = _ProviderProcess()
+    process.provider.foreign = ForeignSearch(payload={"hits": [{"title": "T", "text": "body"}]})
+    process.start()
+    try:
+        env = admin_ui_stack
+        with httpx.Client(base_url=_base_url(env)) as client:
+            _assert_disclosure_in_bundle(client, help_match.group(1))
+            csrf = _login_csrf(client, env)
+            response = client.post(
+                "/api/v1/product-knowledge/test-connection",
+                json={
+                    "endpoint_url": f"http://host.docker.internal:{PROVIDER_PORT}/mcp",
+                    "credential_ref": "e2e-host",
+                    "discover_tools": True,
+                },
+                headers=csrf,
+            )
+            plain = client.post(
+                "/api/v1/product-knowledge/test-connection",
+                json={
+                    "endpoint_url": f"http://host.docker.internal:{PROVIDER_PORT}/mcp",
+                    "credential_ref": "e2e-host",
+                },
+                headers=csrf,
+            )
+        calls = [r for r in process.provider.requests if r.rpc_method == "tools/call"]
+    finally:
+        process.stop()
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "no_contract"
+    discovery = body["discovery"]
+    assert discovery["status"] == "ok"
+    assert [t["name"] for t in discovery["tools"]] == ["kb_search"]
+    assert discovery["suggestion"]["search_tool"] == "kb_search"
+    assert discovery["suggestion"]["query_arg"] == "q"
+    assert _PROVIDER_TOKEN not in response.text
+    assert plain.json()["discovery"] is None  # US-PK22: absent flag, no listing
+    assert all(c.tool != "kb_search" for c in calls), "discovery must not call the listed tool"

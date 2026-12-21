@@ -1207,3 +1207,17 @@ async def test_permanent_failure_writes_a_flagged_marker_keeps_rows_and_success_
     assert len(await _import_rows(session_factory, repo_id)) == 1  # rows kept
     await _upsert_imports(repository, repo_id, [])
     assert await _flag() == [False]
+
+
+@pytest.mark.asyncio
+async def test_reresolve_imports_is_a_no_op_when_module_imports_are_disabled(
+    session_factory: async_sessionmaker[Any], repo_id: uuid.UUID
+) -> None:
+    disabled = IndexingRepository(session_factory, module_imports_enabled=False)
+
+    assert (
+        await disabled.reresolve_imports(
+            repo_id=repo_id, resolve=lambda _path, _spec: "x", removed=["a.py"]
+        )
+        == 0
+    )

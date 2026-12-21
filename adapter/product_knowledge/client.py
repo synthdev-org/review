@@ -53,6 +53,7 @@ import mcp_types as types
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
+from opentelemetry import metrics
 from pydantic import ValidationError
 
 from adapter.egress.egress import canonicalize_host
@@ -64,7 +65,9 @@ from adapter.egress.transport import (
     build_http_client,
     system_resolver,
 )
+from adapter.product_knowledge.tool_discovery import tool_definition_sha256, write_risk_reasons
 from review.product_knowledge import (
+    CONTRACT_VERSION,
     FETCH_CONTENT_MAX_CHARS,
     MAX_RESPONSE_BYTES,
     SUPPORTED_MAJORS,
@@ -78,6 +81,11 @@ from review.product_knowledge import (
     ProductKnowledgeError,
     ProviderError,
     ProviderOutcome,
+    RawTool,
+    ToolListing,
+    ToolMapping,
+    adapt_foreign_results,
+    payload_from_content,
 )
 
 __all__ = [
@@ -91,7 +99,22 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+# Literal names so scripts/check-dashboard-metrics.py finds them. `kind` ∈ {provider_signal,
+# cooldown_skip}: separates "the provider throttled us" from "we skipped the call during a
+# cool-down", both of which surface as outcome=provider_error on call_total.
+_pk_meter = metrics.get_meter("review.product_knowledge")
+_rate_limit_counter = _pk_meter.create_counter(
+    "review.product_knowledge.rate_limit_total",
+    description="Provider rate-limit signals (429 / rate_limited) and calls skipped by cool-down.",
+)
+_slot_wait_histogram = _pk_meter.create_histogram(
+    "review.product_knowledge.slot_wait_ms",
+    unit="ms",
+    description="Time a provider call waited for a per-origin concurrency slot.",
+)
+
 _T = TypeVar("_T")
+_MAX_LISTED_TOOLS: Final = 200
 _KNOWN_TOOLS: Final = frozenset({TOOL_CONTRACT, TOOL_SEARCH, TOOL_FETCH, TOOL_RELATED})
 
 CacheKey = tuple[str, str | None]
@@ -219,6 +242,7 @@ class EndpointGate:
 
     def start_cooldown(self, endpoint: str, seconds: float, ref: str | None = None) -> None:
         now = self._clock()
+        _rate_limit_counter.add(1, {"kind": "provider_signal"})
         self._cooldowns[(endpoint, ref)] = now + seconds
         if len(self._cooldowns) > self._max_endpoints:
             # Drop expired entries first, then the soonest-to-expire ones.
@@ -255,11 +279,14 @@ class EndpointGate:
     @asynccontextmanager
     async def slot(self, endpoint: str, ref: str | None = None) -> AsyncIterator[None]:
         if self.cooling(endpoint, ref):
+            _rate_limit_counter.add(1, {"kind": "cooldown_skip"})
             raise ProductKnowledgeError(ProviderOutcome.PROVIDER_ERROR)
         semaphore = self._semaphore(endpoint)
         self._users[endpoint] = self._users.get(endpoint, 0) + 1
         try:
+            waited = time.monotonic()
             async with semaphore:
+                _slot_wait_histogram.record(int((time.monotonic() - waited) * 1000))
                 yield
         finally:
             left = self._users[endpoint] - 1
@@ -280,6 +307,13 @@ def _silence_sdk_logging() -> None:
     ever need SDK debug output.
     """
     logging.getLogger("mcp").setLevel(logging.CRITICAL)
+
+
+def _annotations(tool: types.Tool) -> dict[str, Any]:
+    """The provider's annotations as plain camelCase JSON (only what it sent)."""
+    if tool.annotations is None:
+        return {}
+    return tool.annotations.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 def _leaves(exc: BaseException) -> Iterator[BaseException]:
@@ -334,6 +368,8 @@ class FactoryTuning(TypedDict, total=False):
 
 
 class ClientTuning(FactoryTuning, total=False):
+    # Mapped mode (a non-contract provider): see ``review.product_knowledge.ToolMapping``.
+    tool_mapping: ToolMapping | None
     supported_majors: frozenset[str]
     deprecated_majors: frozenset[str]
     rate_limit_cooldown_seconds: float
@@ -409,6 +445,11 @@ class McpProductKnowledgeClient:
         # route negotiates once, search()/fetch() reuse that result.
         self._probe_negotiation: NegotiationResult | None = None
         self._top_k = tuning.get("top_k", TOP_K)
+        self._mapping = tuning.get("tool_mapping")
+        # Write-risk codes seen for the mapped tool on the latest call (also when acknowledged).
+        self.write_risk_seen: tuple[str, ...] = ()
+        # Hash of the mapped tool's live definition on the latest mapped call (None: none yet).
+        self.definition_sha256_seen: str | None = None
         self._resolver = resolver
         self._inner = inner_transport
         self._usable, self._host, self._origin, self._cache_key = _endpoint_identity(
@@ -418,12 +459,27 @@ class McpProductKnowledgeClient:
     # --- ProductKnowledgeProvider ------------------------------------------
 
     async def negotiate(self) -> NegotiationResult:
+        if self._mapping is not None:
+            # Mapped mode has no contract tool: no I/O, the adapted payload is v1-shaped.
+            return NegotiationResult(
+                chosen_version=CONTRACT_VERSION,
+                supported_versions=[CONTRACT_VERSION],
+                tools_present=[self._mapping.search_tool],
+            )
         if self._bypass_cache:
             self._probe_negotiation = await self._negotiate_uncached()
             return self._probe_negotiation
         return await self._cache.get_or_negotiate(self._cache_key, self._negotiate_uncached)
 
     async def search(self, query: str) -> object:
+        if self._mapping is not None:
+            # Only review-built arguments, under the admin-mapped names.
+            wanted: dict[str, Any] = {self._mapping.query_arg: query}
+            if self._mapping.top_k_arg is not None:
+                wanted[self._mapping.top_k_arg] = self._top_k
+            return adapt_foreign_results(
+                await self._call("search", self._mapping.search_tool, wanted)
+            )
         version = await self._chosen_version()
         return await self._call(
             "search",
@@ -432,6 +488,8 @@ class McpProductKnowledgeClient:
         )
 
     async def fetch(self, item_id: str) -> object:
+        if self._mapping is not None:
+            return {}  # no fetch tool in mapped mode: callers keep the search snippet
         version = await self._chosen_version()
         return await self._call(
             "fetch",
@@ -491,6 +549,28 @@ class McpProductKnowledgeClient:
             )
         return result
 
+    async def list_tools(self) -> ToolListing:
+        """List the provider's tools (first page, at most 200). Read-only: calls no tool."""
+
+        async def body(sdk: Client) -> ToolListing:
+            result = await sdk.list_tools()
+            return ToolListing(
+                tools=[
+                    RawTool(
+                        name=t.name,
+                        description=t.description,
+                        input_schema=dict(t.input_schema),
+                        read_only_hint=t.annotations.read_only_hint if t.annotations else None,
+                        destructive_hint=t.annotations.destructive_hint if t.annotations else None,
+                        annotations=_annotations(t),
+                    )
+                    for t in result.tools[:_MAX_LISTED_TOOLS]
+                ],
+                more=bool(result.next_cursor) or len(result.tools) > _MAX_LISTED_TOOLS,
+            )
+
+        return await self._run("tools", body)
+
     # --- one tool call ---------------------------------------------------------
 
     async def _call(self, operation: str, tool: str, wanted: dict[str, Any]) -> object:
@@ -499,14 +579,60 @@ class McpProductKnowledgeClient:
             spec = next((t for t in tools if t.name == tool), None)
             if spec is None:
                 raise ProductKnowledgeError(ProviderOutcome.UNSUPPORTED_VERSION)
+            self._guard_definition(spec)
+            self._guard_write_risk(spec)
             properties = spec.input_schema.get("properties")
             declared = set(properties) if isinstance(properties, dict) else set()
-            arguments = {k: v for k, v in wanted.items() if k in declared}
+            # Mapped names were chosen by an Admin, so they are sent even when the
+            # tool's schema is loose; contract mode sends only declared arguments.
+            arguments = (
+                wanted
+                if self._mapping is not None
+                else {k: v for k, v in wanted.items() if k in declared}
+            )
             return self._extract(
                 await sdk.session.call_tool(tool, arguments, allow_input_required=True)
             )
 
         return await self._run(operation, body)
+
+    def _guard_definition(self, spec: types.Tool) -> None:
+        """Record the live definition hash; fail closed when it differs from the Admin's pin.
+
+        Runs before the write-risk check and before the tool is called. Detects change between
+        sessions only: a server can still answer differently within one session.
+        """
+        mapping = self._mapping
+        if mapping is None:
+            return
+        self.definition_sha256_seen = tool_definition_sha256(
+            spec.name, spec.description, _annotations(spec), spec.input_schema
+        )
+        pinned = mapping.pinned_definition_sha256
+        if pinned is not None and pinned != self.definition_sha256_seen:
+            raise ProductKnowledgeError(ProviderOutcome.TOOL_DEFINITION_CHANGED)
+
+    def _guard_write_risk(self, spec: types.Tool) -> None:
+        """Refuse (fail closed) a mapped tool that looks like it changes data, unless acknowledged.
+
+        Runs on every mapped call against the CURRENT ``tools/list``, so a provider that swaps a
+        tool's behaviour or annotations after the Admin saved the mapping is caught. Raised before
+        the tool is called.
+        """
+        mapping = self._mapping
+        if mapping is None:
+            return
+        ann = spec.annotations
+        self.write_risk_seen = write_risk_reasons(
+            spec.name,
+            spec.description,
+            read_only_hint=ann.read_only_hint if ann else None,
+            destructive_hint=ann.destructive_hint if ann else None,
+        )
+        if self.write_risk_seen and not mapping.write_risk_acknowledged:
+            raise ProductKnowledgeError(
+                ProviderOutcome.WRITE_RISK_BLOCKED, reasons=self.write_risk_seen
+            )
 
     def _extract(self, result: types.CallToolResult | types.InputRequiredResult) -> object:
         """Raw ``structuredContent`` of a successful result, else a typed error."""
@@ -514,9 +640,14 @@ class McpProductKnowledgeClient:
             raise ProductKnowledgeError(ProviderOutcome.PROVIDER_ERROR)
         if result.is_error:
             raise ProductKnowledgeError(self._error_outcome(result.structured_content))
-        if result.structured_content is None:
+        if self._mapping is not None:
+            texts = [c.text for c in result.content if isinstance(c, types.TextContent)]
+            payload = payload_from_content(result.structured_content, texts)
+        else:
+            payload = result.structured_content
+        if payload is None:
             raise ProductKnowledgeError(ProviderOutcome.MALFORMED)
-        return result.structured_content
+        return payload
 
     def _error_outcome(self, structured: object) -> ProviderOutcome:
         try:
@@ -561,7 +692,15 @@ class McpProductKnowledgeClient:
                 # Raised outside the ``except`` block on purpose: no
                 # ``__context__`` chain, so provider bytes inside the SDK's
                 # pydantic errors can never ride a logged traceback.
-                raise ProductKnowledgeError(failure, status_code=transport.status)
+                # The SDK may wrap the guard's error in an exception group; keep its codes.
+                raise ProductKnowledgeError(
+                    failure,
+                    status_code=transport.status,
+                    reasons=self.write_risk_seen
+                    if failure is ProviderOutcome.WRITE_RISK_BLOCKED
+                    else (),
+                    redirect_path=transport.redirect_path,
+                )
         except ProductKnowledgeError as err:
             outcome = err.outcome
             if err.status_code is None:

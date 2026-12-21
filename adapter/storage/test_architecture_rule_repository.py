@@ -10,7 +10,8 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from sqlalchemy import delete
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from adapter.storage.architecture_rule_repository import PostgresArchitectureRuleRepository
 from adapter.storage.engine import create_session_factory
@@ -366,3 +367,84 @@ async def test_count_by_status_and_kind_groups_all_rules(
 
     assert counts[("rejected", "boundary")] >= 1
     assert counts[("approved", "boundary")] >= 1
+
+
+@pytest.mark.asyncio
+async def test_edit_of_an_unknown_rule_is_not_found(
+    repository: PostgresArchitectureRuleRepository,
+) -> None:
+    with pytest.raises(ArchitectureRuleNotFoundError):
+        await repository.edit_rule(
+            rule_id=str(uuid.uuid4()), source_pattern="a", target_pattern="b", guidance_text=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_non_unique_integrity_violation_is_a_logged_opaque_store_error(
+    repository: PostgresArchitectureRuleRepository,
+    repo_id: uuid.UUID,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A real FK violation (creator is no admin user), not one of the uniqueness conflicts.
+    with caplog.at_level("WARNING"), pytest.raises(ArchitectureRuleStoreError) as caught:
+        await _boundary(repository, repo_id, str(uuid.uuid4()))
+
+    assert caught.value.detail == "database error"
+    assert caught.value.operation == "create_rule"
+    assert isinstance(caught.value.__cause__, IntegrityError)
+    [record] = [r for r in caplog.records if r.name.endswith("architecture_rule_repository")]
+    assert record.getMessage() == "architecture rule store failure"
+    assert record.__dict__["operation"] == "create_rule"
+    assert "INSERT" not in record.getMessage()  # driver/SQL text stays out of the message
+
+
+@pytest.mark.asyncio
+async def test_unreachable_database_is_a_logged_opaque_store_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = create_async_engine("postgresql+asyncpg://u:s3cret-pw@127.0.0.1:1/db")
+    broken = PostgresArchitectureRuleRepository(create_session_factory(engine))
+    try:
+        with caplog.at_level("WARNING"), pytest.raises(ArchitectureRuleStoreError) as caught:
+            await broken.get_rule(rule_id=str(uuid.uuid4()))
+    finally:
+        await engine.dispose()
+
+    assert (caught.value.operation, caught.value.detail) == ("get_rule", "database error")
+    assert caught.value.__cause__ is not None
+    assert "s3cret-pw" not in str(caught.value)
+    [record] = [r for r in caplog.records if r.name.endswith("architecture_rule_repository")]
+    assert record.__dict__["operation"] == "get_rule"
+    assert "s3cret-pw" not in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_inference_store_writes_nothing_for_no_candidates(
+    session_factory: async_sessionmaker[Any], repo_id: uuid.UUID
+) -> None:
+    from adapter.storage.architecture_rule_inference_repository import (
+        PostgresArchitectureRuleInferenceStore,
+    )
+    from memory.architecture_rule_inference import ProposalWriteResult
+
+    store = PostgresArchitectureRuleInferenceStore(session_factory)
+
+    assert await store.create_proposals(repo_id=str(repo_id), candidates=[]) == (
+        ProposalWriteResult(created=0, pending_inferred=0)
+    )
+
+
+@pytest.mark.asyncio
+async def test_inference_store_refuses_proposals_for_an_unknown_repo(
+    session_factory: async_sessionmaker[Any],
+) -> None:
+    from adapter.storage.architecture_rule_inference_repository import (
+        PostgresArchitectureRuleInferenceStore,
+    )
+    from memory.architecture_rule_inference import RuleCandidate
+
+    store = PostgresArchitectureRuleInferenceStore(session_factory)
+    candidate = RuleCandidate("a", "b", evidence_import_count=3, evidence_file_count=2)
+
+    with pytest.raises(LookupError, match="repo not found"):
+        await store.create_proposals(repo_id=str(uuid.uuid4()), candidates=[candidate])

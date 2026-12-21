@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+from typing import Any
+
+import pytest
+
+import memory.architecture_rule_inference as inference
 from memory.architecture_rule_inference import (
+    ArchitectureRuleInferenceJobDependencies,
+    ArchitectureRuleInferenceJobFailedError,
     ImportAggregation,
     ImportEdge,
     RuleCandidate,
     generate_candidates,
+    run_architecture_rule_inference_job,
     select_proposals,
 )
 
@@ -103,3 +112,83 @@ def test_select_skips_existing_pairs_in_any_status_then_caps() -> None:
         select_proposals(cands, frozenset((c.source_pattern, c.target_pattern) for c in cands))
         == []
     )
+
+
+_REPO = "11111111-1111-1111-1111-111111111111"
+_ORG = "22222222-2222-2222-2222-222222222222"
+
+
+class _Reader:
+    def __init__(self, aggregation: ImportAggregation) -> None:
+        self._aggregation = aggregation
+
+    async def aggregate(self, *, repo_id: str) -> ImportAggregation:
+        return self._aggregation
+
+
+class _Store:
+    def __init__(self) -> None:
+        self.created: list[Any] = []
+
+    async def existing_boundary_pairs(self, *, repo_id: str) -> frozenset[tuple[str, str]]:
+        return frozenset()
+
+    async def create_proposals(self, *, repo_id: str, candidates: Any) -> Any:
+        self.created.extend(candidates)
+        return inference.ProposalWriteResult(created=len(candidates), pending_inferred=0)
+
+
+def _deps(
+    aggregation: ImportAggregation, store: _Store
+) -> ArchitectureRuleInferenceJobDependencies:
+    return ArchitectureRuleInferenceJobDependencies(
+        reader=_Reader(aggregation), store=store, enabled=True, imports_enabled=True
+    )
+
+
+class _BoomCounter:
+    def add(self, *_: Any, **__: Any) -> None:
+        raise RuntimeError("exporter down")
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_payload_fails_the_job_with_a_typed_error_and_writes_nothing() -> None:
+    store = _Store()
+    deps = _deps(_agg({"domain": 5}), store)
+
+    with pytest.raises(ArchitectureRuleInferenceJobFailedError) as excinfo:
+        await run_architecture_rule_inference_job({"org_id": "nope"}, deps)
+
+    assert excinfo.value.detail == "invalid payload"
+    assert store.created == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_no_qualifying_candidates_reports_no_candidates_and_writes_nothing() -> (
+    None
+):
+    store = _Store()
+    deps = _deps(_agg({"domain": 5, "adapter": 5}), store)  # packages, but no edges
+
+    outcome = await run_architecture_rule_inference_job({"org_id": _ORG, "repo_id": _REPO}, deps)
+
+    assert outcome == "no_candidates"
+    assert store.created == []
+
+
+@pytest.mark.asyncio
+async def test_a_telemetry_failure_never_changes_the_job_outcome(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(inference, "_runs_counter", _BoomCounter())
+    store = _Store()
+    agg = _agg({"domain": 5, "adapter": 5}, ImportEdge("adapter", "domain", False, 5, 9))
+
+    with caplog.at_level(logging.WARNING, logger=inference.logger.name):
+        outcome = await run_architecture_rule_inference_job(
+            {"org_id": _ORG, "repo_id": _REPO}, _deps(agg, store)
+        )
+
+    assert outcome == "proposed"
+    assert [(c.source_pattern, c.target_pattern) for c in store.created] == [("domain", "adapter")]
+    assert "telemetry failed" in caplog.text

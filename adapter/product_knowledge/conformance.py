@@ -57,6 +57,10 @@ from review.product_knowledge import (
     FetchResponse,
     ProviderError,
     SearchResponse,
+    ToolMapping,
+    adapt_foreign_results,
+    normalize_results,
+    payload_from_content,
 )
 
 __all__ = ["CheckResult", "ConformanceTarget", "Status", "main", "run_conformance"]
@@ -87,6 +91,9 @@ class ConformanceTarget:
     # A query the endpoint answers with at least one result.
     query: str = DEFAULT_QUERY
     timeout_seconds: float = 30.0
+    # Set for a provider that is not a v1 contract server: runs the mapped checks
+    # (the same tool/argument names and tolerant parsing the review client uses).
+    tool_mapping: ToolMapping | None = None
 
 
 class _Failed(Exception):
@@ -408,12 +415,58 @@ async def _auth_rejects_bad_credentials(target: ConformanceTarget) -> CheckResul
     return CheckResult(name, Status.PASS, "missing and invalid tokens are rejected")
 
 
+# --- mapped mode (non-contract provider) ---------------------------------------
+
+
+async def _mapped_search_tool_present(run: _Run) -> str:
+    mapping = run.target.tool_mapping
+    if mapping is None:
+        raise _Failed("no tool mapping configured")
+    run.tools = {t.name for t in (await run.sdk.list_tools()).tools}
+    if mapping.search_tool not in run.tools:
+        raise _Failed(f"tools/list does not list the mapped search tool {mapping.search_tool!r}")
+    return f"mapped search tool {mapping.search_tool!r} is listed"
+
+
+async def _mapped_search_parses(run: _Run) -> str:
+    mapping = run.target.tool_mapping
+    if mapping is None:
+        raise _Failed("no tool mapping configured")
+    arguments: dict[str, Any] = {mapping.query_arg: run.target.query}
+    if mapping.top_k_arg is not None:
+        arguments[mapping.top_k_arg] = TOP_K
+    result = await run.sdk.session.call_tool(
+        mapping.search_tool, arguments, allow_input_required=True
+    )
+    if isinstance(result, types.InputRequiredResult) or result.is_error:
+        raise _Failed("the mapped search call returned an error result")
+    texts = [c.text for c in result.content if isinstance(c, types.TextContent)]
+    payload = payload_from_content(result.structured_content, texts)
+    if payload is None:
+        raise _Failed("the result has no structuredContent and no JSON text block")
+    normalized = normalize_results(adapt_foreign_results(payload))
+    if not normalized.items:
+        raise _Failed(
+            f"no usable result items ({normalized.outcome.value}); pass --pk-query with a term "
+            "the endpoint knows"
+        )
+    return f"{len(normalized.items)} usable item(s); outcome {normalized.outcome.value}"
+
+
+_MAPPED_CHECKS: Final[tuple[tuple[str, Callable[[_Run], Awaitable[str]]], ...]] = (
+    ("mapped_search_tool_present", _mapped_search_tool_present),
+    ("mapped_search_parses", _mapped_search_parses),
+)
+
+
 # --- runner --------------------------------------------------------------------
 
 
-async def _run_checks(run: _Run) -> list[CheckResult]:
+async def _run_checks(
+    run: _Run, checks: tuple[tuple[str, Callable[[_Run], Awaitable[str]]], ...] | None = None
+) -> list[CheckResult]:
     results: list[CheckResult] = []
-    for name, check in _CHECKS:
+    for name, check in _CHECKS if checks is None else checks:
         try:
             results.append(CheckResult(name, Status.PASS, await check(run)))
         except _Skipped as skip:
@@ -436,7 +489,9 @@ async def run_conformance(target: ConformanceTarget) -> list[CheckResult]:
     try:
         async with asyncio.timeout(target.timeout_seconds * 4):
             async with _open(target.url, token, target.timeout_seconds) as (sdk, counting):
-                results = await _run_checks(_Run(sdk, counting, target))
+                results = await _run_checks(
+                    _Run(sdk, counting, target), _MAPPED_CHECKS if target.tool_mapping else None
+                )
     except Exception as exc:
         return [CheckResult("connect", Status.FAIL, f"could not open a session: {_describe(exc)}")]
     results.append(await _auth_rejects_bad_credentials(target))
@@ -454,6 +509,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--pk-url", default=os.environ.get("PK_URL"), help="MCP endpoint URL")
     parser.add_argument(
+        "--search-tool",
+        help="mapped mode for a non-contract provider: its search tool name",
+    )
+    parser.add_argument("--query-arg", default="query", help="mapped mode: query argument name")
+    parser.add_argument(
+        "--top-k-arg", default="top_k", help="mapped mode: result-count argument ('' to omit)"
+    )
+    parser.add_argument(
         "--pk-query",
         default=os.environ.get("PK_QUERY", DEFAULT_QUERY),
         help="a search term the endpoint answers with at least one result",
@@ -462,8 +525,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.pk_url:
         parser.error("--pk-url (or PK_URL) is required")
     token = os.environ.get("PK_TOKEN", "").strip()
+    try:
+        mapping = (
+            ToolMapping(
+                search_tool=args.search_tool,
+                query_arg=args.query_arg,
+                top_k_arg=args.top_k_arg or None,
+            )
+            if args.search_tool
+            else None
+        )
+    except ValidationError as err:
+        parser.error(f"invalid tool mapping (fields: {_paths(err)})")
     target = ConformanceTarget(
-        url=args.pk_url, token=SecretStr(token) if token else None, query=args.pk_query
+        url=args.pk_url,
+        token=SecretStr(token) if token else None,
+        query=args.pk_query,
+        tool_mapping=mapping,
     )
     results = asyncio.run(run_conformance(target))
     for r in results:

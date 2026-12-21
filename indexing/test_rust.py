@@ -54,3 +54,29 @@ def test_use_list_with_bare_self_binds_the_path_last_segment() -> None:
     graph = extract_graph("rust", "src/lib.rs", chunk_file("rust", "src/lib.rs", source).tree)
     imports = {e.target_symbol_name for e in graph.edges if e.is_import}
     assert {"bar", "Baz"} <= imports
+
+
+def _rust_graph(source: bytes):  # type: ignore[no-untyped-def]
+    return extract_graph("rust", "src/lib.rs", chunk_file("rust", "src/lib.rs", source).tree)
+
+
+def test_turbofish_call_targets_the_function_name() -> None:
+    graph = _rust_graph(b"fn main() { helper::<u32>(); x.parse::<u8>(); }\n")
+    assert {e.target_symbol_name for e in graph.edges if not e.is_import} == {"helper", "parse"}
+
+
+def test_call_of_a_call_result_yields_only_the_inner_call_edge() -> None:
+    graph = _rust_graph(b"fn main() { make()(); }\n")
+    assert [e.target_symbol_name for e in graph.edges if not e.is_import] == ["make"]
+
+
+def test_top_level_use_list_binds_each_leaf() -> None:
+    graph = _rust_graph(b"use {alpha, beta::gamma};\n\nfn main() {}\n")
+    assert {e.target_symbol_name for e in graph.edges if e.is_import} == {"alpha", "gamma"}
+
+
+def test_impl_of_a_generic_type_is_named_after_the_bare_type() -> None:
+    result = chunk_file("rust", "src/lib.rs", b"impl<T> Foo<T> {}\n")
+    names = {c.symbol_name for c in result.chunks}
+    assert "Foo" in names
+    assert "Foo<T>" not in names

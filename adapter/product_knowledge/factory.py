@@ -26,7 +26,7 @@ from adapter.product_knowledge.client import (
     McpProductKnowledgeClient,
     NegotiationCache,
 )
-from review.product_knowledge import TOP_K, ProductKnowledgeError, ProviderOutcome
+from review.product_knowledge import TOP_K, ProductKnowledgeError, ProviderOutcome, ToolMapping
 
 __all__ = ["ProviderClientFactory"]
 
@@ -60,7 +60,12 @@ class ProviderClientFactory:
         self._resolver = resolver
         self._inner = inner_transport
 
-    def __call__(self, endpoint_url: str, credential_ref: str | None) -> McpProductKnowledgeClient:
+    def __call__(
+        self,
+        endpoint_url: str,
+        credential_ref: str | None,
+        tool_mapping: ToolMapping | None = None,
+    ) -> McpProductKnowledgeClient:
         problem = self._credentials.binding_problem(
             credential_ref, endpoint_url, self._policy.endpoint_allowlist
         )
@@ -76,6 +81,7 @@ class ProviderClientFactory:
             gate=self._gate,
             bypass_cache=self._bypass_cache,
             top_k=self._top_k,
+            tool_mapping=tool_mapping,
             resolver=self._resolver,
             inner_transport=self._inner,
         )

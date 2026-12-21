@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -118,6 +119,18 @@ class ProviderCredential:
     def __repr__(self) -> str:  # never let a token reach a log via repr
         """Redacted repr: only the ref, never the token."""
         return f"ProviderCredential(ref={self.ref!r})"
+
+
+_REDIRECT_PATH_RE = re.compile(r"/[A-Za-z0-9/_.~-]{0,100}")
+
+
+def _safe_redirect_path(location: str) -> str | None:
+    """The Location's path only (no host, query or other provider text), or None if not plain."""
+    try:
+        path = urlsplit(location).path
+    except ValueError:
+        return None
+    return path if _REDIRECT_PATH_RE.fullmatch(path) else None
 
 
 async def system_resolver(host: str, port: int) -> list[str]:
@@ -222,6 +235,8 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
         # Filled in as the operation runs; read by the client to classify.
         self.outcome: EgressOutcome | None = None
         self.status: int | None = None
+        # Path of a refused 3xx's Location (never followed): lets the Admin see the fix.
+        self.redirect_path: str | None = None
         self.retry_after_seconds: int | None = None
 
     def permit_origin(self, url: str) -> bool:
@@ -342,6 +357,7 @@ class GuardedTransport(httpx2.AsyncBaseTransport):
 
     async def _reject_redirect(self, response: httpx2.Response) -> None:
         if 300 <= response.status_code < 400:
+            self.redirect_path = _safe_redirect_path(response.headers.get("location", ""))
             await response.aclose()
             raise self._refuse(EgressOutcome.BLOCKED_EGRESS, "redirects are never followed")
 

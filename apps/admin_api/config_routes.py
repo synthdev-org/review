@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from opentelemetry import metrics
 from pydantic import BaseModel
 
+from adapter.product_knowledge.tool_discovery import write_risk_reasons
 from adapter.storage.iam import PostgresAuditLogRepository
 from apps.admin_api.classifier_routes import classifier_audit_view
 from apps.admin_api.dependencies import (
@@ -32,10 +33,12 @@ from apps.admin_api.dependencies import (
     RequireSessionDependency,
 )
 from tenancy.settings import (
+    ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_KEY,
     CLASSIFIER_PROVIDER_KEY,
     PLATFORM_OR_ORG_SCOPE_ONLY_KEYS,
     PRODUCT_KNOWLEDGE_PROVIDER_KEY,
     SETTING_KEY_REGISTRY,
+    TEAM_SCOPE_UNSUPPORTED_KEYS,
     ConfigTree,
     ScopeDescriptorError,
     SettingReferenceError,
@@ -74,8 +77,8 @@ def _provider_audit_view(value: dict[str, object] | None) -> dict[str, object] |
     """Return a reconstructable-but-secret-free summary of a provider setting.
 
     For the audit trail (Amendment A4): endpoint *host*, credential
-    *reference*, enabled and allow_public_repos. Never a token (none is stored here) and
-    never the full URL path.
+    *reference*, enabled, allow_public_repos and tool_mapping. Never a token (none is stored
+    here) and never the full URL path.
     """
     if value is None:
         return None
@@ -86,12 +89,23 @@ def _provider_audit_view(value: dict[str, object] | None) -> dict[str, object] |
             host = (urlsplit(endpoint).hostname or "").lower() or None
         except ValueError:
             host = None
-    return {
+    view: dict[str, object] = {
         "endpoint_host": host,
         "credential_ref": value.get("credential_ref"),
         "enabled": value.get("enabled"),
         "allow_public_repos": value.get("allow_public_repos"),
     }
+    if value.get("tool_mapping"):  # tool/argument names only; absent = the v1 contract
+        view["tool_mapping"] = value["tool_mapping"]
+        mapping = value["tool_mapping"]
+        if isinstance(mapping, dict) and mapping.get("acknowledged_write_risk_tool") is not None:
+            # Who (the audit actor), which tool, and why it was flagged by name (closed codes).
+            name = str(mapping.get("search_tool", ""))
+            view["write_risk_acknowledged"] = {
+                "tool": name,
+                "reasons_from_name": list(write_risk_reasons(name)),
+            }
+    return view
 
 
 # Keys whose writes are audited with a secret-free old/new summary and run their
@@ -99,6 +113,10 @@ def _provider_audit_view(value: dict[str, object] | None) -> dict[str, object] |
 _AUDIT_VIEWS: dict[str, Callable[[dict[str, object] | None], dict[str, object] | None]] = {
     PRODUCT_KNOWLEDGE_PROVIDER_KEY: _provider_audit_view,
     CLASSIFIER_PROVIDER_KEY: classifier_audit_view,
+    # The operator's consent to send provider text to the review LLM (ADR-0018).
+    ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_KEY: lambda v: (
+        None if v is None else {"enabled": v.get("enabled")}
+    ),
 }
 
 
@@ -156,6 +174,10 @@ async def _write_setting(
     if key in PLATFORM_OR_ORG_SCOPE_ONLY_KEYS and (repo_id is not None or team_id is not None):
         _record_write(key, "validation_rejected")
         raise HTTPException(status_code=422, detail="platform_or_org_scope_only")
+    # The classifier's own write hook answers a team write with the more specific org_scope_only.
+    if key in TEAM_SCOPE_UNSUPPORTED_KEYS - {CLASSIFIER_PROVIDER_KEY} and team_id is not None:
+        _record_write(key, "validation_rejected")
+        raise HTTPException(status_code=422, detail="team_scope_not_supported")
 
     metadata: dict[str, object] = {"scope": scope, "key": key}
     try:

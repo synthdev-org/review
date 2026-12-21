@@ -11,7 +11,7 @@ import type { ConfigTree, ProductKnowledgeCredential, TestConnectionStatus } fro
 import { OrganizationsScreen, PlatformConfigScreen } from "./Config";
 import { ProductKnowledgePanel } from "./ProductKnowledgePanel";
 import { SETTING_KEYS } from "../api/types";
-import { PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE } from "./productKnowledgeCopy";
+import { ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP, PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE } from "./productKnowledgeCopy";
 
 const getConfig = vi.fn();
 const setConfig = vi.fn();
@@ -100,6 +100,30 @@ describe("PlatformConfigScreen", () => {
       })
     );
     expect(await screen.findByTestId("notice")).toHaveTextContent(/saved memory_suppression_enabled/i);
+  });
+
+  it("Admin: the architecture product-knowledge option is listed, shows its help, and saves {enabled:true}", async () => {
+    getConfig.mockResolvedValue(emptyTree);
+    setConfig.mockResolvedValue({ org_id: null, repo_id: null, team_id: null, key: "architecture_use_product_knowledge", value: { enabled: true } });
+    const { container } = render(<PlatformConfigScreen />);
+    await screen.findByRole("heading", { level: 1, name: "Platform settings" });
+
+    const select = document.querySelector<HTMLSelectElement>("select[id^='setting-key-']")!;
+    expect(Array.from(select.options).map((o) => o.value)).toContain("architecture_use_product_knowledge");
+    fireEvent.change(select, { target: { value: "architecture_use_product_knowledge" } });
+
+    const help = screen.getByText(ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP);
+    expect(help.textContent).toMatch(/configured/);
+    expect(help.textContent).toMatch(/Product knowledge panel/);
+    expect(help.textContent).toMatch(/review LLM endpoint/);
+    expect(help.textContent).toMatch(/advisory/);
+    expect(help.textContent).toMatch(/never evidence/);
+    expect(await axe(container)).toHaveNoViolations();
+
+    fireEvent.click(screen.getAllByRole("button", { name: /save setting/i })[0]);
+    await waitFor(() =>
+      expect(setConfig).toHaveBeenCalledWith("platform", "architecture_use_product_knowledge", { enabled: true })
+    );
   });
 
   it("Admin: a 401 mid-save (expired/revoked session) routes back to login instead of showing a generic error", async () => {
@@ -389,6 +413,15 @@ describe("ProductKnowledgePanel", () => {
     expect(screen.getAllByTestId("pk-effective-preview")).toHaveLength(2);
   });
 
+  it("the team scope card does not offer the architecture product-knowledge setting", async () => {
+    await renderPanel(orgTree(), "o1");
+    const selects = Array.from(document.querySelectorAll<HTMLSelectElement>("select[id^='setting-key-']"));
+    const team = selects.find((s) => s.id === "setting-key-team:o1:t1")!;
+    expect(Array.from(team.options).map((o) => o.value)).not.toContain("architecture_use_product_knowledge");
+    const repo = selects.find((s) => s.id === "setting-key-repo:o1:r1")!;
+    expect(Array.from(repo.options).map((o) => o.value)).toContain("architecture_use_product_knowledge");
+  });
+
   it("saves the form value and maps a 422 to the field with focus + aria", async () => {
     const { ApiError } = await import("../api/client");
     await renderPanel(platformTree(null));
@@ -511,7 +544,7 @@ describe("ProductKnowledgePanel", () => {
     expect(statusRegion).toHaveTextContent(/testing connection/i);
     expect(screen.getByRole("button", { name: /testing/i })).toBeDisabled();
     expect(testConnection).toHaveBeenCalledWith(
-      "https://wiki.example.com/mcp", "wiki-prod", expect.any(AbortSignal)
+      "https://wiki.example.com/mcp", "wiki-prod", expect.any(AbortSignal), undefined, { discoverTools: true }
     );
 
     resolve({ status: "ok", message: "Connected: fine.", negotiated_version: "1", latency_ms: 12 });
@@ -578,7 +611,6 @@ describe("ProductKnowledgePanel", () => {
   it.each<[TestConnectionStatus, string]>([
     ["blocked_by_policy", "Blocked by policy message"],
     ["unreachable", "Unreachable message"],
-    ["no_contract", "No contract message"],
     ["malformed", "Malformed message"],
     ["auth_failed", "Auth failed message"],
     ["unsupported_version", "Unsupported message"],
@@ -589,7 +621,16 @@ describe("ProductKnowledgePanel", () => {
     fireEvent.click(testButton());
     const shown = await screen.findByText(message);
     expect(shown.closest("[role=alert]")).not.toBeNull();
-    expect(shown.closest("[role=alert]")).toHaveTextContent(status);
+    expect(shown.closest("[role=alert]")).toHaveTextContent(status.replace(/_/g, " "));
+  });
+
+  it("shows no_contract as a plain status (a normal result for a plain MCP server), not an alert", async () => {
+    testConnection.mockResolvedValue({ status: "no_contract", message: "No contract message" });
+    await renderPanel();
+    fireEvent.click(testButton());
+    const shown = await screen.findByText(/No contract message/);
+    expect(shown.closest("[role=alert]")).toBeNull();
+    expect(shown.closest("[role=status]")).toHaveTextContent("no contract");
   });
 
   it("renders deprecated_version as a success in the status region, not an alert", async () => {
@@ -604,7 +645,7 @@ describe("ProductKnowledgePanel", () => {
     const text = await screen.findByText(/deprecated contract version/i);
     expect(text.closest("[role=status]")).not.toBeNull();
     expect(text.closest("[role=alert]")).toBeNull();
-    expect(text.closest("[role=status]")).toHaveTextContent("deprecated_version");
+    expect(text.closest("[role=status]")).toHaveTextContent("deprecated version");
   });
 
   it("renders a non-422/429 failure of the test request as a generic alert", async () => {

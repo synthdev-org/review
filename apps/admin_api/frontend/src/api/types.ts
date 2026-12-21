@@ -161,7 +161,11 @@ export interface SettingRow {
 // hand, same rationale as the rest of this file. `product_knowledge_provider`
 // is deliberately NOT here: its value has a multi-field shape the generic
 // form cannot build, so it is only ever written by ProductKnowledgePanel.
-export const SETTING_KEYS = ["memory_suppression_enabled", "findings_severity_threshold"] as const;
+export const SETTING_KEYS = [
+  "memory_suppression_enabled",
+  "findings_severity_threshold",
+  "architecture_use_product_knowledge",
+] as const;
 export type SettingKey = (typeof SETTING_KEYS)[number];
 
 export const PRODUCT_KNOWLEDGE_PROVIDER_KEY = "product_knowledge_provider";
@@ -186,6 +190,50 @@ export type TestConnectionStatus =
   | "deprecated_version"
   | "timeout";
 
+export type DiscoveryReason =
+  | "name_search_word"
+  | "desc_search_word"
+  | "has_query_arg"
+  | "has_top_k_arg"
+  | "read_only_hint"
+  | "write_word"
+  | "destructive_hint"
+  | "not_read_only_hint";
+export interface DiscoveredToolParam {
+  name: string;
+  type: string;
+  required: boolean;
+  description: string | null;
+  selectable: boolean;
+}
+export interface DiscoveredTool {
+  name: string;
+  description: string | null;
+  params: DiscoveredToolParam[];
+  params_truncated: boolean;
+  write_risk: boolean;
+  score: number;
+  reasons: DiscoveryReason[];
+  selectable: boolean;
+  query_arg: string | null;
+  top_k_arg: string | null;
+  definition_sha256: string;
+}
+export interface ToolSuggestion {
+  search_tool: string;
+  query_arg: string;
+  top_k_arg: string | null;
+  confidence: "high" | "medium";
+}
+// Provider text: capped and sanitised by the server, but still untrusted. Render as text only.
+export interface ToolDiscovery {
+  status: "ok" | "empty" | "failed";
+  tools: DiscoveredTool[];
+  total_tools: number;
+  truncated: boolean;
+  suggestion: ToolSuggestion | null;
+}
+
 export interface TestConnectionResult {
   status: TestConnectionStatus;
   message: string;
@@ -193,6 +241,9 @@ export interface TestConnectionResult {
   provider_supported_versions?: string[] | null;
   tools_present?: string[] | null;
   latency_ms?: number | null;
+  discovery?: ToolDiscovery | null;
+  // sha256 of the mapped tool's live definition (mapped mode, after a successful call).
+  mapped_tool_sha256?: string | null;
 }
 
 // --- Model routing ---

@@ -236,11 +236,18 @@ export function getProductKnowledgeCredentials(): Promise<ProductKnowledgeCreden
 export function testProductKnowledgeConnection(
   endpointUrl: string,
   credentialRef: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  toolMapping?: Record<string, unknown>,
+  opts?: { discoverTools?: boolean }
 ): Promise<TestConnectionResult> {
   return apiRequest<TestConnectionResult>("/product-knowledge/test-connection", {
     method: "POST",
-    body: { endpoint_url: endpointUrl, credential_ref: credentialRef },
+    body: {
+      endpoint_url: endpointUrl,
+      credential_ref: credentialRef,
+      ...(toolMapping ? { tool_mapping: toolMapping } : {}),
+      ...(opts?.discoverTools ? { discover_tools: true } : {}),
+    },
     signal,
   });
 }

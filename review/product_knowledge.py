@@ -26,6 +26,7 @@ this module).
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import re
@@ -33,7 +34,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Final, Literal, Protocol
+from typing import Annotated, Any, Final, Literal, Protocol
 from urllib.parse import SplitResult, quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -56,6 +57,7 @@ __all__ = [
     "URL_MAX_CHARS",
     "ContractDeclaration",
     "ContractRequest",
+    "DiscoveredTool",
     "EffectiveProvider",
     "EffectiveProviderResolver",
     "FetchRequest",
@@ -72,15 +74,25 @@ __all__ = [
     "ProviderItem",
     "ProviderOpener",
     "ProviderOutcome",
+    "RawTool",
     "RelatedRequest",
     "SearchItem",
     "SearchRequest",
     "SearchResponse",
+    "ToolCatalog",
+    "ToolDiscovery",
+    "ToolListing",
+    "ToolMapping",
+    "ToolParam",
+    "ToolSuggestion",
+    "adapt_foreign_results",
     "assemble_product_knowledge",
     "formulate_query",
     "normalize_fetch",
     "normalize_results",
+    "payload_from_content",
     "product_knowledge_prompt_payload",
+    "sanitize_line",
     "sanitize_url",
     "should_query",
     "url_display",
@@ -281,8 +293,9 @@ class ProviderOutcome(StrEnum):
     """Closed set of per-job provider-branch outcomes (the ``outcome`` metric label).
 
     ``credential_unavailable``, ``blocked_egress``, ``unsupported_version``,
-    ``auth_failed`` and ``redaction_disabled`` are config-class values: warned,
-    not just counted.
+    ``auth_failed``, ``write_risk_blocked``, ``tool_definition_changed`` and
+    ``redaction_disabled`` are config-class
+    values: warned, not just counted.
     """
 
     OK = "ok"
@@ -304,6 +317,10 @@ class ProviderOutcome(StrEnum):
     MALFORMED = "malformed"
     OVERSIZED = "oversized"
     PROVIDER_ERROR = "provider_error"
+    # A mapped tool looks like it changes data and the Admin has not acknowledged that.
+    WRITE_RISK_BLOCKED = "write_risk_blocked"
+    # The mapped tool's live definition no longer matches the hash the Admin pinned.
+    TOOL_DEFINITION_CHANGED = "tool_definition_changed"
 
 
 class ProductKnowledgeError(Exception):
@@ -313,12 +330,156 @@ class ProductKnowledgeError(Exception):
     sensitive can ride an exception message or a log line.
     """
 
-    def __init__(self, outcome: ProviderOutcome, status_code: int | None = None) -> None:
-        """Record the closed ``outcome`` and the optional HTTP ``status_code``."""
+    def __init__(
+        self,
+        outcome: ProviderOutcome,
+        status_code: int | None = None,
+        reasons: tuple[str, ...] = (),
+        redirect_path: str | None = None,
+    ) -> None:
+        """Record the closed ``outcome``, the optional HTTP ``status_code`` and reason codes."""
         super().__init__(outcome.value)
         self.outcome = outcome
+        # Closed reason codes (for example the write-risk codes); never provider text.
+        self.reasons = reasons
         # The provider's HTTP status when one was seen (a number, never text).
         self.status_code = status_code
+        # Path-only (charset-checked by the egress guard) of a refused redirect's Location.
+        self.redirect_path = redirect_path
+
+
+# Strict charsets for admin-supplied names (kept in step with
+# ``tenancy.settings.ToolMappingSetting``, which validates the stored value).
+TOOL_NAME_PATTERN: Final = r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+ARG_NAME_PATTERN: Final = r"^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+SHA256_PATTERN: Final = r"^[0-9a-f]{64}$"
+
+
+class ToolMapping(BaseModel):
+    """Admin-chosen names for a provider that is not a v1 contract server.
+
+    Its presence switches the client to *mapped mode*: no ``product_knowledge_contract``
+    negotiation, no fetch, and the one search call is ``search_tool`` with
+    ``{query_arg: <review-built query>, top_k_arg: <top_k>}`` only. Names come
+    from the setting, never from the LLM or the provider.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    search_tool: Annotated[str, StringConstraints(pattern=TOOL_NAME_PATTERN)]
+    query_arg: Annotated[str, StringConstraints(pattern=ARG_NAME_PATTERN)] = "query"
+    # ``None``: the provider's tool takes no result-count argument.
+    # Default none: a tool that does not take it (qdrant-find) rejects an unknown argument.
+    top_k_arg: Annotated[str, StringConstraints(pattern=ARG_NAME_PATTERN)] | None = None
+    # The tool the Admin accepted as possibly changing data. Effective only while it equals
+    # ``search_tool`` (see ``write_risk_acknowledged``); the client then skips its write-risk
+    # refusal (every call still sends only the mapped arguments).
+    acknowledged_write_risk_tool: (
+        Annotated[str, StringConstraints(pattern=TOOL_NAME_PATTERN)] | None
+    ) = None
+    # sha256 of the reviewed tool definition (``tool_definition_sha256``); a live definition
+    # that differs is refused (``tool_definition_changed``). ``None``: not pinned.
+    pinned_definition_sha256: Annotated[str, StringConstraints(pattern=SHA256_PATTERN)] | None = (
+        None
+    )
+
+    @property
+    def write_risk_acknowledged(self) -> bool:
+        return self.acknowledged_write_risk_tool == self.search_tool
+
+
+# --- Tool discovery (Admin test-connection; ADR-0018 amendment) ----------------
+# Plain data only. Everything here is UNTRUSTED provider text once ranked; it is
+# capped and sanitised by the adapter's tool-discovery ranking and is
+# only ever shown to an Admin, never put in an LLM prompt or a log.
+
+
+class RawTool(BaseModel):
+    """One tool as the provider declared it (not yet sanitised)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    description: str | None = None
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    read_only_hint: bool | None = None
+    destructive_hint: bool | None = None
+    # The provider's full annotations object (camelCase keys), kept only to hash the definition.
+    annotations: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolListing(BaseModel):
+    """What ``tools/list`` returned; ``more`` when the provider paged (only page one is read)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tools: list[RawTool]
+    more: bool = False
+
+
+class ToolCatalog(Protocol):
+    """Lists a provider's tools. Read-only: never calls one."""
+
+    async def list_tools(self) -> ToolListing:
+        """Return the provider's first page of tools."""
+
+
+DiscoveryReason = Literal[
+    "name_search_word",
+    "desc_search_word",
+    "has_query_arg",
+    "has_top_k_arg",
+    "read_only_hint",
+    "write_word",
+    "destructive_hint",
+    "not_read_only_hint",
+]
+
+
+class ToolParam(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    type: Literal["string", "integer", "number", "boolean", "array", "object", "other"]
+    required: bool
+    description: str | None
+    selectable: bool
+
+
+class DiscoveredTool(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    description: str | None
+    params: list[ToolParam]
+    params_truncated: bool
+    write_risk: bool
+    score: int
+    reasons: list[DiscoveryReason]
+    selectable: bool
+    query_arg: str | None = None
+    top_k_arg: str | None = None
+    # Canonical sha256 of the full definition (``tool_definition_sha256``), for pinning.
+    definition_sha256: str
+
+
+class ToolSuggestion(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    search_tool: str
+    query_arg: str
+    top_k_arg: str | None
+    confidence: Literal["high", "medium"]
+
+
+class ToolDiscovery(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    status: Literal["ok", "empty", "failed"]
+    tools: list[DiscoveredTool] = Field(default_factory=list)
+    total_tools: int = 0
+    truncated: bool = False
+    suggestion: ToolSuggestion | None = None
 
 
 class EffectiveProvider(BaseModel):
@@ -335,6 +496,7 @@ class EffectiveProvider(BaseModel):
     credential_ref: str | None = None
     allow_public_repos: bool = False
     issue_key_prefixes: tuple[str, ...] = ()
+    tool_mapping: ToolMapping | None = None
 
 
 class ProductKnowledgeProvider(Protocol):
@@ -364,8 +526,13 @@ class ProviderOpener(Protocol):
     re-checks the host binding, raising ``credential_unavailable``).
     """
 
-    def __call__(self, endpoint_url: str, credential_ref: str | None) -> ProductKnowledgeProvider:
-        """Open a provider client for ``endpoint_url``."""
+    def __call__(
+        self,
+        endpoint_url: str,
+        credential_ref: str | None,
+        tool_mapping: ToolMapping | None = None,
+    ) -> ProductKnowledgeProvider:
+        """Open a provider client for ``endpoint_url`` (mapped mode when ``tool_mapping``)."""
 
 
 class EffectiveProviderResolver(Protocol):
@@ -451,6 +618,15 @@ def _clean_text(text: str, *, keep_newlines: bool = False) -> str:
 
 def _clean_line(text: str, limit: int) -> str:
     return " ".join(_clean_text(text).split())[:limit]
+
+
+def sanitize_line(text: str, limit: int) -> str:
+    """NFKC, strip control/format/bidi chars, collapse whitespace, cut at ``limit`` (ellipsis).
+
+    For UNTRUSTED provider text shown to an Admin (tool discovery); never for prompts.
+    """
+    line = " ".join(_clean_text(unicodedata.normalize("NFKC", text[: limit * 4])).split())
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "\u2026"
 
 
 def _parse_http_url(url: str) -> tuple[SplitResult, str, int | None] | None:
@@ -635,6 +811,131 @@ def normalize_fetch(raw: object, fallback: ProviderItem) -> ProviderItem:
     if not cleaned.strip():
         return fallback
     return fallback.model_copy(update={"content": cleaned})
+
+
+# --- Tolerant intake of non-contract providers (mapped mode) -------------------
+
+_CONTAINER_KEYS: Final = (
+    "results",
+    "items",
+    "documents",
+    "chunks",
+    "hits",
+    "matches",
+    "records",
+    "data",
+)
+_ID_KEYS: Final = ("id", "doc_id", "document_id", "uuid", "uri", "url", "link")
+_TITLE_KEYS: Final = ("title", "name", "heading", "document_title", "file", "path")
+_TEXT_KEYS: Final = (
+    "snippet",
+    "text",
+    "content",
+    "chunk",
+    "body",
+    "excerpt",
+    "passage",
+    "page_content",
+    "summary",
+)
+_URL_KEYS: Final = ("url", "uri", "link", "source_url", "href", "source")
+_TYPE_KEYS: Final = ("source_type", "type", "kind")
+_UPDATED_KEYS: Final = ("updated_at", "last_modified", "modified", "updated")
+_FOREIGN_MAX_ITEMS: Final = TOP_K
+
+
+def _alias(raw: Mapping[str, object], keys: Sequence[str]) -> str | None:
+    """First non-empty string under ``keys`` in ``raw``, else in its ``metadata`` mapping."""
+    meta = raw.get("metadata")
+    for source in (raw, meta if isinstance(meta, Mapping) else {}):
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return None
+
+
+# mcp-server-qdrant: a list of strings, a "Results for the query ..." header first, then
+# ``<entry><content>text</content><metadata>{json}</metadata></entry>`` per hit.
+_HEADER_RE: Final = re.compile(r"Results for the query\b")
+_ENTRY_RE: Final = re.compile(
+    r"\s*<entry>\s*<content>(?P<text>.*?)</content>\s*(?:<metadata>(?P<meta>.*?)</metadata>\s*)?</entry>\s*",
+    re.DOTALL,
+)
+
+
+def _unwrap_entry(text: str) -> dict[str, object]:
+    """``{"text", "metadata"}`` from a markup-wrapped entry; any other string is plain text."""
+    entry = _ENTRY_RE.fullmatch(text)
+    if entry is None:
+        return {"text": text}
+    meta: object = None
+    # Unreadable metadata: keep the text, lose title/url.
+    with contextlib.suppress(ValueError, RecursionError):
+        meta = json.loads(entry["meta"]) if entry["meta"] else None
+    return {"text": entry["text"], "metadata": meta if isinstance(meta, dict) else {}}
+
+
+def _adapt_item(raw: object, index: int) -> object:
+    """Map one foreign result onto the v1 item shape (an unusable one is left to be dropped)."""
+    if isinstance(raw, str):
+        raw = _unwrap_entry(raw)
+    if not isinstance(raw, Mapping):
+        return raw
+    text = _alias(raw, _TEXT_KEYS)
+    if text is None:
+        return raw
+    url = _alias(raw, _URL_KEYS)
+    if url is not None and not url.startswith(("http://", "https://")):
+        url = None  # a label such as "source": "confluence", not a link
+    title = _alias(raw, _TITLE_KEYS) or url or " ".join(text.split())[:80]
+    return {
+        "id": _alias(raw, _ID_KEYS) or f"item-{index}",
+        "title": title,
+        "snippet": text,
+        "source_type": _alias(raw, _TYPE_KEYS) or "other",
+        "url": url,
+        "updated_at": _alias(raw, _UPDATED_KEYS),
+    }
+
+
+def adapt_foreign_results(raw: object) -> dict[str, object]:
+    """Reshape a non-contract search payload into ``{"results": [v1 item, ...]}``.
+
+    Accepts a bare list or an object holding the list under a common key;
+    common field aliases (text/content/chunk -> snippet, uri/link/source -> url,
+    ...) are mapped. Output still goes through ``normalize_results`` (caps,
+    sanitizers, dropping malformed items) like a contract provider's. A payload
+    with no recognisable list yields a shape ``normalize_results`` calls malformed.
+    """
+    results: object = raw
+    if isinstance(raw, Mapping):
+        results = next((v for k in _CONTAINER_KEYS if isinstance(v := raw.get(k), list)), None)
+    if not isinstance(results, list):
+        return {}
+    if results and isinstance(results[0], str) and _HEADER_RE.match(results[0]):
+        results = results[1:]
+    return {
+        "results": [_adapt_item(item, i) for i, item in enumerate(results[:_FOREIGN_MAX_ITEMS])]
+    }
+
+
+def payload_from_content(structured: object | None, texts: Sequence[str]) -> object | None:
+    """``structuredContent`` when present, else the first text block holding a JSON object/array."""
+    if isinstance(structured, Mapping) and set(structured) == {"result"}:
+        # FastMCP wraps a bare str/list return as {"result": ...}; look inside it.
+        inner = structured["result"]
+        return payload_from_content(None, [inner]) if isinstance(inner, str) else inner
+    if structured is not None:
+        return structured
+    for text in texts:
+        try:
+            parsed = json.loads(text)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(parsed, dict | list):
+            return parsed
+    return None
 
 
 # --- Assembly -----------------------------------------------------------------

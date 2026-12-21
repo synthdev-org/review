@@ -1601,3 +1601,30 @@ async def test_amain_propagates_dispatch_loop_exception_unwrapped_and_cancels_he
         meter_provider.shutdown()
 
     assert heartbeat_cancelled.is_set()
+
+
+def test_main_wires_the_fail_closed_knowledge_resolver_into_the_architecture_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-0018: if the gate argument were dropped, the feature would stay silently off."""
+    from review.architecture_review import ArchitectureReviewStep
+    from tenancy.architecture_use_product_knowledge import FailClosedArchitectureKnowledgeResolver
+
+    monkeypatch.setenv("REVIEW_WORKER_ENVIRONMENT", "development")
+    monkeypatch.setattr(worker_main, "_build_llm_client", lambda settings: _FakeLLMClient())
+    monkeypatch.setattr(worker_main, "_run_dispatch_loop_forever", _noop_dispatch_loop_forever)
+    registries: list[StepRegistry] = []
+    original = worker_main._build_review_registry
+
+    def _capturing(*args: Any, **kwargs: Any) -> StepRegistry:
+        registry = original(*args, **kwargs)
+        registries.append(registry)
+        return registry
+
+    monkeypatch.setattr(worker_main, "_build_review_registry", _capturing)
+
+    main()
+
+    step = registries[0]._by_name["architecture_review"]
+    assert isinstance(step, ArchitectureReviewStep)
+    assert isinstance(step._knowledge_gate, FailClosedArchitectureKnowledgeResolver)

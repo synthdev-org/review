@@ -188,8 +188,10 @@ def record_product_knowledge_call(
 ) -> None:
     """Record one provider call on the shared instruments.
 
-    ``origin`` is the closed set {"worker", "test_connection"}; the Admin API's test-connection
-    path uses this too so both appear on one dashboard row.
+    ``operation`` is the closed set {"contract", "search", "fetch", "job", "tools"} (``tools``:
+    the Admin's read-only tool discovery); ``origin`` is the closed set {"worker",
+    "test_connection"}; the Admin API's test-connection path uses this too so both appear on one
+    dashboard row.
     """
     attributes = {
         "operation": operation,
@@ -215,6 +217,8 @@ _PK_CONFIG_CLASS: Final = frozenset(
         ProviderOutcome.BLOCKED_EGRESS,
         ProviderOutcome.UNSUPPORTED_VERSION,
         ProviderOutcome.AUTH_FAILED,
+        ProviderOutcome.WRITE_RISK_BLOCKED,
+        ProviderOutcome.TOOL_DEFINITION_CHANGED,
         ProviderOutcome.REDACTION_DISABLED,
     }
 )
@@ -410,6 +414,7 @@ class _ProviderTrace:
     duration_ms: int = 0
     started_ns: int = 0
     status_code: int | None = None
+    reasons: tuple[str, ...] = ()  # closed reason codes (write-risk); never provider text
     items: tuple[ProviderItem, ...] = field(default_factory=tuple)
 
 
@@ -853,6 +858,7 @@ class ContextBuilderStep:
         except ProductKnowledgeError as exc:
             trace_.outcome = exc.outcome
             trace_.status_code = exc.status_code
+            trace_.reasons = exc.reasons
         except Exception as exc:
             # Deliberately broad (the branch itself never
             # raises): an optional feature must not fail a review. Only
@@ -896,7 +902,11 @@ class ContextBuilderStep:
         keys = filter_issue_keys(parsed.pr_issue_keys, setting.issue_key_prefixes)
         # Raises credential_unavailable on a missing/unbound credential,
         # before any DNS or network.
-        provider = opener(setting.endpoint_url, setting.credential_ref)
+        provider = (
+            opener(setting.endpoint_url, setting.credential_ref, setting.tool_mapping)
+            if setting.tool_mapping
+            else opener(setting.endpoint_url, setting.credential_ref)
+        )
         redactor = self._provider_redactor
         if redactor is None or isinstance(redactor, NoOpTextRedactor):
             trace_.outcome = ProviderOutcome.REDACTION_DISABLED
@@ -1066,6 +1076,8 @@ class ContextBuilderStep:
             "item_count": item_count,
             "bytes": total_bytes,
         }
+        if trace_.reasons:
+            log_extra["reasons"] = ",".join(trace_.reasons)
         if outcome in _PK_CONFIG_CLASS:
             logger.warning("product_knowledge degraded", extra=log_extra)
         elif outcome is ProviderOutcome.NOT_CONFIGURED:

@@ -275,7 +275,8 @@ the review is otherwise unchanged.
 
 - **Must:** US-A1, US-A2, US-A3, US-A5, US-A6, US-A9, US-A11, US-A12, US-A13,
   US-A15, US-A17, US-A18, US-A19, US-A20.
-- **Should:** US-A4, US-A7, US-A8, US-A10, US-A14, US-A16, US-A21.
+- **Should:** US-A4, US-A7, US-A8, US-A10, US-A14, US-A16, US-A21, US-A22, US-A23,
+  US-A24, US-A25.
 - **Could / first to cut:** extra telemetry attributes, severity-cap tuning,
   per-language resolution beyond the simple cases.
 
@@ -509,6 +510,62 @@ does not refill with the same noise.
 - *Given* an inference failure, *then* only that job fails, no partial proposals
   are written, and reviews are unaffected.
 
+**US-A22: The Admin controls the use of product knowledge.**
+As an Admin, I want a switch for using the product-knowledge provider in
+architecture review, so that provider text reaches the review LLM only when I
+allow it. Decided in [ADR-0018](../adr/0018-external-rag-augments-architecture-review.md).
+
+- *Given* a configured provider and the switch off or never set, *when* a review
+  runs, *then* the question-pass prompt has no provider text and is
+  byte-identical to the prompt without the feature.
+- *Given* the switch on and the Context Builder returned provider items, *then*
+  the prompt has a fenced section "Architecture knowledge (<provider name>)"
+  between the related code and the diff, and the system prompt says the section
+  is advisory data.
+- *Given* the setting `architecture_use_product_knowledge` (`{"enabled": bool}`),
+  *then* an Admin can set it at platform, org or repo scope (the narrowest wins);
+  a team-scope write returns 422 `team_scope_not_supported`; a missing or invalid
+  row, a store error or a timeout read as off.
+- *Given* the Admin opens **Configuration**, *then* the setting is listed with
+  help text that says it needs a configured provider, that the text goes to the
+  review LLM, and that it is advisory only.
+
+**US-A23: Provider text is never evidence.**
+As a repo owner, I want every finding anchored to code, so that a stale wiki page
+cannot fail a PR on its own.
+
+- *Given* a finding that cites only a provider item, *when* the evidence filter
+  runs, *then* the finding is dropped and counted in `dropped_no_evidence_total`.
+- *Given* a finding that cites a code item (and a provider item), *then* it is
+  kept with the code item as its only evidence, and its message may name the
+  provider's convention. The prompt rows carry no provider ids.
+
+**US-A24: Provider text is untrusted.**
+As an operator, I want retrieved text treated as data, so that a poisoned page
+cannot steer the review.
+
+- *Given* a provider snippet that holds instructions, a fence-breaking line or a
+  secret, *when* the prompt is built, *then* it stays inside the fence, the
+  secret is redacted, and an item over the size cap is dropped.
+- *Given* such a snippet, *then* the step's output is unchanged by the
+  instruction.
+- *Given* a model message that echoes a provider link, image, HTML or URL that
+  is not in the diff or the shown evidence, *then* the posted message holds
+  only the link text (URLs become `[link removed]`). With the switch off the
+  message is untouched.
+
+**US-A25: A missing or failing provider changes nothing.**
+As a repo owner, I want the review to run as before when provider knowledge is
+unavailable, so that the feature is never a new way to fail.
+
+- *Given* the switch on and no provider text (no provider, a disabled or
+  skipped provider, an unknown contract version, a timeout, an empty result),
+  *or* a switch read that errors or times out (5 seconds), *then* the prompt
+  equals the switch-off prompt and the job succeeds.
+- *Given* the switch on but no section is added, *then* the step logs
+  `knowledge gate on but no section` with the job id and a `reason`, and never
+  logs provider text.
+
 ## Non-Functional Requirements
 
 ### Performance, Security, Reliability, Scale
@@ -726,10 +783,27 @@ Postgres via `testcontainers-python`.
 | US-A19 | Create/edit/validate/disable/delete-confirm | Component | `apps/admin_api/frontend/src/screens/ArchitectureRules.test.tsx` |
 | US-A20 | Pending first with evidence; approve, reject, bulk | Component | `apps/admin_api/frontend/src/screens/ArchitectureRules.test.tsx` |
 | US-A21 | Rejected pair not re-proposed; cap; failure writes nothing | Integration | `apps/worker/test_architecture_rule_inference.py` |
+| US-A22 | Gate on: labelled fenced section between related code and diff, second system prompt; gate off or absent: prompt equals baseline | Integration | `review/test_architecture_review_step.py::test_us_a22_gate_on_adds_a_labelled_fenced_section_and_off_is_byte_identical` |
+| US-A22 | Setting validation (strict bool, registry, team scope unsupported) | Unit | `tenancy/test_settings.py::TestArchitectureUseProductKnowledgeSetting` |
+| US-A22 | Fail-closed reader: absent, org, repo, other repo, invalid row, error, timeout | Unit | `tenancy/test_architecture_use_product_knowledge.py` |
+| US-A22 | Repo row wins and is isolated per repo; org row applies to every repo; default off | Integration | `adapter/storage/test_architecture_use_product_knowledge_integration.py` (`@integration`) |
+| US-A22 | Config API: repo, org, platform write OK; team write 422 | Integration | `apps/admin_api/test_config_routes.py::test_architecture_use_product_knowledge_is_accepted_at_repo_org_platform_not_team` |
+| US-A22 | Option listed, help text shown, save sends `{enabled: true}` | Component | `apps/admin_api/frontend/src/screens/Config.test.tsx` |
+| US-A23 | Provider-id-only finding dropped and counted; provider + code id keeps code id only | Integration | `review/test_architecture_review_step.py::test_us_a23_provider_text_is_never_evidence` |
+| US-A24 | Hostile text fenced, secret redacted, oversized item dropped, output unchanged | Integration | `review/test_architecture_review_step.py::test_us_a24_provider_text_is_fenced_redacted_and_capped` |
+| US-A24 | Echoed provider links, images, HTML and URLs neutralised unless in the diff or shown evidence; off path untouched | Integration | `review/test_architecture_review_step.py::test_us_a24_provider_links_html_and_urls_never_reach_a_posted_finding` |
+| US-A24 | Neutraliser cases; renderer label, fence, caps (non-Latin text), failure cases | Unit | `review/test_architecture_review_knowledge.py` |
+| US-A25 | Step side: no section, empty, gate error, gate timeout, redactor failure: prompt equals off prompt, job succeeds, log line with job id | Integration | `review/test_architecture_review_step.py::test_us_a25_missing_or_failing_provider_changes_nothing`, `::test_us_a25_a_failing_redactor_drops_the_section_and_keeps_the_pass` |
+| US-A25 | Provider side: timeout, bad contract version, disabled and other failure classes leave the code context and the job intact (the bundle then has no section, which the step case above covers) | Integration | `review/test_context_builder_step.py::test_every_provider_failure_class_leaves_code_context_and_completes`, `::test_kill_switch_with_a_configured_provider_reports_disabled_and_calls_nothing` |
+| US-A22 | Worker wires the fail-closed resolver into the architecture step | Unit | `apps/worker/test_main.py::test_main_wires_the_fail_closed_knowledge_resolver_into_the_architecture_step` |
+| US-A22 | Audit row records old and new `enabled` | Integration | `apps/admin_api/test_config_routes.py::test_architecture_use_product_knowledge_audit_records_old_and_new_enabled` |
+| Mapped provider | Mapped client over fakes: arguments sent, shapes adapted, missing tool, unusable payloads (no real-transport mapped test; not claimed) | Unit | `adapter/product_knowledge/test_client_mapped.py`, `review/test_product_knowledge.py` |
+| Mapped provider | A mapped provider feeds the section from a text result | Integration | `review/test_context_builder_step.py::test_a_mapped_non_contract_provider_feeds_the_section_from_a_text_result` |
 | Imports | `extract_module_imports` across every import form, five languages | Unit | `indexing/test_module_imports.py` |
 | Imports | Rust chunking and graph extraction | Unit | `indexing/test_rust.py` |
 | Persist | Imports written, replaced and deleted with the file's other rows | Integration | `adapter/storage/test_indexing_repository.py` (`@integration`) |
 | All | Compose stack: PR adding a forbidden import → posted rule finding; PR with no rules → unchanged | E2E | `tests/e2e/test_architecture_review.py` |
+| US-A22 | Gate set through the real Admin API config route (repo scope): unset and off keep provider text out of the question-pass prompt, on adds the fenced `Architecture knowledge (<name>)` section, off again removes it; team scope 422. | E2E | `tests/e2e/test_architecture_knowledge.py` |
 
 Failure-mode E2E additions (per `testing.md`): LLM timeout inside the step still
 posts the ordinary review and any boundary findings.

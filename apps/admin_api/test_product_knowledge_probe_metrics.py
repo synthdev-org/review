@@ -16,7 +16,7 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from apps.admin_api.product_knowledge_routes import ProbeRequest, _probe
-from review.product_knowledge import NegotiationResult
+from review.product_knowledge import NegotiationResult, ToolListing
 
 
 class _OkProvider:
@@ -33,6 +33,12 @@ class _OkProvider:
     async def fetch(self, item_id: str) -> object:
         raise AssertionError("not used")
 
+    write_risk_seen: tuple[str, ...] = ()
+    definition_sha256_seen: str | None = None
+
+    async def list_tools(self) -> ToolListing:
+        return ToolListing(tools=[])
+
 
 @pytest.fixture
 def reader(reset_otel_global_providers: None) -> Iterator[InMemoryMetricReader]:
@@ -47,8 +53,8 @@ def reader(reset_otel_global_providers: None) -> Iterator[InMemoryMetricReader]:
 async def test_probe_records_call_metrics_with_test_connection_origin(
     reader: InMemoryMetricReader,
 ) -> None:
-    status, _ = await _probe(
-        lambda url, ref: _OkProvider(),
+    status, _, _ = await _probe(
+        lambda url, ref, mapping=None: _OkProvider(),
         ProbeRequest(endpoint_url="https://wiki.example.com/mcp", credential_ref=None),
         lambda: 0.0,
     )

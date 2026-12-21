@@ -48,13 +48,14 @@ _OWNER_REPO = "acme/arch-review-e2e"
 _INSTALLATION_ID = 987657
 _WEBHOOK_SECRET = "e2e-test-webhook-secret"
 _WAIT_TIMEOUT_SECONDS = 120.0
-_STALL_SECONDS = 6.0  # longer than the 1 s LLM and 2 s internal timeouts below
+_STALL_SECONDS = 10.0  # longer than the 1 s LLM and 6 s internal timeouts below
 
 _VIOLATING_PATH = "domain/svc.ts"
 _VIOLATING_SOURCE = b"import { db } from '../adapter/db';\nexport const x = db;\n"
 _BLOBS = {"b1" * 20: _VIOLATING_SOURCE}
 _PATCH = "@@ -0,0 +1,2 @@\n+import { db } from '../adapter/db';\n+export const x = db;\n"
-_RULE_MARKER = 'files under "domain" must not import "adapter"'
+# Searched inside json.dumps(review body), where the quotes are escaped.
+_RULE_MARKER = json.dumps('files under "domain" must not import "adapter"')[1:-1]
 
 
 @dataclass
@@ -224,12 +225,13 @@ def running_stack(
         REVIEW_WORKER_LLM_ENDPOINT=f"http://host.docker.internal:{STUB_LLM_PORT}/v1",
         REVIEW_WORKER_GITHUB_API_BASE_URL=f"http://host.docker.internal:{STUB_GITHUB_PORT}",
         REVIEW_WORKER_POLL_INTERVAL_SECONDS="0.2",
-        REVIEW_WORKER_ARCHITECTURE_REVIEW_STEP_TIMEOUT_SECONDS="10",
+        REVIEW_WORKER_ARCHITECTURE_REVIEW_ENABLED="true",
+        REVIEW_WORKER_ARCHITECTURE_REVIEW_STEP_TIMEOUT_SECONDS="20",
         # The settings validator requires internal timeout > LLM timeout, so the LLM
-        # timeout is lowered below the 2 s internal deadline (base env uses 10 s).
+        # timeout is lowered below the 6 s internal deadline (base env uses 10 s).
         REVIEW_WORKER_LLM_TIMEOUT_SECONDS="1",
         REVIEW_WORKER_SPEC_REVIEW_ENABLED="false",
-        REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS="2",
+        REVIEW_WORKER_ARCHITECTURE_REVIEW_INTERNAL_TIMEOUT_SECONDS="6",
     )
     compose_down(env)
     result = compose("up", "-d", "--build", env=env)

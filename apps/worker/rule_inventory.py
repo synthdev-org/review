@@ -30,7 +30,12 @@ class RuleInventoryGauge:
         self._count_rules = count_rules
         self._interval = interval_seconds
         self._counts: dict[tuple[str, str], int] = {}
-        metrics.get_meter("review.architecture_rule").create_observable_gauge(
+        meter = metrics.get_meter("review.architecture_rule")
+        self._refresh_failed = meter.create_counter(
+            "review.architecture_rule.inventory_refresh_failed_total",
+            description="Failed inventory polls; the count gauge keeps its last (stale) value.",
+        )
+        meter.create_observable_gauge(
             "review.architecture_rule.count",
             callbacks=[self._observe],
             description="Architecture rules by status and kind (pending = unreviewed proposals).",
@@ -52,5 +57,6 @@ class RuleInventoryGauge:
             try:
                 await self.refresh()
             except Exception:  # a failed poll keeps the last value; telemetry only
+                self._refresh_failed.add(1)
                 logger.warning("architecture rule inventory refresh failed", exc_info=True)
             await asyncio.sleep(self._interval)

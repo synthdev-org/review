@@ -493,3 +493,20 @@ def test_smell_architecture_different_lines_or_file_level_are_kept() -> None:
     assert len(merge_findings(two_lines).findings) == 2
     file_level = [_cat("smell", "low", None, "aaa"), _cat("architecture", "low", None, "zzz")]
     assert len(merge_findings(file_level).findings) == 2
+
+
+def test_two_same_category_findings_on_one_line_are_both_kept() -> None:
+    a = _cat("smell", "low", message="this function is far too long")
+    b = _cat("smell", "high", message="unused import of the os module")
+    result = merge_findings([a, b])
+    assert result.findings == [a, b]
+    assert result.smell_architecture_merges == 0
+
+
+def test_a_location_folds_at_most_once_so_a_third_finding_is_kept() -> None:
+    smell = _cat("smell", "low", message="module reaches into the infra layer directly")
+    arch = _cat("architecture", "low", message="module reaches into the infra layer directly")
+    third = _cat("smell", "low", message="this function is far too long")
+    result = merge_findings([smell, arch, third])
+    assert result.findings == [arch, third]
+    assert result.smell_architecture_merges == 1

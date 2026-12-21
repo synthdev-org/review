@@ -30,14 +30,17 @@ from review.product_knowledge import (
     ProductKnowledgeProvider,
     ProviderItem,
     ProviderOutcome,
+    ToolMapping,
     _ascii_host,
     _parse_http_url,
     _parse_updated_at,
     _rebuild_url,
+    adapt_foreign_results,
     assemble_product_knowledge,
     formulate_query,
     normalize_fetch,
     normalize_results,
+    payload_from_content,
     product_knowledge_prompt_payload,
     sanitize_url,
     should_query,
@@ -145,7 +148,7 @@ def test_formulate_query_does_not_repeat_a_key_already_in_the_title() -> None:
 # --- closed sets, limits, wire models ---------------------------------------------
 
 
-def test_provider_outcome_is_the_closed_set_of_19_metric_labels() -> None:
+def test_provider_outcome_is_the_closed_set_of_21_metric_labels() -> None:
     assert {o.value for o in ProviderOutcome} == {
         "ok",
         "empty",
@@ -166,8 +169,10 @@ def test_provider_outcome_is_the_closed_set_of_19_metric_labels() -> None:
         "malformed",
         "oversized",
         "provider_error",
+        "write_risk_blocked",
+        "tool_definition_changed",
     }
-    assert len(ProviderOutcome) == 19
+    assert len(ProviderOutcome) == 21
 
 
 def test_limit_constants_are_the_documented_values() -> None:
@@ -616,3 +621,99 @@ async def test_protocols_compose_end_to_end_with_fakes() -> None:
     assert [i.id for i in section.items] == [3, 4, 5]
     assert section.items[0].content == "full body"
     assert section.items[1].content == "snippet 1"
+
+
+# --- mapped mode: tolerant intake of a non-contract provider ------------------
+
+
+def test_adapt_foreign_results_maps_common_aliases_into_the_v1_item_shape() -> None:
+    raw = {
+        "documents": [
+            {
+                "uri": "https://kb.example.com/a",
+                "name": "Billing",
+                "content": "Retries happen thrice.",
+                "type": "wiki",
+                "score": 0.9,
+            },
+            {"page_content": "Only text", "metadata": {"source": "https://kb.example.com/b"}},
+            "bare string hit",
+        ]
+    }
+    result = normalize_results(adapt_foreign_results(raw))
+    assert result.outcome is ProviderOutcome.OK
+    first, second, third = result.items
+    assert (first.title, first.content, first.source_type) == (
+        "Billing",
+        "Retries happen thrice.",
+        "wiki",
+    )
+    assert first.url == "https://kb.example.com/a"
+    assert second.url == "https://kb.example.com/b" and second.title == "https://kb.example.com/b"
+    assert third.title == "bare string hit" and third.source_type == "other"
+
+
+def test_adapt_foreign_results_does_not_take_a_plain_source_label_as_the_url_or_title() -> None:
+    adapted = adapt_foreign_results([{"text": "hello", "source": "confluence"}])
+    item = adapted["results"][0]  # type: ignore[index]
+    assert item["url"] is None and item["title"] == "hello"
+
+
+def test_adapt_foreign_results_accepts_a_bare_list_and_stays_bounded() -> None:
+    adapted = adapt_foreign_results([{"text": f"t{i}"} for i in range(50)])
+    assert len(adapted["results"]) == TOP_K  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("raw", [None, "x", 3, {}, {"results": "no"}, {"unknown": [1]}])
+def test_adapt_foreign_results_without_a_list_is_malformed(raw: object) -> None:
+    assert normalize_results(adapt_foreign_results(raw)).outcome is ProviderOutcome.MALFORMED
+
+
+def test_adapt_foreign_results_drops_unusable_items_instead_of_failing() -> None:
+    result = normalize_results(adapt_foreign_results([{"text": "ok"}, {"nothing": 1}, 7, None]))
+    assert result.outcome is ProviderOutcome.PARTIAL and len(result.items) == 1
+
+
+def test_payload_from_content_prefers_structured_then_first_json_text_block() -> None:
+    assert payload_from_content({"a": 1}, ['{"b": 2}']) == {"a": 1}
+    assert payload_from_content(None, ["not json", "42", '[{"text": "x"}]']) == [{"text": "x"}]
+    assert payload_from_content(None, ["plain text", "{" * 100000]) is None
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {"search_tool": "1bad"},
+        {"search_tool": "a b"},
+        {"search_tool": "x" * 65},
+        {"search_tool": "ok", "query_arg": "q;drop"},
+        {"search_tool": "ok", "top_k_arg": "9n"},
+        {"search_tool": "ok", "extra": 1},
+    ],
+)
+def test_tool_mapping_rejects_names_outside_the_strict_charset(mapping: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        ToolMapping.model_validate(mapping)
+
+
+def test_tool_mapping_defaults_are_query_and_no_top_k() -> None:
+    mapping = ToolMapping(search_tool="kb.search-v2")
+    assert (mapping.query_arg, mapping.top_k_arg) == ("query", None)
+
+
+def test_adapt_foreign_results_unwraps_qdrant_entries_and_drops_the_header() -> None:
+    raw = [
+        "Results for the query 'payment retries'",
+        "<entry><content>ADR-12: Billing retries payments three times.</content>"
+        '<metadata>{"title": "ADR-12 Billing retries", "url": "https://kb.example.com/adr12"}'
+        "</metadata></entry>",
+        "<entry><content>No metadata here.</content></entry>",
+    ]
+
+    result = normalize_results(adapt_foreign_results(raw))
+
+    assert result.outcome is ProviderOutcome.OK
+    assert [i.title for i in result.items] == ["ADR-12 Billing retries", "No metadata here."]
+    assert result.items[0].content == "ADR-12: Billing retries payments three times."
+    assert result.items[0].url == "https://kb.example.com/adr12"
+    assert all("<entry>" not in i.content for i in result.items)

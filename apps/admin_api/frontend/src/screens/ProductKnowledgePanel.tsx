@@ -11,8 +11,25 @@ import {
   type ProductKnowledgeCredential,
   type ScopeSettings,
   type TestConnectionResult,
+  type ToolDiscovery,
 } from "../api/types";
-import { PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE } from "./productKnowledgeCopy";
+import {
+  ACK_TOOL_MISMATCH_CODE,
+  ACK_TOOL_MISMATCH_COPY,
+  ACK_REQUIRES_PIN_CODE,
+  ACK_REQUIRES_PIN_COPY,
+  PIN_CHANGED_COPY,
+  PIN_HELP_COPY,
+  SAVE_CHECK_COPY,
+  PIN_MISMATCH_COPY,
+  PIN_PREFILLED_COPY,
+  PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE,
+  WRITE_RISK_ACK_COPY,
+  WRITE_RISK_CODE,
+  WRITE_RISK_COPY,
+  WRITE_RISK_REFUSED_COPY,
+} from "./productKnowledgeCopy";
+import { type ToolChoice, ToolDiscoverySection } from "./ToolDiscoverySection";
 
 // US-PK8/PK10/PK15: the optional external product-knowledge provider
 // for one platform/org/repo scope.
@@ -23,7 +40,8 @@ type FieldName =
   | "endpoint_url"
   | "credential_ref"
   | "allow_public_repos"
-  | "issue_key_prefixes";
+  | "issue_key_prefixes"
+  | "tool_mapping";
 const FIELD_ORDER: readonly FieldName[] = [
   "enabled",
   "display_name",
@@ -31,6 +49,7 @@ const FIELD_ORDER: readonly FieldName[] = [
   "credential_ref",
   "allow_public_repos",
   "issue_key_prefixes",
+  "tool_mapping",
 ];
 
 interface FormState {
@@ -40,6 +59,16 @@ interface FormState {
   credential_ref: string; // "" = None (unauthenticated)
   allow_public_repos: boolean;
   issue_key_prefixes: string; // comma-separated
+  // Advanced tool mapping (mapped mode); an empty search tool = the v1 contract.
+  search_tool: string;
+  query_arg: string;
+  top_k_arg: string; // "" = send no result-count argument
+  // The Admin accepts that the search tool may change data (audited by the server).
+  // On the wire it is `acknowledged_write_risk_tool: <search tool>`, so it can only ever name
+  // the tool it was given for; the server rejects a mismatch.
+  acknowledge_write_risk: boolean;
+  // sha256 of the tool definition the Admin reviewed ("" = not pinned). Filled by Test connection.
+  pinned_definition_sha256: string;
 }
 
 // Off until a provider is saved: an unsaved panel must not read as half-configured.
@@ -50,11 +79,20 @@ const DEFAULT_FORM: FormState = {
   credential_ref: "",
   allow_public_repos: false,
   issue_key_prefixes: "",
+  search_tool: "",
+  query_arg: "query",
+  top_k_arg: "top_k",
+  acknowledge_write_risk: false,
+  pinned_definition_sha256: "",
 };
 
 function fromSaved(saved: Record<string, unknown> | undefined): FormState {
   if (!saved) return DEFAULT_FORM;
   const prefixes = Array.isArray(saved.issue_key_prefixes) ? saved.issue_key_prefixes : [];
+  const mapping =
+    typeof saved.tool_mapping === "object" && saved.tool_mapping !== null
+      ? (saved.tool_mapping as Record<string, unknown>)
+      : null;
   return {
     enabled: saved.enabled !== false,
     display_name: typeof saved.display_name === "string" ? saved.display_name : "",
@@ -62,10 +100,30 @@ function fromSaved(saved: Record<string, unknown> | undefined): FormState {
     credential_ref: typeof saved.credential_ref === "string" ? saved.credential_ref : "",
     allow_public_repos: saved.allow_public_repos === true,
     issue_key_prefixes: prefixes.filter((p): p is string => typeof p === "string").join(", "),
+    search_tool: typeof mapping?.search_tool === "string" ? mapping.search_tool : "",
+    query_arg: typeof mapping?.query_arg === "string" ? mapping.query_arg : "query",
+    top_k_arg: mapping ? (typeof mapping.top_k_arg === "string" ? mapping.top_k_arg : "") : "top_k",
+    acknowledge_write_risk:
+      typeof mapping?.search_tool === "string" && mapping.acknowledged_write_risk_tool === mapping.search_tool,
+    pinned_definition_sha256:
+      typeof mapping?.pinned_definition_sha256 === "string" ? mapping.pinned_definition_sha256 : "",
+  };
+}
+
+function toolMappingOf(form: FormState): Record<string, unknown> | undefined {
+  const searchTool = form.search_tool.trim();
+  if (searchTool === "") return undefined;
+  return {
+    search_tool: searchTool,
+    query_arg: form.query_arg.trim() || "query",
+    top_k_arg: form.top_k_arg.trim() === "" ? null : form.top_k_arg.trim(),
+    ...(form.acknowledge_write_risk ? { acknowledged_write_risk_tool: searchTool } : {}),
+    ...(form.pinned_definition_sha256 !== "" ? { pinned_definition_sha256: form.pinned_definition_sha256 } : {}),
   };
 }
 
 function toValue(form: FormState): Record<string, unknown> {
+  const toolMapping = toolMappingOf(form);
   return {
     enabled: form.enabled,
     display_name: form.display_name.trim(),
@@ -76,8 +134,12 @@ function toValue(form: FormState): Record<string, unknown> {
       .split(",")
       .map((p) => p.trim())
       .filter((p) => p !== ""),
+    ...(toolMapping ? { tool_mapping: toolMapping } : {}),
   };
 }
+
+const PRODUCT_KNOWLEDGE_MAPPING_HELP =
+  "Only for a provider that does not implement the review product-knowledge contract. Review then calls just this one search tool with the query and result count under the names below, reads JSON from the result, and never fetches. Transport and credentials are unchanged. Leave the search tool empty to use the contract.";
 
 const UNAUTHENTICATED_HOST_COPY =
   "This host isn't allowed without a credential. Choose a credential bound to this host, or ask your operator to add the host to the endpoint allow-list.";
@@ -90,6 +152,18 @@ function mapFieldErrors(detail: string): FieldErrors {
   const errors = new Map<FieldName, string>();
   if (detail === "unauthenticated_host_not_allowed") {
     errors.set("endpoint_url", UNAUTHENTICATED_HOST_COPY);
+    return errors;
+  }
+  if (detail === WRITE_RISK_CODE) {
+    errors.set("tool_mapping", WRITE_RISK_REFUSED_COPY);
+    return errors;
+  }
+  if (detail === ACK_TOOL_MISMATCH_CODE) {
+    errors.set("tool_mapping", ACK_TOOL_MISMATCH_COPY);
+    return errors;
+  }
+  if (detail === ACK_REQUIRES_PIN_CODE) {
+    errors.set("tool_mapping", ACK_REQUIRES_PIN_COPY);
     return errors;
   }
   if (CREDENTIAL_CODES.has(detail)) {
@@ -126,7 +200,7 @@ function parseFieldMessage(part: string): { field: FieldName; message: string } 
   const dot = head.indexOf(".");
   const field = dot < 0 ? head : head.slice(0, dot);
   const index = dot < 0 ? "0" : head.slice(dot + 1);
-  if (!isFieldName(field) || !/^\d+$/.test(index)) return null;
+  if (!isFieldName(field) || !/^\w+$/.test(index)) return null;
   return { field, message: part.slice(sep + 2) };
 }
 
@@ -176,6 +250,12 @@ export function ProductKnowledgePanel({
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>(new Map());
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [testState, setTestState] = useState<TestState>({ kind: "idle" });
+  const [advancedOpen, setAdvancedOpen] = useState(() => toolMappingOf(fromSaved(saved)) !== undefined);
+  // Kept apart from testState: choosing a tool dirties the form, which clears the test result.
+  const [discovery, setDiscovery] = useState<ToolDiscovery | null>(null);
+  const [chosenNote, setChosenNote] = useState("");
+  // Set when the server refused the search tool as write-like; gates the acknowledge checkbox.
+  const [writeFlagged, setWriteFlagged] = useState(false);
   const [focusRequest, setFocusRequest] = useState<{ field: FieldName } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const fieldRefs = useRef(new Map<FieldName, HTMLElement | null>());
@@ -198,6 +278,10 @@ export function ProductKnowledgePanel({
     abortRef.current = null;
     setTestState({ kind: "idle" });
   }, [dirty, node.scope, savedKey]);
+  useEffect(() => {
+    setDiscovery(null);
+    setChosenNote("");
+  }, [node.scope]);
   useEffect(() => () => abortRef.current?.abort(), []);
 
   useEffect(() => {
@@ -206,11 +290,27 @@ export function ProductKnowledgePanel({
 
   function update<K extends keyof FormState>(field: K, value: FormState[K]): void {
     setForm((current) => ({ ...current, [field]: value }));
+    if (field === "endpoint_url" || field === "credential_ref") setDiscovery(null); // tools belong to the tested endpoint and credential
     setFieldErrors((current) => {
       const next = new Map(current);
-      next.delete(field);
+      next.delete(field as FieldName); // mapping inputs are not error keys; harmless no-op
       return next;
     });
+  }
+
+  // Fills unsaved form fields only; Save stays the sole writer.
+  function applyChoice(choice: ToolChoice): void {
+    setForm((current) => ({ ...current, ...choice }));
+    setAdvancedOpen(true);
+    setWriteFlagged(false);
+    // A different tool is a new decision: its acknowledgement and pin do not carry over.
+    setForm((current) =>
+      current.search_tool === choice.search_tool
+        ? current
+        : { ...current, acknowledge_write_risk: false, pinned_definition_sha256: "" }
+    );
+    setChosenNote(`Search tool set to ${choice.search_tool}. Not saved.`);
+    setFocusRequest({ field: "tool_mapping" });
   }
 
   function applyApiError(error: unknown, fallback: string): FieldErrors | null {
@@ -227,6 +327,8 @@ export function ProductKnowledgePanel({
   function showFieldErrors(mapped: FieldErrors | null): void {
     if (!mapped) return;
     setFieldErrors(mapped);
+    if (mapped.has("tool_mapping")) setAdvancedOpen(true);
+    if (mapped.get("tool_mapping") === WRITE_RISK_REFUSED_COPY) setWriteFlagged(true);
     const first = FIELD_ORDER.find((f) => mapped.has(f));
     if (first) setFocusRequest({ field: first });
   }
@@ -261,12 +363,22 @@ export function ProductKnowledgePanel({
     setGeneralError(null);
     try {
       const body = toValue(form);
-      const result = await api.testProductKnowledgeConnection(
-        body.endpoint_url as string,
-        body.credential_ref as string | null,
-        controller.signal
-      );
+      const mapping = body.tool_mapping as Record<string, unknown> | undefined;
+      const args = [body.endpoint_url as string, body.credential_ref as string | null, controller.signal] as const;
+      const result = await api.testProductKnowledgeConnection(...args, mapping, { discoverTools: true });
       if (controller.signal.aborted) return;
+      setDiscovery(result.discovery ?? null);
+      setChosenNote("");
+      const live = result.mapped_tool_sha256;
+      const listed = result.discovery?.tools.find((t) => t.name === (mapping?.search_tool as string | undefined));
+      if (typeof live === "string" && listed?.definition_sha256 && listed.definition_sha256 !== live) {
+        // The listing the Admin read and the session that answered disagree: pin nothing.
+        setChosenNote(PIN_MISMATCH_COPY);
+      } else if (typeof live === "string" && live !== form.pinned_definition_sha256) {
+        // Pre-fill only: Save is the sole writer. The Admin has just seen this tool answer.
+        setForm((current) => ({ ...current, pinned_definition_sha256: live }));
+        setChosenNote(form.pinned_definition_sha256 === "" ? PIN_PREFILLED_COPY : PIN_CHANGED_COPY);
+      }
       setTestState(
         result.status === "disabled"
           ? { kind: "disabled", message: result.message }
@@ -312,6 +424,19 @@ export function ProductKnowledgePanel({
     creds.status === "success" && form.credential_ref !== "" &&
     !loadedCreds.some((c) => c.ref === form.credential_ref);
 
+  const chosenTool = discovery?.tools.find((t) => t.name === form.search_tool.trim());
+  const withCurrent = (names: string[], current: string): string[] =>
+    current === "" || names.includes(current) ? names : [current, ...names];
+  const queryOptions = chosenTool
+    ? withCurrent(chosenTool.params.filter((p) => p.selectable && p.type === "string").map((p) => p.name), form.query_arg)
+    : [];
+  const countOptions = chosenTool
+    ? withCurrent(
+        chosenTool.params.filter((p) => p.selectable && (p.type === "integer" || p.type === "number")).map((p) => p.name),
+        form.top_k_arg
+      )
+    : [];
+
   const readOnly = !isAdmin;
   const disabled = readOnly || saving;
   const errorId = (f: FieldName): string => `${id}-${f}-error`;
@@ -319,6 +444,12 @@ export function ProductKnowledgePanel({
     "aria-invalid": fieldErrors.has(f),
     ...(fieldErrors.has(f) ? { "aria-describedby": errorId(f) } : {}),
   });
+  // Help text always; the error (and, for the tool field, the write-risk copy) only while shown.
+  const showAck = writeFlagged || chosenTool?.write_risk || form.acknowledge_write_risk;
+  const mappingDescribedBy = (extra: (string | false | undefined)[] = []): string =>
+    [`${id}-mapping-hint`, ...extra, fieldErrors.has("tool_mapping") && errorId("tool_mapping")]
+      .filter(Boolean)
+      .join(" ");
   const fieldError = (f: FieldName): JSX.Element | null =>
     fieldErrors.has(f) ? (
       <p id={errorId(f)} className="font-semibold text-danger">
@@ -489,7 +620,172 @@ export function ProductKnowledgePanel({
       />
       {fieldError("issue_key_prefixes")}
 
-      <div className="flex flex-wrap gap-2">
+      <details
+        open={advancedOpen}
+        onToggle={(event) => {
+          setAdvancedOpen(event.currentTarget.open);
+        }}
+      >
+        <summary className="min-h-11 cursor-pointer">Advanced: tool mapping</summary>
+        <div className="flex flex-col gap-2">
+          <p id={`${id}-mapping-hint`} className="text-muted">
+            {PRODUCT_KNOWLEDGE_MAPPING_HELP}
+          </p>
+          <label htmlFor={`${id}-search_tool`}>Search tool name</label>
+          <input
+            className="ds-input"
+            id={`${id}-search_tool`}
+            ref={(el) => {
+              fieldRefs.current.set("tool_mapping", el);
+            }}
+            type="text"
+            value={form.search_tool}
+            placeholder="Leave empty for the review contract"
+            maxLength={64}
+            onChange={(event) => {
+              update("search_tool", event.target.value);
+              update("acknowledge_write_risk", false); // a different tool is a new decision
+              update("pinned_definition_sha256", "");
+              setWriteFlagged(false);
+              setFieldErrors((current) => {
+                const next = new Map(current);
+                next.delete("tool_mapping");
+                return next;
+              });
+            }}
+            disabled={disabled}
+            aria-invalid={fieldErrors.has("tool_mapping")}
+            aria-describedby={mappingDescribedBy([
+              `${id}-save-check`,
+              chosenTool?.write_risk && `${id}-write-risk`,
+              showAck && `${id}-ack-hint`,
+            ])}
+          />
+          <p id={`${id}-save-check`} className="text-muted">
+            {SAVE_CHECK_COPY}
+          </p>
+          {chosenTool?.write_risk && (
+            <p id={`${id}-write-risk`} role="alert" className="font-semibold text-danger">
+              <span aria-hidden="true">&#9888; </span>
+              {WRITE_RISK_COPY}
+            </p>
+          )}
+          {showAck && (
+            <label className="flex min-h-11 items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.acknowledge_write_risk}
+                onChange={(event) => {
+                  update("acknowledge_write_risk", event.target.checked);
+                }}
+                disabled={disabled}
+                aria-describedby={`${id}-ack-hint`}
+              />
+              I accept that this tool may change data
+            </label>
+          )}
+          {showAck && (
+            <p id={`${id}-ack-hint`} className="text-muted">
+              {WRITE_RISK_ACK_COPY}
+            </p>
+          )}
+          <label htmlFor={`${id}-query_arg`}>Query argument name</label>
+          {chosenTool ? (
+            <select
+              className="ds-select"
+              id={`${id}-query_arg`}
+              value={form.query_arg}
+              onChange={(event) => {
+                update("query_arg", event.target.value);
+              }}
+              disabled={disabled}
+              aria-describedby={mappingDescribedBy()}
+              aria-invalid={fieldErrors.has("tool_mapping")}
+            >
+              {queryOptions.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              className="ds-input"
+              id={`${id}-query_arg`}
+              type="text"
+              value={form.query_arg}
+              maxLength={64}
+              onChange={(event) => {
+                update("query_arg", event.target.value);
+              }}
+              disabled={disabled || form.search_tool.trim() === ""}
+              aria-describedby={mappingDescribedBy()}
+              aria-invalid={fieldErrors.has("tool_mapping")}
+            />
+          )}
+          <label htmlFor={`${id}-top_k_arg`}>Result-count argument name (empty = not sent)</label>
+          {chosenTool ? (
+            <select
+              className="ds-select"
+              id={`${id}-top_k_arg`}
+              value={form.top_k_arg}
+              onChange={(event) => {
+                update("top_k_arg", event.target.value);
+              }}
+              disabled={disabled}
+              aria-describedby={mappingDescribedBy()}
+              aria-invalid={fieldErrors.has("tool_mapping")}
+            >
+              <option value="">None (send no count)</option>
+              {countOptions.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              className="ds-input"
+              id={`${id}-top_k_arg`}
+              type="text"
+              value={form.top_k_arg}
+              maxLength={64}
+              placeholder="Leave empty to send no result count"
+              onChange={(event) => {
+                update("top_k_arg", event.target.value);
+              }}
+              disabled={disabled || form.search_tool.trim() === ""}
+              aria-describedby={mappingDescribedBy()}
+              aria-invalid={fieldErrors.has("tool_mapping")}
+            />
+          )}
+          {form.pinned_definition_sha256 !== "" && (
+            <div className="flex flex-col gap-1">
+              <p id={`${id}-pin-hint`} className="text-muted">
+                Pinned definition: <code>{form.pinned_definition_sha256.slice(0, 12)}</code>. {PIN_HELP_COPY}
+              </p>
+              <button
+                className="ds-button"
+                data-intent="secondary"
+                type="button"
+                onClick={() => {
+                  update("pinned_definition_sha256", "");
+                }}
+                disabled={disabled}
+                aria-describedby={`${id}-pin-hint`}
+              >
+                Remove pin
+              </button>
+            </div>
+          )}
+          {fieldError("tool_mapping")}
+        </div>
+      </details>
+
+      <p role="status" aria-live="polite" className="text-muted">
+        {chosenNote}
+      </p>
+      <div className="mt-2 flex flex-wrap gap-2">
         <button className="ds-button" data-intent="primary" type="button" onClick={() => {
             void handleSave();
           }} disabled={disabled}>
@@ -511,6 +807,9 @@ export function ProductKnowledgePanel({
               : "Test connection"}
         </button>
       </div>
+      {fieldErrors.has("tool_mapping") && (
+        <p className="font-semibold text-danger">Not saved. Fix the marked field under Advanced: tool mapping.</p>
+      )}
       {testReason && (
         <p id={`${id}-test-reason`} className="text-muted">
           {testReason}
@@ -532,21 +831,32 @@ export function ProductKnowledgePanel({
         )}
         {testState.kind === "result" && !testFailed && (
           <span>
-            <span className="ds-badge" data-intent="success">&#10003; {testState.result.status}</span> {testState.result.message}
-            {testState.result.negotiated_version ? ` (contract v${testState.result.negotiated_version}` : ""}
-            {testState.result.negotiated_version && testState.result.latency_ms != null
-              ? `, ${testState.result.latency_ms} ms)`
-              : testState.result.negotiated_version
-                ? ")"
-                : ""}
+            <span className="ds-badge" data-intent="success">&#10003; {testState.result.status.replace(/_/g, " ")}</span> {testState.result.message}
+            {/* Mapped mode negotiates no review contract, so never name a version there. */}
+            {testState.result.negotiated_version && form.search_tool.trim() === "" ? ` (contract v${testState.result.negotiated_version}` : ""}
+            {testState.result.negotiated_version && form.search_tool.trim() === ""
+              ? testState.result.latency_ms != null ? `, ${testState.result.latency_ms} ms)` : ")"
+              : testState.result.latency_ms != null ? ` (${testState.result.latency_ms} ms)` : ""}
           </span>
         )}
       </div>
       {testFailed && (
-        <p role="alert" className="font-semibold text-danger">
-          <span className="ds-badge" data-intent="warning">&#10007; {testState.result.status}</span>{" "}
+        // "No contract" is the normal result for a plain MCP server: not an alarm.
+        <p
+          role={testState.result.status === "no_contract" ? "status" : "alert"}
+          className={testState.result.status === "no_contract" ? "" : "font-semibold text-danger"}
+        >
+          <span className="ds-badge" data-intent="warning">&#10007; {testState.result.status.replace(/_/g, " ")}</span>{" "}
           {testState.result.message}
         </p>
+      )}
+      {discovery && testState.kind !== "pending" && (
+        <ToolDiscoverySection
+          discovery={discovery}
+          selected={form.search_tool}
+          disabled={disabled}
+          onChoose={applyChoice}
+        />
       )}
       {testState.kind === "rate_limited" && (
         <p role="alert" className="font-semibold text-danger">

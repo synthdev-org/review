@@ -5,6 +5,7 @@ store seed, a diff/patch builder, and in-memory GitHub fetch fakes at the
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -254,3 +255,23 @@ async def add_guidance(
         guidance_text=text,
         created_by_user_id=user_id,
     )
+
+
+class FakeKnowledgeGate:
+    """An ``ArchitectureKnowledgeGate`` that answers, raises ``error`` or sleeps ``delay``."""
+
+    def __init__(
+        self, enabled: bool = True, *, error: Exception | None = None, delay: float = 0.0
+    ) -> None:
+        self._enabled = enabled
+        self._error = error
+        self._delay = delay
+        self.calls: list[tuple[str, str]] = []
+
+    async def enabled(self, org_id: str, repo_id: str) -> bool:
+        self.calls.append((org_id, repo_id))
+        if self._delay:
+            await asyncio.sleep(self._delay)
+        if self._error is not None:
+            raise self._error
+        return self._enabled

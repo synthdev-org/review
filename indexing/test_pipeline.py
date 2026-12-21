@@ -1685,3 +1685,94 @@ async def test_a_stale_reindex_all_neither_rewrites_the_index_nor_moves_the_curs
     assert result.files_processed == 0
     assert await repository.get_last_indexed_commit(repo_id=repo_id) == _COMMIT_2
     assert await _chunk_rows(session_factory, repo_id) == []
+
+
+@pytest.mark.asyncio
+async def test_a_failing_package_importer_lookup_does_not_fail_the_index_job(
+    repository: IndexingRepository,
+    repo_id: uuid.UUID,
+    session_factory: async_sessionmaker[Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _reenable_pipeline_logger()
+
+    class _FinderDown:
+        async def package_importers(self, **_: Any) -> list[str]:
+            raise IndexingRepositoryError(operation="package_importers", detail="db down")
+
+        async def reresolve_imports(self, **_: Any) -> int:
+            return 0
+
+    files = {"pkg/a.py": b"X = 1\n"}
+    deps = _import_deps(repository, files, import_reresolver=_FinderDown())
+    with caplog.at_level("WARNING", logger="indexing.pipeline"):
+        result = await run_indexing_job(
+            _payload(repo_id=repo_id, added=["pkg/a.py"]), deps, job_id="j"
+        )
+    assert result.files_failed == 0
+    assert result.files_processed == 1
+    assert len(await _chunk_rows(session_factory, repo_id)) > 0
+    assert any("package importer lookup failed" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_reresolution_leaves_files_in_unknown_languages_unresolved(
+    repository: IndexingRepository, repo_id: uuid.UUID
+) -> None:
+    seen: list[str | None] = []
+
+    class _Capture:
+        async def reresolve_imports(self, *, resolve: Any, **_: Any) -> int:
+            seen.append(resolve("notes.txt", "./x"))
+            return 0
+
+    deps = _import_deps(repository, {"web/a.ts": b"import 'x';\n"}, import_reresolver=_Capture())
+    result = await run_indexing_job(_payload(repo_id=repo_id, added=["web/a.ts"]), deps, job_id="j")
+    assert result.files_failed == 0
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_extractor_exception_skips_imports_but_not_the_file_or_job(
+    repository: IndexingRepository,
+    repo_id: uuid.UUID,
+    session_factory: async_sessionmaker[Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _reenable_pipeline_logger()
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("extractor bug")
+
+    monkeypatch.setattr(pipeline_module, "extract_module_imports", boom)
+    deps = _import_deps(repository, {"web/a.ts": b"import 'x';\nexport const a = 1;\n"})
+    with caplog.at_level("WARNING", logger="indexing.pipeline"):
+        result = await run_indexing_job(
+            _payload(repo_id=repo_id, added=["web/a.ts"]), deps, job_id="j"
+        )
+    assert (result.files_failed, result.files_processed) == (0, 1)
+    assert len(await _chunk_rows(session_factory, repo_id)) > 0
+    assert await _import_rows(session_factory, repo_id) == {}
+    crashed = [r for r in caplog.records if "extraction crashed" in r.getMessage()]
+    assert len(crashed) == 1
+    assert crashed[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_read_failure_on_reindex_all_fails_the_job_with_a_typed_error(
+    repository: IndexingRepository, repo_id: uuid.UUID
+) -> None:
+    class _CursorDown:
+        async def get_last_indexed_commit(self, **_: Any) -> str | None:
+            raise IndexingRepositoryError(operation="get_cursor", detail="cursor read failed")
+
+        async def set_last_indexed_commit(self, **_: Any) -> None:
+            raise AssertionError("must not advance the cursor")
+
+    deps = replace(_import_deps(repository, {"a.ts": b"export const a = 1;\n"}))
+    deps = replace(deps, commit_tracker=_CursorDown())
+    with pytest.raises(IndexingJobFailedError, match="cursor read failed"):
+        await run_indexing_job(
+            {**_payload(repo_id=repo_id, added=["a.ts"]), "reindex_all": True}, deps, job_id="j"
+        )

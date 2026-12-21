@@ -154,7 +154,11 @@ from llmgateway.routing import FallbackModelRoutingResolver
 from llmgateway.startup_check import check_llm_reachable
 from memory.architecture_rule_inference import ArchitectureRuleInferenceJobDependencies
 from memory.reaction_poll import MemoryReactionPollJobDependencies
-from review.architecture_review import ArchitectureReviewStep, ArchitectureRuleReader
+from review.architecture_review import (
+    ArchitectureKnowledgeGate,
+    ArchitectureReviewStep,
+    ArchitectureRuleReader,
+)
 from review.config import (
     NoViableStepConfigurationError,
     StepEnablement,
@@ -183,6 +187,7 @@ from review.spec_review import SpecReviewStep
 from review.static_analysis import StaticAnalysisStep
 from review.verification import MemorySuppressionConfig, VerificationFileContext, VerificationStep
 from review.verification_context import FileContextConfig
+from tenancy.architecture_use_product_knowledge import FailClosedArchitectureKnowledgeResolver
 from tenancy.show_nits import FailClosedShowNitsResolver
 
 
@@ -927,6 +932,7 @@ def _build_review_registry(
     classifier: ClassifierVerification | None = None,
     commit_source: GitHubCommitSource | None = None,
     architecture_rule_reader: ArchitectureRuleReader | None = None,
+    architecture_knowledge_gate: ArchitectureKnowledgeGate | None = None,
 ) -> StepRegistry:
     """Construct the macro-step registry `REVIEW` jobs dispatch to.
 
@@ -1166,6 +1172,7 @@ def _build_review_registry(
                 max_diff_bytes=settings.llm_max_diff_bytes,
                 timeout=question_pass_budget[0],
                 question_pass_deadline_seconds=question_pass_budget[1],
+                knowledge_gate=architecture_knowledge_gate,
             ),
             VerificationStep(
                 llm_client,
@@ -1383,6 +1390,7 @@ def _build_registry_wiring(
         _build_classifier_verification(settings, setting_repository, redactor),
         _build_commit_source(settings, github.token_provider, github.http_client),
         PostgresArchitectureRuleRepository(session_factory),
+        FailClosedArchitectureKnowledgeResolver(setting_repository),
     )
     return registry, memory_repository
 

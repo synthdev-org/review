@@ -12,6 +12,7 @@ import { useNotice } from "../hooks/useNotice";
 import type { ConfigTree, ScopeSettings, SettingKey } from "../api/types";
 import { ClassifierPanel } from "./ClassifierPanel";
 import { ProductKnowledgePanel, type ProductKnowledgeSupport } from "./ProductKnowledgePanel";
+import { ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP } from "./productKnowledgeCopy";
 
 const SEVERITY_OPTIONS = ["low", "medium", "high", "critical"] as const;
 
@@ -21,7 +22,7 @@ interface SettingFormProps {
 }
 
 // US-A13: one small form per scope, closed against
-// tenancy.settings.SETTING_KEY_REGISTRY's two known keys — an unknown key
+// tenancy.settings.SETTING_KEY_REGISTRY's known keys — an unknown key
 // is rejected server-side (422), so this form only ever offers the known
 // set, never a free-text key field.
 function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
@@ -40,7 +41,7 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
     setSaving(true);
     setError(null);
     try {
-      const value = key === "memory_suppression_enabled" ? { enabled } : { threshold };
+      const value = key === "findings_severity_threshold" ? { threshold } : { enabled };
       await api.setConfig(scope, key, value);
       onSaved(scope, key);
     } catch (submitError) {
@@ -65,18 +66,28 @@ function SettingForm({ scope, onSaved }: SettingFormProps): JSX.Element {
       >
         <option value="memory_suppression_enabled">Memory suppression enabled</option>
         <option value="findings_severity_threshold">Findings severity threshold</option>
+        {/* Team scope is unsupported for this setting (the API answers 422). */}
+        {!scope.startsWith("team:") && (
+          <option value="architecture_use_product_knowledge">Use product knowledge in architecture review</option>
+        )}
       </select>
 
-      {key === "memory_suppression_enabled" ? (
-        <label className="flex min-h-11 items-center">
-          <input
-            type="checkbox"
-            checked={enabled}
-            onChange={(event) => { setEnabled(event.target.checked); }}
-            disabled={saving}
-          />
-          Enabled
-        </label>
+      {key !== "findings_severity_threshold" ? (
+        <>
+          <label className="flex min-h-11 items-center">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(event) => { setEnabled(event.target.checked); }}
+              disabled={saving}
+              aria-describedby={key === "architecture_use_product_knowledge" ? `setting-help-${scope}` : undefined}
+            />
+            Enabled
+          </label>
+          {key === "architecture_use_product_knowledge" && (
+            <p id={`setting-help-${scope}`} className="text-muted">{ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP}</p>
+          )}
+        </>
       ) : (
         <label>
           Threshold
@@ -112,7 +123,7 @@ function titleCase(text: string): string {
 
 // Known keys get a label and a badge; anything else shows raw key + JSON so nothing is hidden.
 function SettingValue({ settingKey, value }: { settingKey: string; value: Record<string, unknown> }): JSX.Element {
-  if (settingKey === "memory_suppression_enabled" && typeof value.enabled === "boolean") {
+  if ((settingKey === "memory_suppression_enabled" || settingKey === "architecture_use_product_knowledge") && typeof value.enabled === "boolean") {
     return <span className="ds-badge" data-intent={value.enabled ? "success" : "neutral"}>{value.enabled ? "On" : "Off"}</span>;
   }
   if (settingKey === "findings_severity_threshold" && typeof value.threshold === "string") {
@@ -124,6 +135,7 @@ function SettingValue({ settingKey, value }: { settingKey: string; value: Record
 const SETTING_LABELS: Record<string, string> = {
   memory_suppression_enabled: "Memory suppression",
   findings_severity_threshold: "Severity threshold",
+  architecture_use_product_knowledge: "Product knowledge in architecture review",
 };
 
 function ScopeCard({

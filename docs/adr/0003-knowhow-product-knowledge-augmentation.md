@@ -276,6 +276,11 @@ All four original open questions are resolved (2026-10-11):
 
 ## Related
 
+- [ADR-0018](0018-external-rag-augments-architecture-review.md) — a later
+  use of the same provider section: the architecture review stage may show it
+  to its question pass as advisory context, behind a per-repo Admin switch. It
+  adds no tool, no call and no egress to this contract; it also records how a
+  non-contract provider is mapped onto it.
 - [`docs/reference/c4-architecture.md`](../reference/c4-architecture.md) —
   review's indexing pipeline as designed, reaffirmed here unchanged; needs
   the optional augmentation call in the Context Builder step documented in

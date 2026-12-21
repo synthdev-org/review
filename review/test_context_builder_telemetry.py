@@ -396,7 +396,9 @@ class _FakeProvider:
         chosen_version: str | None = "1",
         deprecated: bool = False,
         negotiate_delay: float = 0.0,
+        reasons: tuple[str, ...] = (),
     ) -> None:
+        self._reasons = reasons
         self._chosen_version = chosen_version
         self._deprecated = deprecated
         self._negotiate_delay = negotiate_delay
@@ -418,7 +420,9 @@ class _FakeProvider:
     async def search(self, query: str) -> object:
         self.queries.append(query)
         if self._fail_with is not None:
-            raise ProductKnowledgeError(self._fail_with, status_code=self._status_code)
+            raise ProductKnowledgeError(
+                self._fail_with, status_code=self._status_code, reasons=self._reasons
+            )
         return {
             "results": [
                 {
@@ -477,7 +481,7 @@ def _pk_step(
         max_total_bytes=200_000,
         provider_resolver=_FakeResolver(prefixes, configured=configured),
         provider_deadline_seconds=deadline,
-        provider_opener=(lambda endpoint, ref: provider) if wire_opener else None,
+        provider_opener=(lambda endpoint, ref, mapping=None: provider) if wire_opener else None,
         provider_redactor=redactor,
     )
 
@@ -652,6 +656,12 @@ _LEVEL_CASES: list[tuple[str, dict[str, object], int]] = [
     ),
     ("blocked_egress", {"fail_with": ProviderOutcome.BLOCKED_EGRESS}, logging.WARNING),
     ("auth_failed", {"fail_with": ProviderOutcome.AUTH_FAILED}, logging.WARNING),
+    ("write_risk_blocked", {"fail_with": ProviderOutcome.WRITE_RISK_BLOCKED}, logging.WARNING),
+    (
+        "tool_definition_changed",
+        {"fail_with": ProviderOutcome.TOOL_DEFINITION_CHANGED},
+        logging.WARNING,
+    ),
     ("unsupported_version", {"chosen_version": "9"}, logging.WARNING),
     ("redaction_disabled", {"noop_redactor": True}, logging.WARNING),
     # transient / expected outcomes: info.
@@ -692,6 +702,44 @@ async def test_job_log_level_per_outcome_class(
     record = _job_summary(caplog)
     assert record.outcome == expected  # type: ignore[attr-defined]
     assert record.levelno == level
+
+
+async def test_a_write_risk_refusal_gives_no_provider_text_and_logs_job_and_codes_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """US-PK26: the runtime guard fails closed; the review continues without provider text."""
+    logging.getLogger("review.context_builder").disabled = False
+    caplog.set_level(logging.DEBUG, logger="review.context_builder")
+    provider = _FakeProvider(
+        fail_with=ProviderOutcome.WRITE_RISK_BLOCKED, reasons=("destructive_hint",)
+    )
+
+    output = await _pk_step(provider).run(_pk_upstream(), _context())
+
+    assert output.context_bundle.product_knowledge is None
+    record = _job_summary(caplog)
+    assert (record.job_id, record.outcome, record.reasons) == (  # type: ignore[attr-defined]
+        "job-1",
+        "write_risk_blocked",
+        "destructive_hint",
+    )
+    assert "wiki.example.com/secret" not in caplog.text
+
+
+async def test_a_changed_tool_definition_gives_no_provider_text_and_logs_job_and_code_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """US-PK28: a pin mismatch fails closed; the review continues without provider text."""
+    logging.getLogger("review.context_builder").disabled = False
+    caplog.set_level(logging.DEBUG, logger="review.context_builder")
+    provider = _FakeProvider(fail_with=ProviderOutcome.TOOL_DEFINITION_CHANGED)
+
+    output = await _pk_step(provider).run(_pk_upstream(), _context())
+
+    assert output.context_bundle.product_knowledge is None
+    record = _job_summary(caplog)
+    assert (record.job_id, record.outcome) == ("job-1", "tool_definition_changed")  # type: ignore[attr-defined]
+    assert "wiki.example.com/secret" not in caplog.text
 
 
 async def test_bad_version_provider_is_labelled_unsupported_on_the_metrics(

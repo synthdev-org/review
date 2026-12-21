@@ -788,7 +788,7 @@
       "id": 25,
       "type": "timeseries",
       "title": "Provider job outcomes (non-ok, by outcome)",
-      "description": "review.product_knowledge.call_total at operation=job, every outcome except ok and not_configured (the steady state for repos with no provider), split by outcome so config-class failures (credential_unavailable, blocked_egress, unsupported_version, auth_failed, redaction_disabled) stand out from empty/no_query. No alert rules ship; see docs/reference/operations.md.",
+      "description": "review.product_knowledge.call_total at operation=job, every outcome except ok and not_configured (the steady state for repos with no provider), split by outcome so config-class failures (credential_unavailable, blocked_egress, unsupported_version, auth_failed, write_risk_blocked, tool_definition_changed, redaction_disabled) stand out from empty/no_query. No alert rules ship; see docs/reference/operations.md.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"

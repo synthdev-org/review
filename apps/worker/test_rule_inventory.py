@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 
 import pytest
@@ -67,3 +68,24 @@ async def test_gauge_reports_zero_filled_counts_and_keeps_the_last_value_on_fail
     with pytest.raises(RuntimeError):
         await gauge.refresh()
     assert _gauge(reader) == seen
+
+
+@pytest.mark.asyncio
+async def test_a_failed_poll_is_counted(reader: InMemoryMetricReader) -> None:
+    async def count_rules() -> dict[tuple[str, str], int]:
+        raise RuntimeError("db down")
+
+    gauge = RuleInventoryGauge(count_rules, interval_seconds=0.01)
+    task = asyncio.create_task(gauge.run_forever())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    data = reader.get_metrics_data()
+    points = [
+        p.value  # type: ignore[union-attr]
+        for rm in (data.resource_metrics if data else [])
+        for sm in rm.scope_metrics
+        for m in sm.metrics
+        if m.name == "review.architecture_rule.inventory_refresh_failed_total"
+        for p in m.data.data_points
+    ]
+    assert points and points[0] >= 1

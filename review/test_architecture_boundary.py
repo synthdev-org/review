@@ -79,3 +79,20 @@ def test_dot_slash_specifier_is_anchored_to_the_importing_file_not_the_root() ->
 def test_from_import_of_a_submodule_matches_a_module_level_target() -> None:
     imp = ModuleImport("adapter.storage", "adapter/storage/models.py", 1)
     assert import_violates("review", "adapter/storage/models", "review/x.py", imp)
+
+
+def test_a_relative_specifier_climbing_out_of_the_repo_root_never_matches() -> None:
+    # `../x` from a root-level file resolves above the repo root: no in-repo form exists
+    assert not import_violates("f.py", "x", "f.py", _imp("../x"))
+    assert not import_violates("review", "outside", "review/f.ts", _imp("../../outside/db"))
+
+
+def test_a_package_init_module_matches_a_rule_naming_the_package() -> None:
+    imp = _imp("adapter", "adapter/__init__.py")
+    assert import_violates("review", "adapter", "review/x.py", imp)
+    assert not import_violates("review", "adapter_other", "review/x.py", imp)
+
+
+def test_a_dotted_non_relative_specifier_has_no_relative_form_and_never_matches() -> None:
+    # `.config/x` starts with "." but is neither `./`, `../` nor a Python `.x` form
+    assert not import_violates("review", "config/x", "review/f.ts", _imp(".config/x"))

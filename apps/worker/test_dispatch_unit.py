@@ -301,3 +301,81 @@ async def test_skip_marker_failing_twice_is_swallowed_after_one_retry(
         await _dispatch_skipped_inference(monkeypatch, queue)  # must not raise
     assert queue.calls == 2
     assert "could not mark no-op inference job as skipped" in caplog.text
+
+
+class _BackfillQueue:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.enqueued: list[dict[str, object]] = []
+
+    async def enqueue_if_none_within(
+        self, _job_type: JobType, payload: dict[str, object], **_: Any
+    ):
+        if self.fail:
+            raise RuntimeError("queue down")
+        self.enqueued.append(payload)
+        return uuid.uuid4()
+
+
+class _Tracker:
+    def __init__(self, last: str | None) -> None:
+        self.last = last
+
+    async def get_last_indexed_commit(self, *, repo_id: uuid.UUID) -> str | None:
+        return self.last
+
+
+def _inference_payload(**overrides: object) -> ClaimedJob:
+    payload: dict[str, object] = {
+        "org_id": str(uuid.uuid4()),
+        "repo_id": str(uuid.uuid4()),
+        "installation_id": 1,
+        "repo_full_name": "acme/widgets",
+        "commit_sha": "a" * 40,
+        **overrides,
+    }
+    return _job(JobType.ARCHITECTURE_RULE_INFERENCE, payload)
+
+
+async def _backfill(
+    job: ClaimedJob, queue: _BackfillQueue, caplog: pytest.LogCaptureFixture
+) -> list[logging.LogRecord]:
+    with caplog.at_level(logging.INFO):
+        await dispatch._enqueue_backfill_reindex(
+            job, cast(JobQueueRepository, queue), cast(Any, _Tracker("a" * 40))
+        )
+    return [r for r in caplog.records if r.getMessage() == "backfill re-index requested"]
+
+
+@pytest.mark.parametrize(
+    "missing", [{"installation_id": None}, {"repo_full_name": None}, {"commit_sha": None}]
+)
+async def test_backfill_without_a_source_to_index_is_skipped_and_enqueues_nothing(
+    missing: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    queue = _BackfillQueue()
+    records = await _backfill(_inference_payload(**missing), queue, caplog)
+    assert queue.enqueued == []
+    assert [r.outcome for r in records] == ["skipped_no_source"]  # type: ignore[attr-defined]
+
+
+async def test_backfill_enqueues_a_full_reindex_of_the_inference_commit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue = _BackfillQueue()
+    records = await _backfill(_inference_payload(), queue, caplog)
+    assert len(queue.enqueued) == 1
+    assert queue.enqueued[0]["reindex_all"] is True
+    assert queue.enqueued[0]["commit_sha"] == "a" * 40
+    assert [r.outcome for r in records] == ["enqueued"]  # type: ignore[attr-defined]
+
+
+async def test_a_failing_backfill_enqueue_is_logged_with_traceback_and_never_raises(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue = _BackfillQueue(fail=True)
+    records = await _backfill(_inference_payload(), queue, caplog)
+    failed = [r for r in caplog.records if r.getMessage() == "backfill re-index enqueue failed"]
+    assert len(failed) == 1
+    assert failed[0].exc_info is not None
+    assert [r.outcome for r in records] == ["error"]  # type: ignore[attr-defined]

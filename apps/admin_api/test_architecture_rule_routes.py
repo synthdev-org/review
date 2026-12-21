@@ -7,10 +7,12 @@ US-A3, mass-assignment, scoping and wrong-status cases."""
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -26,9 +28,18 @@ from adapter.storage.models import (
     Org,
     Repo,
 )
-from apps.admin_api.dependencies import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
+from apps.admin_api.architecture_rule_routes import create_architecture_rule_router
+from apps.admin_api.dependencies import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, AuthenticatedSession
 from apps.admin_api.main import create_app
 from apps.admin_api.settings import AdminAPISettings
+from iam.models import User
+from memory.architecture_rule import (
+    ArchitectureRule,
+    ArchitectureRuleConflictError,
+    ArchitectureRuleNotFoundError,
+    ArchitectureRuleStoreError,
+    ArchitectureRuleWrongStatusError,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -365,3 +376,150 @@ def test_unauthenticated_requests_get_401(migrated_engine: AsyncEngine) -> None:
     client = TestClient(_app(migrated_engine))
     assert client.get(_URL).status_code == 401
     assert client.post(_URL, json={}).status_code == 401
+
+
+# -- store-failure translation: a scripted fake store behind the real router -----------
+
+_NOW = datetime(2026, 1, 1, tzinfo=UTC)
+_STORE_DOWN = ArchitectureRuleStoreError(operation="x", detail="database error")
+
+
+def _rule(**over: Any) -> ArchitectureRule:
+    fields: dict[str, Any] = {
+        "id": str(uuid.uuid4()),
+        "org_id": None,
+        "repo_id": None,
+        "team_id": None,
+        "kind": "boundary",
+        "source": "authored",
+        "status": "approved",
+        "source_pattern": "review",
+        "target_pattern": "adapter",
+        "guidance_text": None,
+        "evidence_import_count": None,
+        "evidence_file_count": None,
+        "created_by_user_id": None,
+        "approved_by_user_id": None,
+        "approved_at": None,
+        "created_at": _NOW,
+        "updated_at": _NOW,
+    }
+    return ArchitectureRule(**{**fields, **over})
+
+
+class _FaultyStore:
+    """Query, writer and status store in one: ``get``/``edit`` return or raise what is scripted."""
+
+    def __init__(self, *, get: object, edit: object = None) -> None:
+        self._get, self._edit = get, edit
+
+    async def get_rule(self, *, rule_id: str) -> ArchitectureRule:
+        if isinstance(self._get, Exception):
+            raise self._get
+        return self._get  # type: ignore[return-value]
+
+    async def edit_rule(self, **_: object) -> ArchitectureRule:
+        assert isinstance(self._edit, Exception)
+        raise self._edit
+
+
+class _RecordingAudit:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+
+    async def record(self, **row: Any) -> None:
+        self.rows.append(row)
+
+
+def _faulty_client(store: _FaultyStore, audit: _RecordingAudit) -> TestClient:
+    user = User(
+        id=str(uuid.uuid4()),
+        username="admin",
+        password_hash=None,
+        role="admin",
+        is_active=True,
+        created_at=_NOW,
+        updated_at=_NOW,
+    )
+
+    async def session() -> AuthenticatedSession:
+        return AuthenticatedSession(session_id="s", user=user)
+
+    app = FastAPI()
+    app.include_router(
+        create_architecture_rule_router(
+            query=store,  # type: ignore[arg-type]
+            writer=store,  # type: ignore[arg-type]
+            status_store=store,  # type: ignore[arg-type]
+            audit_log_repository=audit,  # type: ignore[arg-type]
+            require_session=session,
+            require_admin_role=session,
+        )
+    )
+    return TestClient(app)
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "detail"),
+    [
+        (ArchitectureRuleNotFoundError(rule_id="r1"), 404, "rule 'r1' not found"),
+        (_STORE_DOWN, 500, "rule store failure"),
+        (ArchitectureRuleStoreError(operation="get_rule", detail="bad uuid"), 400, None),
+    ],
+)
+def test_edit_translates_a_failing_rule_lookup_and_writes_no_audit_row(
+    error: Exception, status: int, detail: str | None
+) -> None:
+    audit = _RecordingAudit()
+    client = _faulty_client(_FaultyStore(get=error), audit)
+
+    response = client.patch(f"{_URL}/r1", json={"target_pattern": "infra"})
+
+    assert response.status_code == status
+    if detail is not None:
+        assert response.json()["detail"] == detail
+    assert audit.rows == []
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (ArchitectureRuleNotFoundError(rule_id="r1"), 404),  # deleted between read and write
+        (ArchitectureRuleConflictError(), 409),
+        (ArchitectureRuleWrongStatusError(rule_id="r1", status="pending"), 409),
+        (_STORE_DOWN, 500),
+    ],
+)
+def test_edit_translates_a_failing_write_and_writes_no_audit_row(
+    error: Exception, status: int
+) -> None:
+    audit = _RecordingAudit()
+    client = _faulty_client(_FaultyStore(get=_rule(id="r1"), edit=error), audit)
+
+    response = client.patch(f"{_URL}/r1", json={"target_pattern": "infra"})
+
+    assert response.status_code == status
+    assert audit.rows == []
+
+
+def test_edit_of_an_inferred_rule_is_409_and_writes_nothing() -> None:
+    audit = _RecordingAudit()
+    store = _FaultyStore(get=_rule(id="r1", source="inferred"), edit=_STORE_DOWN)
+    client = _faulty_client(store, audit)
+
+    response = client.patch(f"{_URL}/r1", json={"target_pattern": "infra"})
+
+    assert response.status_code == 409
+    assert "inferred rules cannot be edited" in response.json()["detail"]
+    assert audit.rows == []
+
+
+def test_an_unexpected_store_exception_is_a_500_and_writes_no_audit_row() -> None:
+    audit = _RecordingAudit()
+    client = _faulty_client(_FaultyStore(get=RuntimeError("boom")), audit)
+    client = TestClient(client.app, raise_server_exceptions=False)
+
+    response = client.patch(f"{_URL}/r1", json={"target_pattern": "infra"})
+
+    assert response.status_code == 500
+    assert audit.rows == []

@@ -23,8 +23,12 @@ US-PK11; Amendments A2 and A4).
      negotiation bypassing the cache → one ``search`` of ``connection
      test``, ``top_k=1``).
 
-The response carries only fields validated against the contract and a
-review-generated ``message``; provider text never reaches it.
+The response carries fields validated against the contract and a review-generated
+``message``. Only when ``discover_tools`` is requested does it also carry capped, sanitised,
+closed-type tool metadata (names, descriptions, parameters: UNTRUSTED provider text for the
+Admin to read as plain text; never logged, audited or put in a prompt). Discovery is one
+read-only ``tools/list`` through the same guarded client; it calls no tool, and a suggestion is
+only ever applied by the Admin (ADR-0018).
 
 ``create_provider_write_validator`` is the single write-time hook
 ``config_routes.create_config_router`` runs for the
@@ -49,6 +53,7 @@ from adapter.egress.egress import (
     endpoint_origin,
     host_matches_allowlist,
 )
+from adapter.product_knowledge.tool_discovery import rank_tools, write_risk_reasons
 from adapter.storage.iam import PostgresAuditLogRepository
 from apps.admin_api.dependencies import (
     AuthenticatedSession,
@@ -62,16 +67,21 @@ from review.product_knowledge import (
     ProductKnowledgeError,
     ProductKnowledgeProvider,
     ProviderOutcome,
+    ToolCatalog,
+    ToolDiscovery,
+    ToolMapping,
     normalize_results,
 )
 from tenancy.settings import (
     PRODUCT_KNOWLEDGE_PROVIDER_KEY,
     SettingValidationError,
+    ToolMappingSetting,
     validate_endpoint_url,
 )
 
 __all__ = [
     "ProbeFactory",
+    "ProbeProvider",
     "ProbeStatus",
     "ProductKnowledgeRouterConfig",
     "create_product_knowledge_router",
@@ -81,6 +91,12 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 CONNECTION_TEST_QUERY: Final = "connection test"
+# Stable 422 code (save and test-connection) for a mapped tool that looks like it changes data.
+WRITE_RISK_CODE: Final = "mapped_tool_looks_like_write"
+# Stable 422 code: the write-risk acknowledgement names a different tool than ``search_tool``.
+ACK_TOOL_MISMATCH_CODE: Final = "acknowledgement_tool_mismatch"
+# Stable 422 code (save only): an acknowledgement without a pin would trust the tool by name alone.
+ACK_REQUIRES_PIN_CODE: Final = "acknowledgement_requires_pin"
 
 ProbeStatus = Literal[
     "ok",
@@ -130,14 +146,28 @@ _OUTCOME_STATUS: Final[dict[ProviderOutcome, ProbeStatus]] = {
 }
 
 
+class ProbeProvider(ProductKnowledgeProvider, ToolCatalog, Protocol):
+    """A probe client: the provider calls plus read-only tool listing."""
+
+    # Write-risk codes the mapped tool showed on the latest call (empty: none, or contract mode).
+    write_risk_seen: tuple[str, ...]
+    # Hash of the mapped tool's live definition on the latest call (None: none seen).
+    definition_sha256_seen: str | None
+
+
 class ProbeFactory(Protocol):
     """Builds the probe client for an endpoint (cache-bypassing).
 
     Wired at ``apps/admin_api/main.py``; this module never imports the adapter's client.
     """
 
-    def __call__(self, endpoint_url: str, credential_ref: str | None) -> ProductKnowledgeProvider:
-        """Build the probe client for ``endpoint_url``."""
+    def __call__(
+        self,
+        endpoint_url: str,
+        credential_ref: str | None,
+        tool_mapping: ToolMapping | None = None,
+    ) -> ProbeProvider:
+        """Build the probe client for ``endpoint_url`` (mapped mode when ``tool_mapping``)."""
 
 
 class CredentialInfo(BaseModel):
@@ -153,6 +183,9 @@ class ProbeRequest(BaseModel):
 
     endpoint_url: str
     credential_ref: Annotated[str | None, Field(pattern=r"^[a-z0-9_-]{1,64}$")] = None
+    tool_mapping: ToolMappingSetting | None = None
+    # Also list the server's tools and propose a mapping (read-only; the Admin applies it).
+    discover_tools: bool = False
 
     @field_validator("endpoint_url")
     @classmethod
@@ -169,6 +202,9 @@ class ProbeResult(BaseModel):
     provider_supported_versions: list[str] | None = None
     tools_present: list[str] | None = None
     latency_ms: int | None = None
+    discovery: ToolDiscovery | None = None
+    # Canonical sha256 of the mapped tool's live definition; the panel pre-fills the pin with it.
+    mapped_tool_sha256: str | None = None
 
 
 def _host_of(url: str) -> str | None:
@@ -202,6 +238,25 @@ def create_provider_write_validator(
             raise SettingValidationError(
                 key=PRODUCT_KNOWLEDGE_PROVIDER_KEY, detail="team_scope_not_supported"
             )
+        mapping = value.get("tool_mapping")
+        if isinstance(mapping, dict):
+            acknowledged_tool = mapping.get("acknowledged_write_risk_tool")
+            if acknowledged_tool is not None and acknowledged_tool != mapping.get("search_tool"):
+                raise SettingValidationError(
+                    key=PRODUCT_KNOWLEDGE_PROVIDER_KEY, detail=ACK_TOOL_MISMATCH_CODE
+                )
+            if acknowledged_tool is not None and mapping.get("pinned_definition_sha256") is None:
+                raise SettingValidationError(
+                    key=PRODUCT_KNOWLEDGE_PROVIDER_KEY, detail=ACK_REQUIRES_PIN_CODE
+                )
+        if (
+            isinstance(mapping, dict)
+            and mapping.get("acknowledged_write_risk_tool") is None
+            # Only the name is known at save time; the probe and every job re-check the live
+            # tool (description, annotations) against the same rule.
+            and write_risk_reasons(str(mapping.get("search_tool", "")))
+        ):
+            raise SettingValidationError(key=PRODUCT_KNOWLEDGE_PROVIDER_KEY, detail=WRITE_RISK_CODE)
         ref = value.get("credential_ref")
         endpoint = value.get("endpoint_url")
         if not isinstance(ref, str):
@@ -287,13 +342,30 @@ async def _audit(
     host: str | None,
     ref: str | None,
     status: str,
+    tool_mapping: dict[str, object] | None = None,
+    discovery: ToolDiscovery | None = None,
+    write_risk: tuple[str, ...] = (),
+    mapped_tool_sha256: object = None,
 ) -> None:
+    metadata: dict[str, object] = {"endpoint_host": host, "credential_ref": ref, "status": status}
+    if isinstance(mapped_tool_sha256, str):  # a hash, not provider text: what the Admin was shown
+        metadata["mapped_tool_sha256"] = mapped_tool_sha256
+    if write_risk:  # closed reason codes only; never provider text
+        metadata["write_risk_reasons"] = list(write_risk)
+    if tool_mapping:  # a probe calls an Admin-named tool; say which (names only)
+        metadata["tool_mapping"] = tool_mapping
+    if discovery is not None:  # counts and one pattern-validated name; never descriptions
+        metadata["discover_tools"] = True
+        metadata["tools_found"] = discovery.total_tools
+        metadata["suggested_tool"] = (
+            discovery.suggestion.search_tool if discovery.suggestion else None
+        )
     await audit_log_repository.record(
         actor_user_id=authenticated.user.id,
         action="product_knowledge_connection_tested",
         resource_type="product_knowledge_provider",
         resource_id=host,
-        metadata={"endpoint_host": host, "credential_ref": ref, "status": status},
+        metadata=metadata,
     )
     logger.info(
         "product-knowledge connection tested",
@@ -334,6 +406,18 @@ async def _run_test_connection(
         await _audit(audit_log_repository, authenticated, host=host, ref=ref, status="disabled")
         return _result("disabled")
 
+    # 2b. An acknowledgement for another tool is a client mistake: nothing is sent.
+    mapped = payload.tool_mapping
+    if (
+        mapped is not None
+        and mapped.acknowledged_write_risk_tool is not None
+        and mapped.acknowledged_write_risk_tool != mapped.search_tool
+    ):
+        await _audit(
+            audit_log_repository, authenticated, host=host, ref=ref, status=ACK_TOOL_MISMATCH_CODE
+        )
+        raise HTTPException(status_code=422, detail=ACK_TOOL_MISMATCH_CODE)
+
     # 3. Write-time binding check FIRST: nothing is sent on mismatch.
     # (An unauthenticated provider has no binding to check; step 4 is
     # its host constraint, answered as ``blocked_by_policy``.)
@@ -351,9 +435,37 @@ async def _run_test_connection(
         return _result("blocked_by_policy")
 
     # 5. Same adapter path as the Worker.
-    status, fields = await _probe(config.probe_factory, payload, clock)
-    await _audit(audit_log_repository, authenticated, host=host, ref=ref, status=status)
-    return _result(status, **fields)
+    try:
+        status, fields, write_risk = await _probe(config.probe_factory, payload, clock)
+    except _WriteRiskRefused as refused:
+        await _audit(
+            audit_log_repository,
+            authenticated,
+            host=host,
+            ref=ref,
+            status=WRITE_RISK_CODE,
+            tool_mapping=payload.tool_mapping.model_dump() if payload.tool_mapping else None,
+            write_risk=refused.reasons,
+        )
+        raise HTTPException(status_code=422, detail=WRITE_RISK_CODE) from None
+    discovery = None
+    if payload.discover_tools and status not in _NO_DISCOVERY:
+        discovery = await _discover(config.probe_factory, payload, clock)
+    mapping = payload.tool_mapping.model_dump() if payload.tool_mapping else None
+    await _audit(
+        audit_log_repository,
+        authenticated,
+        host=host,
+        ref=ref,
+        status=status,
+        tool_mapping=mapping,
+        discovery=discovery,
+        mapped_tool_sha256=fields.get("mapped_tool_sha256"),
+        write_risk=write_risk
+        if payload.tool_mapping and payload.tool_mapping.acknowledged_write_risk_tool is not None
+        else (),
+    )
+    return _result(status, **fields, discovery=discovery)
 
 
 def _target_is_provisioned(
@@ -366,11 +478,48 @@ def _target_is_provisioned(
     )
 
 
+# The transport itself failed or was refused: a second session would only repeat it.
+_NO_DISCOVERY: Final = frozenset({"timeout", "unreachable", "auth_failed", "blocked_by_policy"})
+
+
+async def _discover(
+    probe_factory: ProbeFactory, payload: ProbeRequest, clock: Callable[[], float]
+) -> ToolDiscovery:
+    """One read-only ``tools/list``, never a tool call; failure never changes the probe status."""
+    started = clock()
+    outcome, version = ProviderOutcome.OK, "none"
+    try:
+        listing = await probe_factory(payload.endpoint_url, payload.credential_ref).list_tools()
+        return rank_tools(listing.tools, truncated_by_provider=listing.more)
+    except ProductKnowledgeError as exc:
+        outcome = exc.outcome
+    except Exception as exc:
+        outcome = ProviderOutcome.PROVIDER_ERROR
+        # Only the type is logged: exception text may carry provider bytes.
+        logger.warning(
+            "product-knowledge tool discovery failed unexpectedly",
+            extra={"error_type": type(exc).__name__},
+        )
+    finally:
+        record_product_knowledge_call(
+            "tools", outcome, version, int((clock() - started) * 1000), origin="test_connection"
+        )
+    return ToolDiscovery(status="failed")
+
+
+class _WriteRiskRefused(Exception):
+    """The mapped tool looks like it changes data and the request did not acknowledge it."""
+
+    def __init__(self, reasons: tuple[str, ...]) -> None:
+        super().__init__(WRITE_RISK_CODE)
+        self.reasons = reasons
+
+
 async def _probe(
     probe_factory: ProbeFactory,
     payload: ProbeRequest,
     clock: Callable[[], float],
-) -> tuple[ProbeStatus, dict[str, object]]:
+) -> tuple[ProbeStatus, dict[str, object], tuple[str, ...]]:
     started = clock()
     version = "none"
 
@@ -382,22 +531,44 @@ async def _probe(
     step = started
     operation = "contract"
     try:
-        provider = probe_factory(payload.endpoint_url, payload.credential_ref)
+        provider = (
+            probe_factory(
+                payload.endpoint_url,
+                payload.credential_ref,
+                # The pin is enforced by the worker; the test reports the live hash instead,
+                # so the Admin can review it and pin it.
+                ToolMapping.model_validate(
+                    {**payload.tool_mapping.model_dump(), "pinned_definition_sha256": None}
+                ),
+            )
+            if payload.tool_mapping
+            else probe_factory(payload.endpoint_url, payload.credential_ref)
+        )
         negotiated = await provider.negotiate()
         version = negotiated.chosen_version or "unsupported"
         record("contract", ProviderOutcome.OK, step)
         if negotiated.chosen_version is None:
             if "product_knowledge_contract" not in negotiated.tools_present:
-                return "no_contract", {}
+                return "no_contract", {}, ()
             if not negotiated.supported_versions:
-                return "malformed", {}
-            return "unsupported_version", {}
+                return "malformed", {}, ()
+            return "unsupported_version", {}, ()
         operation, step = "search", clock()
         normalized = normalize_results(await provider.search(CONNECTION_TEST_QUERY))
         record("search", ProviderOutcome.OK, step)
     except ProductKnowledgeError as exc:
         record(operation, exc.outcome, step)
-        return _OUTCOME_STATUS.get(exc.outcome, "unreachable"), {}
+        if exc.outcome is ProviderOutcome.WRITE_RISK_BLOCKED:
+            raise _WriteRiskRefused(exc.reasons) from None
+        if exc.redirect_path is not None:
+            # The guard never follows a redirect; naming the Location's path (only) tells the
+            # Admin what to type, e.g. a missing trailing slash.
+            hint = (
+                f"The endpoint redirected to the path {exc.redirect_path}. Redirects are never "
+                "followed: set the endpoint URL to that path (often a trailing slash)."
+            )
+            return "blocked_by_policy", {"message": hint}, ()
+        return _OUTCOME_STATUS.get(exc.outcome, "unreachable"), {}, ()
     except Exception as exc:
         record(operation, ProviderOutcome.PROVIDER_ERROR, step)
         # Only the type is logged: exception text may carry provider bytes.
@@ -405,13 +576,18 @@ async def _probe(
             "product-knowledge test-connection failed unexpectedly",
             extra={"error_type": type(exc).__name__},
         )
-        return "unreachable", {}
+        return "unreachable", {}, ()
     if normalized.outcome not in (ProviderOutcome.OK, ProviderOutcome.EMPTY):
-        return "malformed", {}
+        return "malformed", {}, ()
     fields: dict[str, object] = {
         "negotiated_version": negotiated.chosen_version,
         "provider_supported_versions": list(negotiated.supported_versions),
         "tools_present": list(negotiated.tools_present),
         "latency_ms": int((clock() - started) * 1000),
+        "mapped_tool_sha256": provider.definition_sha256_seen,
     }
-    return ("deprecated_version" if negotiated.deprecated else "ok"), fields
+    return (
+        ("deprecated_version" if negotiated.deprecated else "ok"),
+        fields,
+        provider.write_risk_seen,
+    )
