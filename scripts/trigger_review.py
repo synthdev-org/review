@@ -32,8 +32,11 @@ def build_request(
         raise ValueError("server URL must be http(s) with a host")
     body = json.dumps({**event, "installation": {"id": installation_id}}).encode()
     signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    url = urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, parts.path.rstrip("/") + "/webhooks/github", "", "")
+    )
     return urllib.request.Request(
-        server_url.rstrip("/") + "/webhooks/github",
+        url,
         data=body,
         method="POST",
         headers={

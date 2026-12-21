@@ -859,7 +859,7 @@ def _alias(raw: Mapping[str, object], keys: Sequence[str]) -> str | None:
 # ``<entry><content>text</content><metadata>{json}</metadata></entry>`` per hit.
 _HEADER_RE: Final = re.compile(r"Results for the query\b")
 _ENTRY_RE: Final = re.compile(
-    r"\s*+<entry>\s*+<content>(?P<text>.*?)</content>\s*+(?:<metadata>(?P<meta>.*?)</metadata>\s*+)?</entry>\s*+",
+    r"\s*+<entry>\s*+<content>(?P<text>(?:(?!</content>).)*+)</content>\s*+(?:<metadata>(?P<meta>(?:(?!</metadata>).)*+)</metadata>\s*+)?</entry>\s*+",
     re.DOTALL,
 )
 
