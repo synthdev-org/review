@@ -1,0 +1,79 @@
+name: review
+description: AI code review of a pull request, posted as one sticky PR comment. Bring your own OpenAI-compatible LLM endpoint.
+inputs:
+  llm-endpoint:
+    description: OpenAI-compatible base URL.
+    required: true
+  llm-api-key:
+    description: API key for the endpoint (pass a secret).
+    required: true
+  llm-model:
+    description: Model name.
+    required: true
+  llm-max-concurrency:
+    description: Max parallel LLM calls (1 for one-generation-per-account providers such as Feihoa).
+    default: ""
+  llm-attempt-timeout-seconds:
+    description: Cap on one LLM attempt; retries and 429 waits fit inside the overall timeout.
+    default: "120"
+  llm-timeout-seconds:
+    description: Deadline for one whole LLM call, including retries and waits.
+    default: "300"
+  github-token:
+    description: Token used to post the comment (needs pull-requests - write).
+    default: ${{ github.token }}
+  fail-on-error:
+    description: Fail the job if the review itself fails. Default is to warn and pass, since a best-effort provider can be down.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+      with:
+        enable-cache: true
+        cache-dependency-glob: ${{ github.action_path }}/uv.lock
+    - name: Install review
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: uv sync --locked --no-dev --no-install-project --no-build
+    - name: Review the pull request
+      shell: bash
+      env:
+        REVIEW_LOCAL_LLM_ENDPOINT: ${{ inputs.llm-endpoint }}
+        REVIEW_LOCAL_LLM_API_KEY: ${{ inputs.llm-api-key }}
+        REVIEW_LOCAL_LLM_MODEL: ${{ inputs.llm-model }}
+        REVIEW_LOCAL_LLM_MAX_CONCURRENCY: ${{ inputs.llm-max-concurrency }}
+        REVIEW_LOCAL_LLM_ATTEMPT_TIMEOUT_SECONDS: ${{ inputs.llm-attempt-timeout-seconds }}
+        REVIEW_LOCAL_LLM_TIMEOUT_SECONDS: ${{ inputs.llm-timeout-seconds }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        REPO: ${{ github.repository }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        [ -n "$PR_NUMBER" ] || { echo "::error::run this action on pull_request events"; exit 1; }
+        # Empty values (unset optional inputs) must not reach pydantic as "".
+        [ -n "$REVIEW_LOCAL_LLM_MAX_CONCURRENCY" ] || unset REVIEW_LOCAL_LLM_MAX_CONCURRENCY
+        out=$(mktemp); err=$(mktemp); status=0
+        (cd "$ACTION_PATH" && uv run --no-dev --no-sync python -m apps.local_review \
+          --repo "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA") >"$out" 2>"$err" || status=$?
+        marker='<!-- review-action -->'
+        if [ "$status" -eq 0 ]; then
+          body=$(printf '%s\n### Review\n\n```\n%s\n```\n' "$marker" "$(head -c 60000 "$out")")
+        else
+          body=$(printf '%s\n### Review\n\nThe review did not complete (best-effort provider or error). Re-run the job to retry.\n\n```\n%s\n```\n' "$marker" "$(tail -c 3000 "$err")")
+        fi
+        id=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+          -q "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty")
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$id" -f body="$body" >/dev/null
+        else
+          gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null
+        fi
+        if [ "$status" -ne 0 ]; then
+          echo "::warning::review failed (exit $status)"
+          [ "$FAIL_ON_ERROR" = "true" ] && exit "$status"
+        fi
+        exit 0

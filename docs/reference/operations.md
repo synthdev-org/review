@@ -870,3 +870,33 @@ odd dropped connection. Set these on the worker:
 Watch `review.llm.retries_total`: a rising `rate_limited` rate means the queue is busy. A call that
 cannot finish in its deadline fails with the last refusal, and the step then fails as it does for
 any other LLM error.
+
+## Running review in CI (GitHub Action)
+
+`action.yml` at the repo root runs the local runner on a pull request and keeps one sticky
+comment up to date. It needs no GitHub App, webhook or server. It runs prefilter, review
+generation, verification and output only (no static analysis, context builder or architecture
+review; see `apps/local_review`). The diff goes to the LLM endpoint you configure.
+
+```yaml
+# .github/workflows/review.yml in the project being reviewed
+on: { pull_request: { types: [opened, synchronize, reopened] } }
+permissions: {}
+jobs:
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository  # forks get no secrets
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pull-requests: write }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }          # the runner diffs base..head locally
+      - uses: synthdev-org/review@main    # pin a tag or SHA
+        with:
+          llm-endpoint: https://api.feihoa.com/v1
+          llm-model: Qwen3.8-27B-Uncensored
+          llm-api-key: ${{ secrets.FEIHOA_API_KEY }}
+          llm-max-concurrency: "1"
+```
+
+A failed review (provider down, 429s outlasting the deadline) warns and passes by default;
+set `fail-on-error: "true"` to gate on it. Add `FEIHOA_API_KEY` as an org secret to cover every project.
