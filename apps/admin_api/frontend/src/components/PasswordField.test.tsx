@@ -17,12 +17,13 @@ describe("PasswordField", () => {
     render(<Harness />);
     const input = screen.getByLabelText("Password");
     expect(input).toHaveAttribute("type", "password");
-    await user.click(screen.getByRole("button", { name: "Show password" }));
+    const toggle = screen.getByRole("button", { name: "Show password" });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await user.click(toggle);
     expect(input).toHaveAttribute("type", "text");
-    const hide = screen.getByRole("button", { name: "Hide password" });
-    expect(hide).toHaveAttribute("aria-pressed", "true");
-    expect(hide).toHaveTextContent("Hide");
-    expect(hide).toHaveFocus();
+    // The name stays constant; only aria-pressed reports the state.
+    expect(screen.getByRole("button", { name: "Show password" })).toHaveAttribute("aria-pressed", "true");
+    expect(toggle).toHaveFocus();
   });
   it("accepts typing and pasting", async () => {
     const user = userEvent.setup();
@@ -36,6 +37,7 @@ describe("PasswordField", () => {
     const input = screen.getByLabelText("Password");
     expect(input).toHaveAttribute("aria-invalid", "true");
     expect(input).toHaveAccessibleDescription("12+ characters Too short");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
   it("has no axe violations", async () => {
     const { container } = render(<Harness error="Too short" />);

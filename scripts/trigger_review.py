@@ -56,8 +56,12 @@ def safe_event_path(event_path: str, runner_temp: str) -> Path:
     return resolved
 
 
-def main(argv: list[str]) -> int:
-    event_path, server_url, secret, installation_id = argv[1:5]
+def main() -> int:
+    # Settings come from the environment, not argv: the secret stays out of the process list.
+    event_path = os.environ["GITHUB_EVENT_PATH"]
+    server_url = os.environ["SERVER_URL"]
+    secret = os.environ["WEBHOOK_SECRET"]
+    installation_id = os.environ["INSTALLATION_ID"]
     with safe_event_path(event_path, os.environ["RUNNER_TEMP"]).open(encoding="utf-8") as fh:
         event = json.load(fh)
     request = build_request(
@@ -69,4 +73,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

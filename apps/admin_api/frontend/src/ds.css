@@ -19,7 +19,17 @@
   .ds-button[data-intent="danger"] {
     @apply bg-raised text-danger inset-ring-danger inset-ring;
   }
-  .ds-button:hover:not(:disabled) {
+  /* Filled danger: the irreversible confirm action in a ConfirmDialog. */
+  .ds-button[data-intent="danger-solid"] {
+    @apply bg-danger text-canvas;
+  }
+  .ds-button[aria-pressed="true"] {
+    @apply inset-ring-primary inset-ring;
+  }
+  .ds-button[aria-disabled="true"] {
+    @apply cursor-not-allowed opacity-50;
+  }
+  .ds-button:hover:not(:disabled):not([aria-disabled="true"]) {
     @apply brightness-110;
   }
   .ds-button:active:not(:disabled) {
@@ -69,5 +79,42 @@
   }
   .ds-badge[data-intent="danger"] {
     @apply text-danger;
+  }
+  /* Wide tables scroll inside their wrapper instead of the page. */
+  .ds-table-wrap {
+    @apply max-w-full overflow-x-auto;
+  }
+  /* A form's "* required" key, placed once above the fields. */
+  .ds-required-legend {
+    @apply text-muted my-2 text-sm;
+  }
+  .ds-field-required {
+    @apply text-danger;
+  }
+  /* Stays in view while rows are selected, without shifting the table. */
+  .ds-bulkbar {
+    @apply bg-raised inset-ring-border sticky bottom-0 z-10 flex flex-wrap items-center gap-3 rounded-md p-3 inset-ring;
+  }
+  /* Link tabs: the active tab gets a bar, unlike nav links. */
+  .ds-tabs {
+    @apply border-border mb-4 flex flex-wrap gap-1 border-b;
+  }
+  .ds-tabs a {
+    @apply text-muted -mb-px flex min-h-11 items-center border-b-2 border-transparent px-3 no-underline;
+  }
+  .ds-tabs a[aria-current="page"] {
+    @apply text-foreground border-primary font-semibold;
+  }
+  .ds-checkbox {
+    @apply flex min-h-11 cursor-pointer items-start py-2;
+  }
+  .ds-callout {
+    @apply bg-raised border-warning rounded-md border-l-4 p-3;
+  }
+  .ds-dialog {
+    @apply bg-surface text-foreground inset-ring-border m-auto w-[28rem] max-w-[calc(100%-2rem)] rounded-md p-6 inset-ring;
+  }
+  .ds-dialog::backdrop {
+    @apply bg-canvas/70;
   }
 }

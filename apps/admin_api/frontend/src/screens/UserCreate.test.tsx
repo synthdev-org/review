@@ -31,9 +31,11 @@ function renderCreate() {
   );
 }
 
+const pw = () => screen.getByLabelText(/initial password/i, { selector: "input" }) as HTMLInputElement;
+
 function fillAndSubmit() {
   fireEvent.change(screen.getByLabelText(/^username/i), { target: { value: "bob" } });
-  fireEvent.change(screen.getByLabelText(/initial password/i), { target: { value: "a-very-long-password" } });
+  fireEvent.change(pw(), { target: { value: "a-very-long-password" } });
   fireEvent.click(screen.getByRole("button", { name: /^create user$/i }));
 }
 
@@ -55,7 +57,7 @@ describe("UserCreateScreen", () => {
     // jsdom ignores `minlength` validation, so assert the attribute a real browser enforces,
     // and that the hint text is attached to the field.
     renderCreate();
-    const password = screen.getByLabelText(/initial password/i);
+    const password = pw();
     expect(password).toBeRequired();
     expect(password).toHaveAttribute("minlength", "12");
     expect(password).toHaveAttribute("type", "password");
@@ -118,22 +120,41 @@ describe("UserCreateScreen", () => {
   it("Generate fills a strong 20-character password and shows it", () => {
     renderCreate();
     fireEvent.click(screen.getByRole("button", { name: /generate strong password/i }));
-    const value = (screen.getByLabelText(/initial password/i) as HTMLInputElement).value;
+    const value = pw().value;
     expect(value).toMatch(/^[A-Za-z0-9_-]{20}$/);
     expect(screen.getByRole("status")).toHaveTextContent(value);
+    expect(screen.getByRole("status")).toHaveTextContent(/shown once/i);
+  });
+
+  it("copies the generated password, and says so when the copy fails", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    renderCreate();
+    fireEvent.click(screen.getByRole("button", { name: /generate strong password/i }));
+    fireEvent.click(screen.getByRole("button", { name: /copy password/i }));
+    expect(await screen.findByText("Copied.")).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(pw().value);
+    writeText.mockRejectedValue(new Error("denied"));
+    fireEvent.click(screen.getByRole("button", { name: /copy password/i }));
+    expect(await screen.findByText(/copy failed/i)).toBeInTheDocument();
+  });
+
+  it("offers the SSO invitation as a sibling tab", () => {
+    renderCreate();
+    expect(screen.getByRole("link", { name: /invite with sso/i })).toHaveAttribute("href", "/users/invite");
   });
 
   it("show/hide reveals the typed password", () => {
     renderCreate();
-    fireEvent.click(screen.getByRole("button", { name: /show password/i }));
-    expect(screen.getByLabelText(/initial password/i)).toHaveAttribute("type", "text");
+    fireEvent.click(screen.getByRole("button", { name: /show initial password/i }));
+    expect(pw()).toHaveAttribute("type", "text");
   });
 
   it("a password rejection attaches to the password field and focuses it", async () => {
     createUser.mockRejectedValue(new ApiError(422, "password must be at least 12 characters"));
     renderCreate();
     fillAndSubmit();
-    const field = await screen.findByLabelText(/initial password/i);
+    const field = await screen.findByLabelText(/initial password/i, { selector: "input" });
     await waitFor(() => expect(field).toHaveFocus());
     expect(field).toHaveAccessibleDescription(/password must be at least 12 characters/);
     expect(field).toBeInvalid();

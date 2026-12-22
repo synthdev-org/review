@@ -38,18 +38,26 @@ describe("ToolDiscoverySection", () => {
     expect(screen.getByText("Show 3 more tools")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Filter tools by name or description"), { target: { value: "tool_7" } });
     expect(screen.queryByText(/more tools/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Use tool_7 as the search tool" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Use tool_7" })).toBeInTheDocument();
+    expect(screen.getByText("1 of 8 tools match.")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Filter tools by name or description"), { target: { value: "zzz" } });
     expect(screen.getByText("No tool matches this filter.")).toBeInTheDocument();
   });
 
-  it("badges the best match and lets Choose anyway be cancelled", () => {
+  it("badges the best match and cancelling the write-risk dialog chooses nothing", () => {
     const onChoose = vi.fn();
     show(make([tool("kb", { write_risk: true })], { suggestion: { search_tool: "kb", query_arg: "q", top_k_arg: null, confidence: "high" } }), { onChoose });
     expect(screen.getByText("Best match")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Use kb as the search tool" }));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel choosing kb" }));
-    expect(screen.getByRole("button", { name: "Use kb as the search tool" })).toBeInTheDocument();
+    expect(screen.getByText(/Match confidence: high/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Use kb" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel", hidden: true }));
+    expect(screen.queryByRole("dialog", { hidden: true })).toBeNull();
     expect(onChoose).not.toHaveBeenCalled();
+  });
+
+  it("says '1 tool found' in the singular and marks the chosen tool pressed", () => {
+    render(<ToolDiscoverySection discovery={make([tool("kb")])} selected="kb" disabled={false} onChoose={vi.fn()} idPrefix="a" />);
+    expect(screen.getByText("1 tool found")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Use kb" })).toHaveAttribute("aria-pressed", "true");
   });
 });

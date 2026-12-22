@@ -2,6 +2,9 @@ import type { JSX } from "react";
 import { useState, useEffect } from "react";
 
 import type { DiscoveredTool, ToolDiscovery } from "../api/types";
+import { InlineAlert } from "../components/InlineAlert";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { StatusBadge } from "../components/StatusBadge";
 import { DISCOVERY_REASON_COPY, WRITE_RISK_COPY } from "./productKnowledgeCopy";
 
 // Tool names, descriptions and params are untrusted provider text: they are only
@@ -53,11 +56,10 @@ export function ToolDiscoverySection({
   const rest = filtered ? [] : ranked.slice(TOP_COUNT);
 
   function choose(tool: DiscoveredTool): void {
-    if (tool.write_risk && confirming !== tool.name) {
+    if (tool.write_risk) {
       setConfirming(tool.name);
       return;
     }
-    setConfirming(null);
     onChoose(choiceFor(tool));
   }
 
@@ -78,7 +80,7 @@ export function ToolDiscoverySection({
                 <details>
                   <summary className="min-h-11 cursor-pointer break-words">
                     {tool.name}
-                    {selected === tool.name && <span className="ds-badge ml-2" data-intent="success">Selected</span>}
+                    {selected === tool.name && <span className="ml-2"><StatusBadge intent="success">Selected</StatusBadge></span>}
                   </summary>
                   <div className="flex flex-col gap-2">
                     {tool.description && <p>{tool.description}</p>}
@@ -94,7 +96,7 @@ export function ToolDiscoverySection({
                     {tool.params_truncated && <p className="text-muted">More parameters not shown.</p>}
                     {tool.reasons.length > 0 && (
                       <>
-                        <p className="font-semibold">Why it scored this</p>
+                        <p className="font-semibold">Why it ranked here</p>
                         <ul className="list-disc pl-5">
                           {tool.reasons.map((r) => (
                             <li key={r}>{DISCOVERY_REASON_COPY[r] ?? r}</li>
@@ -108,51 +110,30 @@ export function ToolDiscoverySection({
               <td data-label="Flags">
                 <span className="flex flex-wrap gap-1">
                   {suggested?.name === tool.name && (
-                    <span className="ds-badge" data-intent="success">Best match</span>
+                    <StatusBadge intent="success">Best match</StatusBadge>
                   )}
                   {tool.write_risk && (
-                    <span className="ds-badge" data-intent="warning">
-                      Might change data
-                    </span>
+                    <StatusBadge intent="warning">Might change data</StatusBadge>
                   )}
                 </span>
               </td>
               <td data-label="Action">
                 <div className="flex flex-col gap-1">
-                  <div className="flex flex-wrap gap-2">
+                  <div>
                     <button
                       type="button"
-                      className="ds-button"
+                      className="ds-button break-words"
                       data-intent="secondary"
-                      aria-label={
-                        confirming === tool.name
-                          ? `Choose ${tool.name} anyway`
-                          : `Use ${tool.name} as the search tool`
-                      }
-                      aria-current={selected === tool.name ? "true" : undefined}
+                      aria-pressed={selected === tool.name}
                       disabled={disabled || !tool.selectable}
                       onClick={() => {
                         choose(tool);
                       }}
                     >
-                      {confirming === tool.name ? "Choose anyway" : "Use as search tool"}
+                      Use {tool.name}
                     </button>
-                    {confirming === tool.name && (
-                      <button
-                        type="button"
-                        className="ds-button"
-                        data-intent="secondary"
-                        aria-label={`Cancel choosing ${tool.name}`}
-                        onClick={() => {
-                          setConfirming(null);
-                        }}
-                      >
-                        Cancel
-                      </button>
-                    )}
                   </div>
                   {!tool.selectable && <p className="text-muted">Name not allowed in a mapping.</p>}
-                  {confirming === tool.name && <p role="alert" className="break-words whitespace-normal">{WRITE_RISK_COPY}</p>}
                 </div>
               </td>
             </tr>
@@ -164,33 +145,38 @@ export function ToolDiscoverySection({
 
   let body: JSX.Element;
   if (discovery.status === "failed") {
-    body = <p role="alert" className="font-semibold text-danger">The connection works but the tool list could not be read.</p>;
+    body = <InlineAlert kind="error">The connection works but the tool list could not be read.</InlineAlert>;
   } else if (discovery.status === "empty") {
     body = <p>The server lists no tools.</p>;
   } else {
     body = (
       <>
-        <p>{discovery.total_tools} tools found</p>
+        <p>{discovery.total_tools} {discovery.total_tools === 1 ? "tool" : "tools"} found</p>
         {discovery.truncated && (
           <p role="status">
-            Only the first {discovery.tools.length} tools are shown ({discovery.total_tools} listed). If yours is missing, type its name in the search tool field.
+            Only the first {discovery.tools.length} of {discovery.total_tools} tools are shown. If yours is missing, type its name in the Search tool field below.
           </p>
         )}
         {isContract ? (
           <p>This provider speaks the review contract; no mapping is needed.</p>
         ) : suggestion && suggested ? (
-          <div>
-            <button
-              type="button"
-              className="ds-button"
-              data-intent="secondary"
-              disabled={disabled}
-              onClick={() => {
-                choose(suggested);
-              }}
-            >
-              Use suggestion: {suggestion.search_tool} ({suggestion.confidence})
-            </button>
+          <div className="flex flex-col gap-1">
+            <div>
+              <button
+                type="button"
+                className="ds-button"
+                data-intent="secondary"
+                disabled={disabled}
+                onClick={() => {
+                  choose(suggested);
+                }}
+              >
+                Use suggestion: {suggestion.search_tool}
+              </button>
+            </div>
+            <p className="text-muted my-0 text-sm">
+              Match confidence: {suggestion.confidence}. Based on the tool's name, description and arguments.
+            </p>
           </div>
         ) : discovery.tools.some((x) => x.name === selected) ? (
           <p className="text-muted">Current search tool: {selected}. Pick another from the list to change it.</p>
@@ -202,6 +188,7 @@ export function ToolDiscoverySection({
             <label htmlFor={`${idPrefix}-tool-filter`}>Filter tools by name or description</label>
             <input
               id={`${idPrefix}-tool-filter`}
+              aria-describedby={`${idPrefix}-tool-filter-count`}
               className="ds-input"
               type="search"
               autoComplete="off"
@@ -214,13 +201,16 @@ export function ToolDiscoverySection({
             />
           </div>
         )}
-        <div className="overflow-x-auto" role="region" aria-label="Tool list">
+        <p id={`${idPrefix}-tool-filter-count`} role="status" className="text-muted my-0 text-sm empty:hidden">
+          {filtered ? `${filtered.length} of ${discovery.tools.length} tools match.` : ""}
+        </p>
+        <div className="ds-table-wrap" role="region" aria-label="Tool list" tabIndex={0}>
           {top.length > 0 ? table(top) : <p className="text-muted">No tool matches this filter.</p>}
         </div>
         {rest.length > 0 && (
           <details>
             <summary className="min-h-11 cursor-pointer">Show {rest.length} more tools</summary>
-            <div className="overflow-x-auto" role="region" aria-label="More tools">
+            <div className="ds-table-wrap" role="region" aria-label="More tools" tabIndex={0}>
               {table(rest)}
             </div>
           </details>
@@ -233,6 +223,21 @@ export function ToolDiscoverySection({
     <section className="flex flex-col gap-2" aria-labelledby={headingId}>
       <Heading id={headingId}>Tools on this server</Heading>
       {body}
+      {confirming !== null && (
+        <ConfirmDialog
+          title="Use a tool that might change data?"
+          body={<p>{WRITE_RISK_COPY}</p>}
+          confirmLabel="Use anyway"
+          onCancel={() => {
+            setConfirming(null);
+          }}
+          onConfirm={() => {
+            const tool = discovery.tools.find((t) => t.name === confirming);
+            setConfirming(null);
+            if (tool) onChoose(choiceFor(tool));
+          }}
+        />
+      )}
     </section>
   );
 }

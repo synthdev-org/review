@@ -33,12 +33,12 @@ describe("LoginScreen", () => {
     vi.mocked(endpoints.getOidcConfig).mockResolvedValue({ enabled: false });
   });
 
-  it("keeps the bootstrap hint collapsed under 'First sign-in?'", () => {
+  it("shows the first sign-in help openly, with the setting names collapsed", () => {
     mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
     renderLogin();
-    const details = screen.getByText("First sign-in?").closest("details")!;
-    expect(details).not.toHaveAttribute("open");
-    expect(details).toHaveTextContent(/bootstrap username and password/i);
+    expect(screen.getByRole("heading", { name: "Sign in to Review" })).toBeInTheDocument();
+    expect(screen.getByText(/bootstrap username and password/i)).toBeVisible();
+    expect(screen.getByText(/where do i find the bootstrap credentials/i).closest("details")).not.toHaveAttribute("open");
   });
 
   it("lets the user show the password and separates SSO with an or divider", async () => {
@@ -75,7 +75,9 @@ describe("LoginScreen", () => {
     mockUseAuth.mockReturnValue({ status: "unauthenticated", login: vi.fn() });
     renderLogin("/login?error=sso_failed");
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/sign-in didn.t complete/i);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/sign-in didn.t complete/i);
+    expect(alert).toHaveFocus();
   });
 
   it("tells an uninvited person to ask an admin", async () => {
@@ -118,8 +120,9 @@ describe("LoginScreen", () => {
     await waitFor(() => expect(password).toHaveFocus());
     expect(password).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByLabelText(/username/i)).toHaveAttribute("aria-invalid", "true");
-    expect(password).toHaveAttribute("aria-describedby", "password-error");
-    expect(screen.getByLabelText(/username/i)).toHaveAttribute("aria-describedby", "password-error");
+    expect(password).toHaveAttribute("aria-describedby", "login-error");
+    expect(screen.getByLabelText(/username/i)).toHaveAttribute("aria-describedby", "login-error");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
     fireEvent.change(password, { target: { value: "x" } });
     expect(password).not.toHaveAttribute("aria-invalid");
     expect(screen.queryByRole("alert")).toBeNull();
@@ -171,6 +174,9 @@ describe("LoginScreen", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Try again in 2 seconds.");
     const button = screen.getByRole("button", { name: "Try again in 2s" });
     fireEvent.click(button);
+    expect(login).toHaveBeenCalledTimes(1);
+    fireEvent.submit(button.closest("form")!);
+    expect(screen.getByRole("status")).toHaveTextContent(/please wait/i);
     expect(login).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole("button", { name: "Try again in 1s" }, { timeout: 2000 })).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Sign in" }, { timeout: 3000 })).toBeInTheDocument();

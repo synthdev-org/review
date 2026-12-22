@@ -1,6 +1,6 @@
 import type { JSX } from "react";
 import type { FormEvent } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Navigate, useLocation, useSearchParams } from "react-router-dom";
 
 import { ApiError } from "../api/client";
@@ -33,6 +33,9 @@ export function LoginScreen(): JSX.Element {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [wait, setWait] = useState(0);
+  // Polite announcements for the cooldown: said at the start and the end, not every second.
+  const [announce, setAnnounce] = useState("");
+  const ssoError = useRef<HTMLParagraphElement>(null);
 
   // US-A24: the SSO link only appears when the server has OIDC configured.
   // A failed lookup just leaves it hidden; local login is unaffected.
@@ -45,7 +48,10 @@ export function LoginScreen(): JSX.Element {
   // Cooldown after a 429 that told us how long to wait.
   useEffect(() => {
     if (wait <= 0) return;
-    const timer = setTimeout(() => { setWait((w) => w - 1); }, 1000);
+    const timer = setTimeout(() => {
+      setWait((w) => w - 1);
+      if (wait === 1) setAnnounce("You can try signing in again now.");
+    }, 1000);
     return () => { clearTimeout(timer); };
   }, [wait]);
 
@@ -53,6 +59,12 @@ export function LoginScreen(): JSX.Element {
   useEffect(() => {
     if (error !== null) document.getElementById("password")?.focus();
   }, [error]);
+
+  // A role=alert present at first paint is not announced: move focus to it instead.
+  const ssoCode = searchParams.get("error");
+  useEffect(() => {
+    if (ssoCode) ssoError.current?.focus();
+  }, [ssoCode]);
 
   if (status === "authenticated") {
     const from = (location.state as { from?: { pathname: string } } | null)?.from;
@@ -67,7 +79,9 @@ export function LoginScreen(): JSX.Element {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
+    if (wait > 0) setAnnounce(`Please wait. You can try again in ${String(wait)} seconds.`);
     if (blocked) return;
+    setAnnounce("");
     setSubmitting(true);
     setError(null);
     try {
@@ -89,21 +103,31 @@ export function LoginScreen(): JSX.Element {
   return (
     <div className="flex min-h-screen items-center justify-center p-4">
       <form
-        className="flex w-80 max-w-full flex-col gap-3 ds-card p-8"
+        className="flex w-96 max-w-full flex-col gap-3 ds-card p-8"
         onSubmit={(event) => void handleSubmit(event)}
       >
-        <h1 className="text-center">review</h1>
+        <h1 className="text-center">Sign in to Review</h1>
         {sessionExpired && (
           <p role="status" className="text-sm text-muted">
             Your session expired. Sign in again to continue.
           </p>
         )}
         {ssoErrorMessage && (
-          <p role="alert" className="font-semibold text-danger">
-            {ssoErrorMessage}
+          <p ref={ssoError} tabIndex={-1} role="alert" className="font-semibold text-danger">
+            <span className="mr-1">Error:</span>{ssoErrorMessage}
           </p>
         )}
-        <div className="mb-3 flex max-w-sm flex-col gap-1">
+        <p className="text-sm text-muted">
+          First time here? Use the bootstrap username and password your operator set for this
+          deployment. You will be asked to choose a new password.
+        </p>
+        {error && (
+          <p id="login-error" role="alert" className="font-semibold text-danger">
+            <span className="mr-1">Error:</span>{error}
+          </p>
+        )}
+        <p role="status" className="sr-only">{announce}</p>
+        <div className="flex flex-col gap-1">
           <label htmlFor="username">Username</label>
           <input className="ds-input"
             id="username"
@@ -116,7 +140,7 @@ export function LoginScreen(): JSX.Element {
             required
             value={username}
             aria-invalid={error ? true : undefined}
-            aria-describedby={error ? "password-error" : undefined}
+            aria-describedby={error ? "login-error" : undefined}
             onChange={(event) => { setUsername(event.target.value); setError(null); }}
             readOnly={submitting}
           />
@@ -129,7 +153,8 @@ export function LoginScreen(): JSX.Element {
           value={password}
           onChange={(v) => { setPassword(v); setError(null); }}
           readOnly={submitting}
-          error={error}
+          invalid={error !== null}
+          describedBy={error ? "login-error" : undefined}
         />
         <button className="ds-button" data-intent="primary" type="submit" aria-disabled={blocked}>
           {submitting ? "Signing in…" : wait > 0 ? `Try again in ${String(wait)}s` : "Sign in"}
@@ -148,11 +173,10 @@ export function LoginScreen(): JSX.Element {
           </>
         )}
         <details className="text-sm text-muted">
-          <summary className="cursor-pointer">First sign-in?</summary>
+          <summary className="cursor-pointer">Where do I find the bootstrap credentials?</summary>
           <p className="mt-1">
-            Use the bootstrap username and password your operator set for this deployment
-            (<code>REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_USERNAME</code> and <code>…_PASSWORD</code>, in the
-            <code> .env</code> file or your secrets manager). You will be asked to choose a new password.
+            They are the <code>REVIEW_ADMIN_API_ADMIN_BOOTSTRAP_USERNAME</code> and <code>…_PASSWORD</code> settings,
+            in the <code>.env</code> file or your secrets manager.
           </p>
         </details>
       </form>

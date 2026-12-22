@@ -21,7 +21,7 @@ export function ProtectedRoute({ children }: { children?: ReactNode }): JSX.Elem
   if (status === "checking") {
     return (
       <main id="main-content">
-        <h1>Review</h1>
+        <h1>Checking your session</h1>
         <LoadingState label="Checking your session…" />
       </main>
     );
@@ -30,7 +30,7 @@ export function ProtectedRoute({ children }: { children?: ReactNode }): JSX.Elem
   if (status === "error") {
     return (
       <main id="main-content">
-        <h1>Review</h1>
+        <h1>Session check failed</h1>
         <ErrorState
           title="We could not confirm your session"
           message="The server did not answer, so we do not know if you are still signed in. Try again."

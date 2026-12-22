@@ -7,8 +7,13 @@ import { describeError } from "../api/errorText";
 import * as api from "../api/endpoints";
 import type { SsoConfigView, SsoTestResult } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { FormField, RequiredLegend } from "../components/FormField";
+import { InlineAlert } from "../components/InlineAlert";
 import { PasswordField } from "../components/PasswordField";
 import { EmptyState, ErrorState, LoadingState } from "../components/StateViews";
+import { StatusBadge } from "../components/StatusBadge";
+import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 
 const DOMAIN_HELP =
   "People at this domain can register themselves as Viewers. Leave empty to allow invited people only.";
@@ -48,18 +53,18 @@ export function SsoSettingsScreen(): JSX.Element {
   const [replacing, setReplacing] = useState(false);
   const [scopes, setScopes] = useState("");
   const [domain, setDomain] = useState("");
-  const [enabled, setEnabled] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  const [pending, setPending] = useState<"issuer" | "enable" | "disable" | null>(null);
+  const [enableError, setEnableError] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Map<Field, string>>(new Map());
   const [formError, setFormError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<"connection" | "enable" | null>(null);
   const [testResult, setTestResult] = useState<SsoTestResult | null>(null);
   const [copied, setCopied] = useState(false);
   const [tested, setTested] = useState<{ issuer: string; ok: boolean } | null>(null);
   const [issuerError, setIssuerError] = useState<string | undefined>();
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const resultRef = useRef<HTMLDivElement>(null);
 
@@ -69,7 +74,6 @@ export function SsoSettingsScreen(): JSX.Element {
     setClientId(next.client_id);
     setScopes(next.scopes);
     setDomain(next.allowed_email_domain ?? "");
-    setEnabled(next.enabled);
     setSecret("");
     setReplacing(false);
   }, []);
@@ -102,19 +106,9 @@ export function SsoSettingsScreen(): JSX.Element {
     return () => { clearTimeout(timer); };
   }, [copied]);
 
-  // Native modal dialog: the browser traps focus and closes on Escape; we hand focus back on close.
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!confirming || !dialog) return;
-    const opener = document.activeElement as HTMLElement | null;
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else dialog.setAttribute("open", "");
-    dialog.querySelector<HTMLElement>("[data-autofocus]")?.focus();
-    return () => {
-      if (typeof dialog.close === "function") dialog.close();
-      opener?.focus();
-    };
-  }, [confirming]);
+  const dirty = view !== null && (issuer.trim() !== view.issuer || clientId.trim() !== view.client_id
+    || scopes.trim() !== view.scopes || domain.trim() !== (view.allowed_email_domain ?? "") || secret !== "");
+  useUnsavedChangesGuard(dirty);
 
   if (!isAdmin) {
     return (
@@ -134,33 +128,46 @@ export function SsoSettingsScreen(): JSX.Element {
   const locked = saving || !view.key_available;
   const issuerChanged = view.configured && issuer.trim() !== view.issuer;
   const lastTest = tested && tested.issuer === issuer.trim() ? (tested.ok ? "passed" : "failed") : "not run";
-  // Never enable blind: a new or changed issuer needs a passed test; an already-enabled one may stay.
-  const canEnable = lastTest === "passed" || (view.enabled && !issuerChanged && lastTest !== "failed");
-  const enableLocked = locked || (!enabled && !canEnable);
-  const edit = (): void => { setSaved(false); };
+  const edit = (): void => { setSaved(null); };
+  // Never enable blind: needs saved details, no pending edits and a passed test of this issuer.
+  const enableBlocker = view.enabled ? null
+    : !view.configured || !view.secret_set ? "Save the connection details first."
+    : dirty ? "You have unsaved connection changes. Save them first."
+    : lastTest === "failed" ? "The last test failed. Fix the connection and run a passing test."
+    : lastTest === "not run" ? "Run a passing test first."
+    : null;
 
-  async function save(): Promise<void> {
-    setConfirming(false);
+  async function persist(kind: "connection" | "enable", enable: boolean): Promise<void> {
+    setPending(null);
     setIssuerError(undefined);
     setSaving(true);
     setFieldErrors(new Map());
     setFormError(null);
-    setSaved(false);
+    setEnableError(null);
+    setSaved(null);
     try {
-      const next = await api.saveSsoConfig({
-        issuer: issuer.trim(),
-        client_id: clientId.trim(),
-        ...(secret ? { client_secret: secret } : {}),
-        scopes: scopes.trim(),
-        allowed_email_domain: domain.trim() === "" ? null : domain.trim(),
-        enabled,
-      });
+      const next = await api.saveSsoConfig(kind === "connection"
+        ? {
+          issuer: issuer.trim(),
+          client_id: clientId.trim(),
+          ...(secret ? { client_secret: secret } : {}),
+          scopes: scopes.trim(),
+          allowed_email_domain: domain.trim() === "" ? null : domain.trim(),
+          enabled: enable,
+        }
+        // Enable/disable changes only the switch: send the saved values, never pending edits.
+        : { issuer: view?.issuer ?? "", client_id: view?.client_id ?? "", scopes: view?.scopes ?? "",
+          allowed_email_domain: view?.allowed_email_domain ?? null, enabled: enable });
       apply(next);
-      setTestResult(null);
-      setSaved(true);
+      if (kind === "connection") setTestResult(null);
+      setSaved(kind);
     } catch (error) {
       if (isSessionExpiredError(error)) {
         handleSessionExpired();
+        return;
+      }
+      if (kind === "enable") {
+        setEnableError(describeError(error, "Could not change single sign-on. Try again."));
         return;
       }
       const mapped = error instanceof ApiError && error.status === 422 ? mapFieldErrors(error.detail) : new Map<Field, string>();
@@ -179,8 +186,8 @@ export function SsoSettingsScreen(): JSX.Element {
       formRef.current?.querySelector<HTMLElement>('[name="issuer"]')?.focus();
       return;
     }
-    if (issuerChanged) setConfirming(true);
-    else void save();
+    if (issuerChanged) setPending("issuer");
+    else void persist("connection", view?.enabled ?? false);
   }
 
   async function runTest(): Promise<void> {
@@ -213,31 +220,30 @@ export function SsoSettingsScreen(): JSX.Element {
   async function copyRedirect(): Promise<void> {
     try {
       await navigator.clipboard.writeText(view?.redirect_uri ?? "");
+      setCopyError(false);
       setCopied(true);
     } catch {
       setCopied(false);
+      setCopyError(true);
     }
   }
 
   function textField(name: Field, label: string, value: string, set: (v: string) => void, extra?: { help?: string; required?: boolean; url?: boolean }): JSX.Element {
     const err = fieldErrors.get(name) ?? (name === "issuer" ? issuerError : undefined);
-    const describedBy = [err ? `sso-${name}-error` : "", extra?.help ? `sso-${name}-help` : ""].filter(Boolean).join(" ") || undefined;
     return (
-      <div className="mb-3 flex flex-col gap-1">
-        <label htmlFor={`sso-${name}`}>{label}</label>
-        <input className="ds-input" id={`sso-${name}`} name={name} type={extra?.url ? "url" : "text"}
-          {...(extra?.url ? { inputMode: "url" as const, onBlur: () => { setIssuerError(issuerProblem(value)); } } : {})}
-          autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
-          required={extra?.required} value={value} readOnly={locked}
-          aria-invalid={err ? true : undefined} aria-describedby={describedBy}
-          onChange={(event) => {
-            set(event.target.value);
-            edit();
-            if (name === "issuer") setIssuerError(undefined);
-          }} />
-        {extra?.help && <span id={`sso-${name}-help`} className="text-sm text-muted">{extra.help}</span>}
-        {err && <span id={`sso-${name}-error`} className="text-sm font-semibold text-danger">{err}</span>}
-      </div>
+      <FormField label={label} hint={extra?.help} error={err} required={extra?.required}>
+        {(p) => (
+          <input className="ds-input" {...p} name={name} type={extra?.url ? "url" : "text"}
+            {...(extra?.url ? { inputMode: "url" as const, onBlur: () => { setIssuerError(issuerProblem(value)); } } : {})}
+            autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
+            value={value} readOnly={locked}
+            onChange={(event) => {
+              set(event.target.value);
+              edit();
+              if (name === "issuer") setIssuerError(undefined);
+            }} />
+        )}
+      </FormField>
     );
   }
 
@@ -245,6 +251,7 @@ export function SsoSettingsScreen(): JSX.Element {
   // The saved secret is never sent to a different issuer or client: re-enter it when either changes.
   const credentialsChanged = view.secret_set && (issuerChanged || clientId.trim() !== view.client_id);
   const showSecretInput = !view.secret_set || replacing || credentialsChanged;
+  const sectionClass = "ds-card mb-6 flex max-w-xl flex-col gap-3 p-4";
 
   return (
     <div>
@@ -261,112 +268,121 @@ export function SsoSettingsScreen(): JSX.Element {
       {view.key_available && !view.configured && (
         <p className="mb-4 text-muted">SSO is not set up. Local sign-in still works.</p>
       )}
-      <form ref={formRef} className="max-w-xl" onSubmit={handleSubmit}>
-        <section aria-labelledby="sso-registration-step" className="mb-6">
-          <h2 id="sso-registration-step">Step 1: register this redirect URI at your identity provider</h2>
-          <div className="mb-3 flex flex-col gap-1">
-            <label htmlFor="sso-redirect">Redirect URI</label>
-            <div className="flex flex-wrap gap-2">
-              <input className="ds-input min-w-0 flex-1" id="sso-redirect" type="text" readOnly value={view.redirect_uri || "Not available: the operator has not set the public URL"} />
-              <button className="ds-button" data-intent="secondary" type="button" disabled={!view.redirect_uri} onClick={() => void copyRedirect()}>
-                Copy
+      <section aria-labelledby="sso-registration-step" className={sectionClass}>
+        <h2 id="sso-registration-step" className="my-0">Register the redirect URI</h2>
+        <p className="my-0 text-sm text-muted">Register this address at your identity provider first.</p>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="sso-redirect">Redirect URI</label>
+          <div className="flex flex-wrap gap-2">
+            <input className="ds-input min-w-0 flex-1" id="sso-redirect" type="text" readOnly value={view.redirect_uri || "Not available: the operator has not set the public URL"} />
+            <button className="ds-button" data-intent="secondary" type="button" disabled={!view.redirect_uri} onClick={() => void copyRedirect()}>
+              Copy
+            </button>
+          </div>
+          <span role="status" className="text-sm text-muted">{copied ? "Copied" : ""}</span>
+          {copyError && <InlineAlert kind="error" onDismiss={() => { setCopyError(false); }}>Could not copy. Select the address and copy it by hand.</InlineAlert>}
+        </div>
+      </section>
+      <form ref={formRef} aria-labelledby="sso-connection" className={sectionClass} onSubmit={handleSubmit}>
+        <h2 id="sso-connection" className="my-0">Connection</h2>
+        <RequiredLegend />
+        {textField("issuer", "Issuer URL", issuer, setIssuer, { required: true, url: true })}
+        {textField("client_id", "Client ID", clientId, setClientId, { required: true })}
+        {showSecretInput ? (
+          <>
+            <PasswordField id="sso-client_secret" name="client_secret" label="Client secret"
+              autoComplete="new-password" required={!view.secret_set || credentialsChanged}
+              value={secret} readOnly={locked} error={secretErr}
+              onChange={(v) => { setSecret(v); edit(); }} />
+            {replacing && (
+              <button className="ds-button self-start" data-intent="ghost" type="button" disabled={locked}
+                onClick={() => { setReplacing(false); setSecret(""); edit(); }}>
+                Keep saved secret
+              </button>
+            )}
+          </>
+        ) : (
+          <div role="group" aria-labelledby="sso-secret-label" className="flex flex-col gap-1">
+            <span id="sso-secret-label" className="font-medium">Client secret</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge intent="success">Secret saved</StatusBadge>
+              <button className="ds-button" data-intent="secondary" type="button" disabled={locked}
+                onClick={() => { setReplacing(true); edit(); }}>
+                Replace
               </button>
             </div>
-            <span role="status" className="text-sm text-muted">{copied ? "Copied" : ""}</span>
           </div>
-        </section>
-        <section aria-labelledby="sso-connection" className="mb-6">
-          <h2 id="sso-connection">Step 2: enter the connection details</h2>
-          {textField("issuer", "Issuer URL", issuer, setIssuer, { required: true, url: true })}
-          {textField("client_id", "Client ID", clientId, setClientId, { required: true })}
-          {showSecretInput ? (
-            <>
-              <PasswordField id="sso-client_secret" name="client_secret" label="Client secret"
-                autoComplete="new-password" required={!view.secret_set || credentialsChanged}
-                value={secret} readOnly={locked} error={secretErr}
-                onChange={(v) => { setSecret(v); edit(); }} />
-              {replacing && (
-                <button className="ds-button mb-3 self-start" data-intent="ghost" type="button" disabled={locked}
-                  onClick={() => { setReplacing(false); setSecret(""); edit(); }}>
-                  Keep saved secret
-                </button>
-              )}
-            </>
-          ) : (
-            <div className="mb-3 flex flex-col gap-1">
-              <span id="sso-secret-label">Client secret</span>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="ds-badge" data-intent="success">Secret saved</span>
-                <button className="ds-button" data-intent="secondary" type="button" disabled={locked}
-                  onClick={() => { setReplacing(true); edit(); }}>
-                  Replace
-                </button>
-              </div>
-            </div>
-          )}
-          {textField("scopes", "Scopes", scopes, setScopes, { help: "Space-separated. openid and email are required." })}
-          {textField("allowed_email_domain", "Allowed email domain", domain, setDomain, { help: DOMAIN_HELP })}
-        </section>
-        <section aria-labelledby="sso-test" className="mb-6">
-          <h2 id="sso-test">Step 3: test the connection</h2>
-          <p className="mb-3 text-sm text-muted">
-            Checks that the issuer&rsquo;s discovery document and signing keys can be fetched. It does not check
-            the client ID, the client secret or the redirect URI.
-          </p>
-          <button className="ds-button" data-intent="secondary" type="button"
-            disabled={testing || saving || !view.key_available || issuer.trim() === ""} onClick={() => void runTest()}>
-            {testing ? "Testing…" : "Test connection"}
-          </button>
-          <div ref={resultRef} tabIndex={-1} role={testResult && !testResult.ok ? "alert" : "status"} className="mt-3">
-            {testResult && (
-              <p className={testResult.ok ? "font-semibold text-success" : "font-semibold text-danger"}>
-                {testResult.ok ? "Connection works. " : "Connection failed. "}{testResult.message}
-              </p>
-            )}
-          </div>
-        </section>
-        <section aria-labelledby="sso-status" className="mb-6">
-          <h2 id="sso-status">Step 4: turn it on</h2>
-          <div className="mb-1 flex min-h-11 items-center gap-2">
-            <input id="sso-enabled" type="checkbox" checked={enabled} disabled={enableLocked}
-              aria-describedby="sso-enabled-help"
-              onChange={(event) => { setEnabled(event.target.checked); edit(); }} />
-            <label htmlFor="sso-enabled">Enabled</label>
-            <span className="ds-badge" data-intent={lastTest === "passed" ? "success" : lastTest === "failed" ? "danger" : "neutral"}>
-              Last test: {lastTest}
-            </span>
-          </div>
-          <p id="sso-enabled-help" className="mb-3 text-sm text-muted">
-            Test the connection before enabling. Turning this on affects every sign-in immediately.
-            {lastTest === "failed" && " The last test failed, so it can't be enabled until a test passes."}
-            {lastTest === "not run" && !enabled && " Run a test to unlock this switch."}
-          </p>
-        </section>
-        {confirming && (
-        <dialog ref={dialogRef} aria-labelledby="sso-confirm-title" aria-describedby="sso-confirm-body"
-          className="m-auto ds-card p-4"
-          onCancel={(event) => { event.preventDefault(); setConfirming(false); }}>
-              <h2 id="sso-confirm-title" className="font-semibold">Change the issuer?</h2>
-              <p id="sso-confirm-body">
-                People who already signed in with SSO are linked to the current issuer. After this change they
-                will need to be linked again.
-              </p>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <button className="ds-button" data-intent="primary" type="button" data-autofocus onClick={() => { setConfirming(false); }}>
-                  Keep editing
-                </button>
-                <button className="ds-button" data-intent="danger" type="button" onClick={() => void save()}>
-                  Save anyway
-                </button>
-              </div>
-        </dialog>
         )}
-        {formError && <p role="alert" className="mb-3 font-semibold text-danger">{formError}</p>}
-        {saved && <p role="status" className="mb-3 font-semibold text-success">Saved.</p>}
-        <button className="ds-button" data-intent="primary" type="submit" disabled={locked}>
-          {saving ? "Saving…" : "Save"}
+        {textField("scopes", "Scopes", scopes, setScopes, { help: "Space-separated. openid and email are required." })}
+        {textField("allowed_email_domain", "Allowed email domain", domain, setDomain, { help: DOMAIN_HELP })}
+        {formError && <InlineAlert kind="error" testId="sso-form-error">{formError}</InlineAlert>}
+        {saved === "connection" && <InlineAlert kind="success">Connection settings saved.</InlineAlert>}
+        <button className="ds-button self-start" data-intent="primary" type="submit" disabled={locked}>
+          {saving ? "Saving…" : "Save connection"}
         </button>
       </form>
+      <section aria-labelledby="sso-test" className={sectionClass}>
+        <h2 id="sso-test" className="my-0">Test</h2>
+        <p className="my-0 text-sm text-muted">
+          Checks that the issuer&rsquo;s discovery document and signing keys can be fetched. It does not check
+          the client ID, the client secret or the redirect URI.
+        </p>
+        <button className="ds-button self-start" data-intent="secondary" type="button"
+          disabled={testing || saving || !view.key_available || issuer.trim() === ""} onClick={() => void runTest()}>
+          {testing ? "Testing…" : "Test connection"}
+        </button>
+        <div ref={resultRef} tabIndex={-1} role={testResult && !testResult.ok ? "alert" : "status"}>
+          {testResult && (
+            <p className={testResult.ok ? "my-0 font-semibold text-success" : "my-0 font-semibold text-danger"}>
+              {testResult.ok ? "Provider reachable. " : "Test failed. "}{testResult.message}
+            </p>
+          )}
+        </div>
+      </section>
+      <section aria-labelledby="sso-status" className={sectionClass}>
+        <h2 id="sso-status" className="my-0">Enable</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge intent={view.enabled ? "success" : "neutral"}>{view.enabled ? "Enabled" : "Disabled"}</StatusBadge>
+          <StatusBadge intent={lastTest === "passed" ? "success" : lastTest === "failed" ? "danger" : "neutral"}>
+            {`Last test: ${lastTest}`}
+          </StatusBadge>
+        </div>
+        <p id="sso-enable-help" className="my-0 text-sm text-muted">
+          {enableBlocker ?? (view.enabled
+            ? "People can sign in with SSO. Disabling it leaves local sign-in unchanged."
+            : "The connection passed its test. Enabling affects every sign-in immediately.")}
+        </p>
+        {enableError && <InlineAlert kind="error">{enableError}</InlineAlert>}
+        {saved === "enable" && <InlineAlert kind="success">{view.enabled ? "Single sign-on is enabled." : "Single sign-on is disabled."}</InlineAlert>}
+        <button className="ds-button self-start" data-intent={view.enabled ? "secondary" : "primary"} type="button"
+          aria-disabled={saving || !view.key_available || enableBlocker !== null} aria-describedby="sso-enable-help"
+          onClick={() => {
+            if (saving || !view.key_available || enableBlocker !== null) return;
+            setPending(view.enabled ? "disable" : "enable");
+          }}>
+          {view.enabled ? "Disable single sign-on" : "Enable single sign-on"}
+        </button>
+      </section>
+      {pending === "issuer" && (
+        <ConfirmDialog title="Change the issuer?" confirmLabel="Save anyway" cancelLabel="Keep editing" danger
+          body={<p className="my-0">People who already signed in with SSO are linked to the current issuer. After this change they will need to be linked again.</p>}
+          onConfirm={() => void persist("connection", view.enabled)} onCancel={() => { setPending(null); }} />
+      )}
+      {pending === "enable" && (
+        <ConfirmDialog title="Enable single sign-on?" confirmLabel="Enable"
+          body={(
+            <>
+              <p className="mt-0">Everyone will see the SSO sign-in option straight away. Local sign-in with a password keeps working, so SSO adds a way in and does not replace one.</p>
+              <p className="mb-0">Before you continue, make sure at least one local Admin can sign in with a password. If the identity provider fails, that account is your way back here to turn SSO off.</p>
+            </>
+          )}
+          onConfirm={() => void persist("enable", true)} onCancel={() => { setPending(null); }} />
+      )}
+      {pending === "disable" && (
+        <ConfirmDialog title="Disable single sign-on?" confirmLabel="Disable"
+          body={<p className="my-0">People will no longer be able to sign in with SSO. Local sign-in is not affected. Your connection details are kept.</p>}
+          onConfirm={() => void persist("enable", false)} onCancel={() => { setPending(null); }} />
+      )}
     </div>
   );
 }

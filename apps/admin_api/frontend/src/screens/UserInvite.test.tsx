@@ -63,6 +63,7 @@ describe("UserInviteScreen", () => {
     const field = screen.getByLabelText(/^email/i);
     expect(field).toHaveAccessibleDescription(/user already exists/);
     expect(field).toHaveFocus();
+    expect(field).toHaveAccessibleDescription(/check invitations for a pending one/i);
   });
 
   it("shows a distinct unreachable message and keeps the entered values", async () => {
@@ -100,7 +101,7 @@ describe("UserInviteScreen", () => {
 
   it("says up front that no email is sent, and Viewer is the default role", () => {
     renderInvite();
-    expect(screen.getByLabelText(/^email/i)).toHaveAccessibleDescription(/no email is sent/i);
+    expect(screen.getByText(/no email is sent/i)).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: /viewer/i })).toBeChecked();
   });
 
@@ -108,7 +109,7 @@ describe("UserInviteScreen", () => {
     createInvitation.mockResolvedValue({});
     renderInvite();
     submit();
-    expect(await screen.findByRole("link", { name: /view invitations/i })).toHaveAttribute("href", "/users#invitations");
+    expect(await screen.findByRole("link", { name: /view invitations/i })).toHaveAttribute("href", "/users/invitations");
     fireEvent.change(screen.getByLabelText(/^email/i), { target: { value: "c@example.com" } });
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
@@ -129,10 +130,10 @@ describe("UserInviteScreen", () => {
     expect(await screen.findByRole("link", { name: /set up sso/i })).toHaveAttribute("href", "/sso");
   });
 
-  it("shows no SSO warning when the status cannot be read", async () => {
+  it("says so when the SSO status cannot be read", async () => {
     getSsoConfig.mockRejectedValue(new ApiError(500, "boom"));
     renderInvite();
-    await waitFor(() => expect(getSsoConfig).toHaveBeenCalled());
+    expect(await screen.findByText(/couldn.t check whether sso is turned on/i)).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /set up sso/i })).not.toBeInTheDocument();
   });
 });

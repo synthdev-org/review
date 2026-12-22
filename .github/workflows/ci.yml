@@ -29,6 +29,12 @@ jobs:
       - name: ruff format --check
         run: uv run --no-sync ruff format --check .
 
+      # The laws import lexlegis, which is not in uv.lock (ADR-0019); keep this pin in step with the laws job.
+      - name: Install lexlegis (for type checking laws/)
+        env:
+          LEXLEGIS_REF: "0366282337bedeb38fb40c034a89c6042a5299e0"
+        run: uv pip install "git+https://github.com/quodlex/lexlegis-python@${LEXLEGIS_REF}" # NOSONAR own package, pinned commit, no wheel yet (ADR-0019)
+
       - name: mypy --strict
         run: uv run --no-sync mypy --strict .
 
@@ -91,6 +97,37 @@ jobs:
           name: coverage-data-unit
           path: coverage-unit.data
           if-no-files-found: error
+
+  laws:
+    name: Laws (lexlegis)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+        with:
+          version: "0.5.x"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --no-install-project --no-build
+
+      # lexlegis is not on PyPI yet (ADR-0019), so it comes from git, pinned to a
+      # commit. The command, not plain pytest, decides the exit code: it never
+      # exits 0 when a law did not run. A failure prints a seed that replays it.
+      - name: lexlegis
+        env:
+          LEXLEGIS_REF: "0366282337bedeb38fb40c034a89c6042a5299e0"
+        run: uv pip install "git+https://github.com/quodlex/lexlegis-python@${LEXLEGIS_REF}" && uv run --no-sync lexlegis --json=lexlegis-report.json # NOSONAR own package, pinned commit, no wheel yet (ADR-0019)
+
+      - name: Upload lexlegis report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lexlegis-report
+          path: lexlegis-report.json
+          if-no-files-found: ignore
 
   integration-test:
     name: Integration tests (Postgres)

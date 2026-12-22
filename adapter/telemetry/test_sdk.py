@@ -285,3 +285,31 @@ async def test_run_in_daemon_thread_does_not_raise_when_abandoned_thread_finishe
 
     assert finished.wait(timeout=1.0), "abandoned thread never actually finished"
     assert not uncaught, f"abandoned daemon thread raised unhandled: {uncaught}"
+
+
+def test_flush_failure_alone_propagates_unchained_when_shutdown_succeeds() -> None:
+    """A lone force_flush failure is raised as-is, with no shutdown error chained."""
+
+    class _FlushFailsProvider:
+        def force_flush(self) -> bool:
+            raise RuntimeError("flush timed out")
+
+        def shutdown(self) -> None:
+            return None
+
+    with pytest.raises(RuntimeError, match="flush timed out") as excinfo:
+        sdk._flush_and_shutdown(_FlushFailsProvider(), 1000)
+    assert excinfo.value.__cause__ is None
+
+
+def test_flush_failure_is_chained_to_a_shutdown_failure_that_followed_it() -> None:
+    class _BothFailProvider:
+        def force_flush(self) -> bool:
+            raise RuntimeError("flush timed out")
+
+        def shutdown(self) -> None:
+            raise OSError("shutdown failed")
+
+    with pytest.raises(RuntimeError, match="flush timed out") as excinfo:
+        sdk._flush_and_shutdown(_BothFailProvider(), 1000)
+    assert isinstance(excinfo.value.__cause__, OSError)

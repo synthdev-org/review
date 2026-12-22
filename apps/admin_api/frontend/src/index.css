@@ -50,6 +50,7 @@
 }
 
 @custom-variant narrow (@media (width <= 768px));
+@custom-variant rail (@media (769px <= width <= 1024px));
 
 :root {
   color-scheme: dark;

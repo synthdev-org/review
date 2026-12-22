@@ -1,10 +1,9 @@
-// A mutating action's explicit success/error confirmation — distinct from
-// the screen simply re-rendering, so the admin never
-// has to guess whether their action took effect. `role="status"` for
-// success (polite, non-interrupting) vs. `role="alert"` for error
-// (assertive — a screen-reader user should hear about a failed mutation
-// immediately), matching StateViews.tsx's own role convention.
+// A mutating action's explicit success/error confirmation, so the admin never
+// has to guess whether their action took effect. Rendering and live-region
+// roles live in InlineAlert.
 import type { JSX } from "react";
+
+import { InlineAlert } from "./InlineAlert";
 
 export interface NoticeValue {
   kind: "success" | "error";
@@ -19,24 +18,9 @@ export function Notice({
   onDismiss: () => void;
 }): JSX.Element | null {
   if (notice === null) return null;
-
   return (
-    <div
-      className={`mb-4 flex items-center justify-between rounded-md px-4 py-2.5 ${
-        notice.kind === "error" ? "bg-danger/10 text-danger" : "bg-success/10 text-success"
-      }`}
-      role={notice.kind === "error" ? "alert" : "status"}
-      data-testid="notice"
-    >
-      <span className="min-w-0 [overflow-wrap:anywhere]">{notice.message}</span>
-      <button
-        type="button"
-        className="ds-button text-lg text-inherit"
-        onClick={onDismiss}
-        aria-label="Dismiss notification"
-      >
-        ×
-      </button>
-    </div>
+    <InlineAlert kind={notice.kind} onDismiss={onDismiss} testId="notice">
+      {notice.message}
+    </InlineAlert>
   );
 }

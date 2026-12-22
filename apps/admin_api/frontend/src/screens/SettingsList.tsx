@@ -5,6 +5,12 @@ import * as api from "../api/endpoints";
 import { isSessionExpiredError } from "../api/client";
 import { describeError } from "../api/errorText";
 import { useAuth } from "../auth/AuthContext";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { InlineAlert } from "../components/InlineAlert";
+import { ReadOnlyNotice } from "../components/ReadOnlyNotice";
+import { StatusBadge } from "../components/StatusBadge";
+import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
+import { CLASSIFIER_PROVIDER_KEY, PRODUCT_KNOWLEDGE_PROVIDER_KEY } from "../api/types";
 import type { ScopeSettings, SettingKey } from "../api/types";
 import { ARCHITECTURE_USE_PRODUCT_KNOWLEDGE_HELP } from "./productKnowledgeCopy";
 
@@ -86,214 +92,222 @@ function readValue(def: Def, value: Record<string, unknown> | undefined): Draft 
   return isSeverity(value.threshold) ? value.threshold : null;
 }
 
-function sourceLabel(node: ScopeSettings, key: string): { text: string; intent: "success" | "neutral" } {
+/** Human name of a setting key, for messages. Keys outside the list (provider panels) get their own names. */
+export function settingLabel(key: string): string {
+  if (key === PRODUCT_KNOWLEDGE_PROVIDER_KEY) return "Product knowledge provider";
+  if (key === CLASSIFIER_PROVIDER_KEY) return "Classifier provider";
+  return DEFS.find((def) => def.key === key)?.label ?? key;
+}
+
+const valueText = (draft: Draft): string => (draft === true ? "On" : draft === false ? "Off" : draft ? titleCase(draft) : "Not set");
+
+function sourceLabel(
+  node: ScopeSettings,
+  key: string,
+  scopeNames: Record<string, string>
+): { text: string; intent: "success" | "neutral" } {
   if (node.settings[key]) return { text: "Set here", intent: "success" };
   const effective = node.effective?.[key];
-  if (effective) return { text: `Inherited from ${effective.source}`, intent: "neutral" };
+  if (effective) return { text: `Inherited from ${scopeNames[effective.source] ?? effective.source}`, intent: "neutral" };
   return { text: "Not set, default applies", intent: "neutral" };
 }
 
-interface RowProps {
-  def: Def;
-  node: ScopeSettings;
-  canEdit: boolean;
-  onSaved: (scope: string, key: string) => void;
-  /** Set by the list when this row was just reset; it survives the row remounting on reload. */
-  wasReset: boolean;
-  /** Same for a save: a successful save changes the stored value, which remounts the row. */
-  wasSaved: boolean;
-  onReset: (key: string) => void;
-  onSaveDone: (key: string) => void;
+const INHERITANCE_NOTE: Record<string, string> = {
+  platform: "Every organization, repository and team inherits these values unless it sets its own.",
+  org: "Inherited from the platform. Repositories and teams in this organization inherit from here unless they set their own.",
+  repo: "Inherited from the organization, which inherits from the platform. A value set here overrides them for this repository only.",
+  team: "Inherited from the organization, which inherits from the platform. A value set here overrides them for this team only.",
+};
+
+const initialDrafts = (defs: readonly Def[], node: ScopeSettings): Record<string, Draft> =>
+  Object.fromEntries(defs.map((def) => [def.key, shownValue(def, node)]));
+
+function shownValue(def: Def, node: ScopeSettings): Draft {
+  const saved = readValue(def, node.settings[def.key] ?? node.effective?.[def.key]?.value);
+  return saved ?? (def.kind === "toggle" ? def.fallback : null);
 }
 
-// One small form per setting: the label, the control, what it does, where its value comes
-// from, and its own Save. Nothing is saved on change (a stray click must not reconfigure
-// reviews), and a failed save keeps what was typed.
-function SettingRow({ def, node, canEdit, onSaved, wasReset, wasSaved, onReset, onSaveDone }: RowProps): JSX.Element {
-  const { handleSessionExpired } = useAuth();
-  const saved = readValue(def, node.settings[def.key] ?? node.effective?.[def.key]?.value);
-  const shown: Draft = saved ?? (def.kind === "toggle" ? def.fallback : null);
-  const [draft, setDraft] = useState<Draft>(shown);
+// Every setting at one scope in one form (US-A13): what is set, where it comes from and how to
+// change it live together, with one Save for all changed rows. Nothing is saved on change (a
+// stray click must not reconfigure reviews), and a failed save keeps what was typed.
+export function SettingsList({
+  node,
+  onSaved,
+  scopeNames = {},
+}: {
+  node: ScopeSettings;
+  onSaved: (scope: string, key: string) => void;
+  scopeNames?: Record<string, string>;
+}): JSX.Element {
+  const { isAdmin, handleSessionExpired } = useAuth();
+  const defs = DEFS.filter((def) => def.appliesTo(node.scope));
+  const [drafts, setDrafts] = useState(() => initialDrafts(defs, node));
+  const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState(false);
-  const formRef = useRef<HTMLFormElement>(null);
-  // The remount after a save or reset drops the pressed button; keep the keyboard user in the row.
-  useEffect(() => {
-    if (wasSaved || wasReset) formRef.current?.querySelector<HTMLElement>("input:not(:disabled), button:not(:disabled)")?.focus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const [status, setStatus] = useState("");
+  const [resetting, setResetting] = useState<Def | null>(null);
+  const shownRef = useRef(drafts);
 
-  const id = `setting-${node.scope}-${def.key}`;
-  const source = sourceLabel(node, def.key);
-  const dirty = draft !== shown;
-  const setHere = Boolean(node.settings[def.key]);
+  // A reload changes what is stored: adopt it for rows that changed, keep other rows' unsaved edits.
+  useEffect(() => {
+    const next = initialDrafts(defs, node);
+    setDrafts((current) => {
+      const merged = { ...current };
+      for (const def of defs) if (next[def.key] !== shownRef.current[def.key]) merged[def.key] = next[def.key];
+      return merged;
+    });
+    shownRef.current = next;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [JSON.stringify(node.settings), JSON.stringify(node.effective)]);
+
+  const isDirty = (def: Def): boolean => drafts[def.key] !== shownRef.current[def.key] && drafts[def.key] !== null;
+  const dirtyDefs = defs.filter(isDirty);
+  useUnsavedChangesGuard(dirtyDefs.length > 0);
+
+  function edit(def: Def, value: Draft): void {
+    setDrafts((current) => ({ ...current, [def.key]: value }));
+    setErrors(({ [def.key]: _gone, ...rest }) => rest);
+    setStatus("");
+  }
 
   async function handleSubmit(event: React.SyntheticEvent): Promise<void> {
     event.preventDefault();
-    // An untouched inherited value can still be pinned here; only a no-op on a value set here is refused.
-    if (draft === null) {
-      setError("Choose a value first, then save.");
-      return;
-    }
-    if (!dirty && setHere) {
-      setError("No changes to save.");
-      return;
-    }
+    if (saving || dirtyDefs.length === 0) return;
     setSaving(true);
-    setError(null);
-    setDone(false);
+    setErrors({});
+    setStatus("");
+    const saved: Def[] = [];
     try {
-      await api.setConfig(node.scope, def.key, def.kind === "toggle" ? { enabled: draft } : { threshold: draft });
-      setDone(true);
-      onSaveDone(def.key);
-      onSaved(node.scope, def.key);
-    } catch (submitError) {
-      if (isSessionExpiredError(submitError)) {
-        handleSessionExpired();
-        return;
+      for (const def of dirtyDefs) {
+        const draft = drafts[def.key];
+        try {
+          await api.setConfig(node.scope, def.key, def.kind === "toggle" ? { enabled: draft } : { threshold: draft });
+          saved.push(def);
+        } catch (submitError) {
+          if (isSessionExpiredError(submitError)) {
+            handleSessionExpired();
+            return;
+          }
+          setErrors((current) => ({ ...current, [def.key]: describeError(submitError, "Could not save this setting. Try again.") }));
+        }
       }
-      setError(describeError(submitError, "Could not save this setting. Try again."));
     } finally {
       setSaving(false);
+      if (saved.length > 0) {
+        setStatus(`Saved ${saved.map((def) => def.label).join(", ")}.`);
+        for (const def of saved) onSaved(node.scope, def.key);
+      }
     }
   }
 
-  // Reversible by saving again, so no confirmation. The tree reloads and the badge follows.
-  async function handleReset(): Promise<void> {
+  async function handleReset(def: Def): Promise<void> {
     setSaving(true);
-    setError(null);
-    setDone(false);
     try {
       await api.deleteConfig(node.scope, def.key);
-      onReset(def.key);
+      setResetting(null);
+      setStatus(`Reset ${def.label}. It is now inherited.`);
       onSaved(node.scope, def.key);
     } catch (resetError) {
+      setResetting(null);
       if (isSessionExpiredError(resetError)) {
         handleSessionExpired();
         return;
       }
-      setError(describeError(resetError, "Could not reset this setting. Try again."));
+      setErrors((current) => ({ ...current, [def.key]: describeError(resetError, "Could not reset this setting. Try again.") }));
     } finally {
       setSaving(false);
     }
   }
 
-  const effective = node.effective?.[def.key];
-  // Shown once the reloaded tree no longer has the key at this scope.
-  const resetText =
-    wasReset && !setHere ? (effective ? `Reset. Now inherited from ${effective.source}` : "Reset. The default applies.") : "";
+  const kind = node.scope.split(":")[0] ?? "platform";
+  const resetNote = (def: Def): string => {
+    const effective = node.effective?.[def.key];
+    return effective
+      ? `${scopeNames[effective.source] ?? effective.source} gives ${valueText(readValue(def, effective.value))}`
+      : "the default applies";
+  };
 
-  return (
-    <form
-      ref={formRef}
-      className="flex max-w-3xl flex-col gap-3 py-4 not-last:border-b not-last:border-border"
-      aria-labelledby={`${id}-label`}
-      onSubmit={(event) => void handleSubmit(event)}
-    >
-      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h3 id={`${id}-label`}>{def.label}</h3>
-        <span className="ds-badge" data-intent={source.intent}>
-          {source.text}
-        </span>
-      </div>
-      <p id={`${id}-help`} className="text-muted">
-        {def.help}
-      </p>
-
-      {def.kind === "toggle" ? (
-        <label className="flex min-h-11 items-center gap-3">
-          <input
-            type="checkbox"
-            name={def.key}
-            checked={draft === true}
-            disabled={!canEdit || saving}
-            aria-describedby={`${id}-help`}
-            onChange={(event) => {
-              setDraft(event.target.checked);
-              setDone(false);
-              setError(null);
-            }}
-          />
-          <span>{draft === true ? "On" : "Off"}</span>
-        </label>
-      ) : (
-        <fieldset className="flex flex-wrap gap-x-6 gap-y-1" aria-describedby={`${id}-help`} disabled={!canEdit || saving}>
-          <legend className="sr-only">{def.label}</legend>
-          {SEVERITIES.map((option) => (
-            <label key={option} className="flex min-h-11 items-center gap-2">
-              <input
-                type="radio"
-                name={`${id}-choice`}
-                value={option}
-                checked={draft === option}
-                onChange={() => {
-                  setDraft(option);
-                  setDone(false);
-                  setError(null);
-                }}
-              />
-              {titleCase(option)}
-            </label>
-          ))}
-        </fieldset>
-      )}
-
-      {canEdit && (
-        <div className="flex flex-wrap items-center gap-3">
-          <button className="ds-button" data-intent="primary" type="submit" disabled={saving}>
-            {saving ? "Saving…" : "Save"}
-          </button>
-          {setHere && (
-            <button className="ds-button" data-intent="secondary" type="button" disabled={saving} onClick={() => void handleReset()}>
-              Reset to inherited
-            </button>
-          )}
-          <span role="status" className="text-muted">
-            {(done || (wasSaved && !dirty)) ? "Saved." : resetText}
-          </span>
-        </div>
-      )}
-      {error && (
-        <p role="alert" className="font-semibold text-danger">
-          {error}
-        </p>
-      )}
-    </form>
-  );
-}
-
-// Every setting at one scope as its own row (US-A13). Replaces the old pick-a-setting
-// dropdown plus separate "current settings" list: what is set, where it comes from and how to
-// change it now live in one place.
-export function SettingsList({
-  node,
-  onSaved,
-}: {
-  node: ScopeSettings;
-  onSaved: (scope: string, key: string) => void;
-}): JSX.Element {
-  const { isAdmin } = useAuth();
-  const defs = DEFS.filter((def) => def.appliesTo(node.scope));
-  const [resetKeys, setResetKeys] = useState<readonly string[]>([]);
-  const [savedKeys, setSavedKeys] = useState<readonly string[]>([]);
   return (
     <div>
-      {!isAdmin && <p className="mb-2 text-muted">Viewers can see configuration but not change it.</p>}
-      {defs.map((def) => (
-        // Remount when the stored value changes so the draft resets to what was saved.
-        <SettingRow
-          key={`${def.key}:${JSON.stringify(node.settings[def.key] ?? node.effective?.[def.key]?.value ?? null)}`}
-          def={def}
-          node={node}
-          canEdit={isAdmin}
-          onSaved={onSaved}
-          wasReset={resetKeys.includes(def.key)}
-          wasSaved={savedKeys.includes(def.key)}
-          onSaveDone={(key) => { setSavedKeys((keys) => [...keys, key]); }}
-          onReset={(key) => { setResetKeys((keys) => [...keys, key]); }}
+      {!isAdmin && <ReadOnlyNotice />}
+      <p className="text-muted">{INHERITANCE_NOTE[kind]}</p>
+      <form className="max-w-3xl" aria-label="Settings" onSubmit={(event) => void handleSubmit(event)}>
+        {defs.map((def) => {
+          const id = `setting-${node.scope}-${def.key}`;
+          const source = sourceLabel(node, def.key, scopeNames);
+          const draft = drafts[def.key] ?? null;
+          const setHere = Boolean(node.settings[def.key]);
+          return (
+            <section key={def.key} aria-labelledby={`${id}-label`} className="flex flex-col gap-3 py-4 not-last:border-b not-last:border-border">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+                <h3 id={`${id}-label`}>{def.label}</h3>
+                <span className="flex flex-wrap items-center gap-2">
+                  {isDirty(def) && <StatusBadge intent="warning">Unsaved change</StatusBadge>}
+                  <StatusBadge intent={source.intent}>{source.text}</StatusBadge>
+                </span>
+              </div>
+              <p id={`${id}-help`} className="text-muted">{def.help}</p>
+              {def.kind === "toggle" ? (
+                <label className="flex min-h-11 items-center gap-3">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    name={def.key}
+                    checked={draft === true}
+                    disabled={!isAdmin || saving}
+                    aria-describedby={`${id}-help`}
+                    onChange={(event) => { edit(def, event.target.checked); }}
+                  />
+                  <span>{draft === true ? "On" : "Off"}</span>
+                </label>
+              ) : (
+                <fieldset className="flex flex-wrap gap-x-6 gap-y-1" aria-describedby={`${id}-help`} disabled={!isAdmin || saving}>
+                  <legend className="sr-only">{def.label}</legend>
+                  {SEVERITIES.map((option) => (
+                    <label key={option} className="flex min-h-11 items-center gap-2">
+                      <input type="radio" name={`${id}-choice`} value={option} checked={draft === option} onChange={() => { edit(def, option); }} />
+                      {titleCase(option)}
+                    </label>
+                  ))}
+                </fieldset>
+              )}
+              {isAdmin && setHere && (
+                <div>
+                  <button className="ds-button" data-intent="secondary" type="button" disabled={saving} onClick={() => { setResetting(def); }}>
+                    Reset to inherited
+                  </button>
+                </div>
+              )}
+              {errors[def.key] && <InlineAlert kind="error">{errors[def.key]}</InlineAlert>}
+            </section>
+          );
+        })}
+        {isAdmin && (
+          <div className="bg-surface sticky bottom-0 flex flex-wrap items-center gap-3 border-t border-border py-3">
+            <button className="ds-button" data-intent="primary" type="submit" aria-disabled={saving || dirtyDefs.length === 0}>
+              {saving ? "Saving…" : "Save changes"}
+            </button>
+            <span className="text-muted">
+              {dirtyDefs.length === 0 ? "No unsaved changes." : `${String(dirtyDefs.length)} unsaved ${dirtyDefs.length === 1 ? "change" : "changes"}.`}
+            </span>
+            <span role="status" className="text-muted">{status}</span>
+          </div>
+        )}
+      </form>
+      {resetting && (
+        <ConfirmDialog
+          title={`Reset ${resetting.label}?`}
+          body={
+            <p>
+              This removes the value set here ({valueText(readValue(resetting, node.settings[resetting.key]))}). Afterwards {resetNote(resetting)}.
+            </p>
+          }
+          confirmLabel="Reset to inherited"
+          busy={saving}
+          onConfirm={() => void handleReset(resetting)}
+          onCancel={() => { setResetting(null); }}
         />
-      ))}
+      )}
     </div>
   );
 }
