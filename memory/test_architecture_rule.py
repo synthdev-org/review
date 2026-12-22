@@ -27,7 +27,18 @@ def test_normalize_pattern(raw: str, expected: str) -> None:
     assert normalize_pattern(raw) == expected
 
 
-@pytest.mark.parametrize("raw", ["", "   ", "/", "./", "a\x00b", "x" * (MAX_PATTERN_LENGTH + 1)])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "/",
+        "./",
+        "a\x00b",
+        "x" * (MAX_PATTERN_LENGTH + 1),
+        " " * (MAX_PATTERN_LENGTH * 4 + 1) + "a",
+    ],
+)
 def test_normalize_pattern_rejects(raw: str) -> None:
     with pytest.raises(ValueError, match="pattern"):
         normalize_pattern(raw)

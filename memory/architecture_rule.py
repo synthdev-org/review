@@ -104,6 +104,10 @@ def normalize_pattern(raw: str) -> str:
     trailing ``/`` (segment-aware matching compares normalised segments).
     Raises ``ValueError`` for an empty, over-long or control-character value.
     """
+    if (
+        len(raw) > MAX_PATTERN_LENGTH * 4
+    ):  # bounds the loop below; no real pattern is padded this far
+        raise ValueError(f"pattern must be at most {MAX_PATTERN_LENGTH} characters")
     value = raw
     previous = None
     while (

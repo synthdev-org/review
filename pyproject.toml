@@ -269,6 +269,7 @@ testpaths = [
     "iam",
     "adapter",
     "apps",
+    "scripts",
 ]
 
 [tool.mutmut]
