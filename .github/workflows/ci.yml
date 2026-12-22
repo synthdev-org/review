@@ -29,6 +29,12 @@ jobs:
       - name: ruff format --check
         run: uv run --no-sync ruff format --check .
 
+      # The laws import lexlegis, which is not in uv.lock (ADR-0019); keep this pin in step with the laws job.
+      - name: Install lexlegis (for type checking laws/)
+        env:
+          LEXLEGIS_REF: "0366282337bedeb38fb40c034a89c6042a5299e0"
+        run: uv pip install "git+https://github.com/quodlex/lexlegis-python@${LEXLEGIS_REF}"
+
       - name: mypy --strict
         run: uv run --no-sync mypy --strict .
 
