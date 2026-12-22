@@ -21,7 +21,6 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from opentelemetry import metrics
@@ -91,10 +90,10 @@ class _AuthDeps:
     min_password_length: int
 
 
-async def _reject_invalid_credentials(
+async def _invalid_credentials(
     deps: _AuthDeps, username: str, now: datetime, *, actor_user_id: str | None
-) -> NoReturn:
-    """Record a failed attempt, audit and log it, then raise the 401."""
+) -> HTTPException:
+    """Record a failed attempt, audit and log it, and return the 401 for the caller to raise."""
     await deps.login_attempt_repository.record_failed_attempt(username=username, now=now)
     await deps.audit_log_repository.record(
         actor_user_id=actor_user_id,
@@ -106,7 +105,7 @@ async def _reject_invalid_credentials(
         extra={"reason": "invalid_credentials", "username": username},
     )
     _login_failed_counter.add(1)
-    raise HTTPException(status_code=401, detail=_INVALID_CREDENTIALS_DETAIL)
+    return HTTPException(status_code=401, detail=_INVALID_CREDENTIALS_DETAIL)
 
 
 async def _login(
@@ -142,13 +141,13 @@ async def _login(
         # open, since the real verify() call below is deliberately
         # expensive.
         await asyncio.to_thread(deps.password_hasher.verify_dummy)
-        await _reject_invalid_credentials(deps, payload.username, now, actor_user_id=None)
+        raise await _invalid_credentials(deps, payload.username, now, actor_user_id=None)
 
     password_ok = await asyncio.to_thread(
         deps.password_hasher.verify, password_hash=user.password_hash, password=payload.password
     )
     if not password_ok:
-        await _reject_invalid_credentials(deps, payload.username, now, actor_user_id=user.id)
+        raise await _invalid_credentials(deps, payload.username, now, actor_user_id=user.id)
 
     await issue_session(
         response,

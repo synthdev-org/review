@@ -2,26 +2,24 @@ import type { JSX } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import * as api from "../api/endpoints";
-import { ApiError, isSessionExpiredError } from "../api/client";
+import { isSessionExpiredError } from "../api/client";
+import { describeError } from "../api/errorText";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Notice } from "../components/Notice";
+import { ReadOnlyNotice } from "../components/ReadOnlyNotice";
+import { StatusBadge } from "../components/StatusBadge";
 import { RadioGroup } from "../components/RadioGroup";
 import { EmptyState, ErrorState, LoadingState } from "../components/StateViews";
 import { useAsyncData } from "../hooks/useAsyncData";
 import { useNotice } from "../hooks/useNotice";
 import { useAuth } from "../auth/AuthContext";
-import type { BulkOperationResponse, MemoryEntry, MemoryStatus } from "../api/types";
+import type { MemoryEntry, MemoryStatus } from "../api/types";
 
 const PAGE_SIZE = 50;
 const LONG_TEXT = 140;
+const BULK_CHUNK = 25;
 
 type EntryType = "dismissed_finding" | "accepted_fix" | "correction";
-
-const STATUS_FILTERS: { label: string; value: MemoryStatus | "" }[] = [
-  { label: "Pending", value: "pending" },
-  { label: "Approved", value: "approved" },
-  { label: "Rejected", value: "rejected" },
-  { label: "All", value: "" },
-];
 
 const ENTRY_TYPES: { label: string; value: EntryType; description: string }[] = [
   { label: "Dismissed finding", value: "dismissed_finding", description: "Developers rejected a review comment; do not raise it again." },
@@ -52,6 +50,82 @@ const excerpt = (text: string) => (text.length > 40 ? `${text.slice(0, 40)}…` 
 
 const statusIntent = (status: MemoryStatus) =>
   status === "approved" ? "success" : status === "pending" ? "warning" : "neutral";
+const statusLabel = (status: string) => status.charAt(0).toUpperCase() + status.slice(1);
+
+type Confirm =
+  | { kind: "reject"; ids: string[] }
+  | { kind: "bulkApprove"; ids: string[]; type: EntryType }
+  | { kind: "delete"; id: string };
+
+// Full text, classification and the approve/reject decision in one place.
+function DetailDialog({ entry, repo, isAdmin, busy, onClose, onApprove, onReject }: {
+  entry: MemoryEntry;
+  repo: string;
+  isAdmin: boolean;
+  busy: boolean;
+  onClose: () => void;
+  onApprove: (type: EntryType) => void;
+  onReject: () => void;
+}): JSX.Element {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [type, setType] = useState<string | null>(entry.entry_type);
+  const [error, setError] = useState<string | null>(null);
+  const canDecide = isAdmin && entry.status === "pending";
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = ref.current;
+    if (dialog && !dialog.open) {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+    }
+    return () => { if (opener?.isConnected) opener.focus(); };
+  }, []);
+  return (
+    <dialog ref={ref} className="ds-dialog" aria-labelledby="memory-detail-title"
+      onCancel={(event) => { event.preventDefault(); onClose(); }}>
+      <h2 id="memory-detail-title" className="mt-0">Learning details</h2>
+      <dl className="mb-4">
+        <dt className="text-muted text-sm">Signal</dt>
+        <dd className="m-0 mb-2">{SIGNAL_LABELS[entry.raw_signal_type] ?? entry.raw_signal_type}</dd>
+        <dt className="text-muted text-sm">Text</dt>
+        <dd className="m-0 mb-2 whitespace-pre-wrap break-words">{summarize(entry)}</dd>
+        <dt className="text-muted text-sm">Repository</dt>
+        <dd className="m-0 mb-2">{repo}</dd>
+        <dt className="text-muted text-sm">Created</dt>
+        <dd className="m-0 mb-2"><time dateTime={entry.created_at}>{new Date(entry.created_at).toLocaleString()}</time></dd>
+        <dt className="text-muted text-sm">Status</dt>
+        <dd className="m-0"><StatusBadge intent={statusIntent(entry.status)}>{statusLabel(entry.status)}</StatusBadge></dd>
+      </dl>
+      {canDecide ? (
+        <>
+          <RadioGroup legend="Classify this learning as" name="detail-entry-type" options={ENTRY_TYPES}
+            value={type} onChange={(v) => { setType(v); setError(null); }} disabled={busy} required />
+          {error && <p className="text-danger mt-2 font-semibold">{error}</p>}
+        </>
+      ) : (
+        <p className="text-muted">Classification: {entryTypeLabel(entry.entry_type)}</p>
+      )}
+      <div className="mt-4 flex flex-wrap justify-end gap-2">
+        <button type="button" className="ds-button" data-intent="ghost" onClick={onClose}>Close</button>
+        {canDecide && (
+          <>
+            <button type="button" className="ds-button" data-intent="secondary" aria-disabled={busy} onClick={() => { if (!busy) onReject(); }}>
+              Reject
+            </button>
+            <button type="button" className="ds-button" data-intent="primary" aria-disabled={busy}
+              onClick={() => {
+                if (busy) return;
+                if (!type) { setError("Choose a classification before approving."); return; }
+                onApprove(type as EntryType);
+              }}>
+              Approve
+            </button>
+          </>
+        )}
+      </div>
+    </dialog>
+  );
+}
 
 const EMPTY_TITLES: Record<string, string> = {
   pending: "No pending learnings. You are caught up.",
@@ -77,39 +151,44 @@ function Learning({ entry }: { entry: MemoryEntry }): JSX.Element {
   );
 }
 
-// US-A7-A11: the Memory review queue — list (Viewer parity) plus
-// approve/reject/delete (Admin-only). Every mutating control is hidden entirely for a
-// Viewer session (`isAdmin` gate below), not merely disabled.
+
+// US-A7-A11: the Memory queue — list (Viewer parity) plus approve/reject/delete (Admin-only).
+// Mutating controls are hidden for a Viewer, who gets a read-only banner instead.
 export function MemoryQueueScreen(): JSX.Element {
   const { isAdmin, handleSessionExpired } = useAuth();
   const [statusFilter, setStatusFilter] = useState<MemoryStatus | "">("pending");
-  const [pageCount, setPageCount] = useState(1);
-  const [chosenType, setChosenType] = useState<Record<string, string>>({});
-  const [choosingId, setChoosingId] = useState<string | null>(null);
-  const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
-  const [actionInFlightId, setActionInFlightId] = useState<string | null>(null);
-  // US-A23: bulk-select over loaded pending entries only.
+  const [repoFilter, setRepoFilter] = useState("");
+  const [search, setSearch] = useState("");
+  // Pages after the first are appended here; the first page lives in useAsyncData.
+  const [more, setMore] = useState<MemoryEntry[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [busy, setBusy] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkEntryType, setBulkEntryType] = useState<string | null>(null);
-  const [bulkInFlight, setBulkInFlight] = useState(false);
   const [bulkTypeError, setBulkTypeError] = useState<string | null>(null);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
+  const [bulkFailures, setBulkFailures] = useState<{ id: string; error: string }[]>([]);
   const { notice, showSuccess, showError, dismiss } = useNotice();
-  const focusBackId = useRef<string | null>(null);
 
-  const fetcher = useCallback(async () => {
-    const status = statusFilter || undefined;
-    const first = await api.listMemoryEntries({ status, limit: PAGE_SIZE });
-    const entries = [...first.entries];
-    for (let page = 1; page < pageCount && entries.length < first.total; page += 1) {
-      const next = await api.listMemoryEntries({ status, limit: PAGE_SIZE, offset: page * PAGE_SIZE });
-      entries.push(...next.entries);
-    }
-    // Pending first, so work waiting for review is never buried under "All".
-    const rank = (e: MemoryEntry) => (e.status === "pending" ? 0 : 1);
-    entries.sort((a, b) => rank(a) - rank(b));
-    return { entries, total: first.total };
-  }, [statusFilter, pageCount]);
-  const { state, reload } = useAsyncData(fetcher, [statusFilter, pageCount]);
+  const fetcher = useCallback(
+    () => api.listMemoryEntries({ status: statusFilter || undefined, repoId: repoFilter || undefined, limit: PAGE_SIZE }),
+    [statusFilter, repoFilter]
+  );
+  const { state, reload } = useAsyncData(fetcher, [statusFilter, repoFilter]);
+
+  // Per-status totals for the filter labels; a failure just leaves the labels bare.
+  const countsFetcher = useCallback(async () => {
+    const totals = await Promise.all(
+      (["pending", "approved", "rejected"] as const).map(
+        async (status) => (await api.listMemoryEntries({ status, repoId: repoFilter || undefined, limit: 1 })).total
+      )
+    );
+    return { pending: totals[0], approved: totals[1], rejected: totals[2] } as Record<string, number>;
+  }, [repoFilter]);
+  const { state: countsState, reload: reloadCounts } = useAsyncData(countsFetcher, [repoFilter]);
+  const counts = countsState.status === "success" ? countsState.data : null;
 
   // Repo names come from the config tree; ids are the fallback if it fails.
   const repoFetcher = useCallback(async () => {
@@ -120,33 +199,41 @@ export function MemoryQueueScreen(): JSX.Element {
   const repos = repoState.status === "success" ? repoState.data : [];
   const repoName = (id: string) => repos.find((r) => r.id === id)?.name ?? id;
 
-  // A stale selection would apply a bulk action to the wrong rows.
+  // A stale selection or extra page would apply to / show the wrong rows.
   useEffect(() => {
     setSelectedIds(new Set());
-    setChoosingId(null);
-  }, [statusFilter]);
+    setMore([]);
+    setBulkFailures([]);
+    setDetailId(null);
+  }, [statusFilter, repoFilter]);
 
-  // Delete confirm: focus the safe option when it opens, the row action when it closes.
-  useEffect(() => {
-    if (confirmingDeleteId) {
-      document.getElementById(`delete-cancel-${confirmingDeleteId}`)?.focus();
-    } else if (focusBackId.current) {
-      document.getElementById(`delete-${focusBackId.current}`)?.focus();
-      focusBackId.current = null;
-    }
-  }, [confirmingDeleteId]);
-
-  const entries = state.status === "success" ? state.data.entries : [];
+  const firstPage = state.status === "success" ? state.data.entries : [];
   const total = state.status === "success" ? state.data.total : 0;
+  const loaded = [...firstPage, ...more.filter((m) => !firstPage.some((e) => e.id === m.id))];
+  const needle = search.trim().toLowerCase();
+  const entries = needle
+    ? loaded.filter((e) => `${summarize(e)} ${repoName(e.repo_id)}`.toLowerCase().includes(needle))
+    : loaded;
   const pendingEntries = entries.filter((entry) => entry.status === "pending");
   const pendingEntryIds = pendingEntries.map((entry) => entry.id);
-  const allPendingSelected =
-    pendingEntryIds.length > 0 && pendingEntryIds.every((id) => selectedIds.has(id));
+  const allPendingSelected = pendingEntryIds.length > 0 && pendingEntryIds.every((id) => selectedIds.has(id));
+  const unloaded = total - loaded.length;
+  const detail = loaded.find((e) => e.id === detailId) ?? null;
+  const nameOf = (id: string) => {
+    const e = loaded.find((x) => x.id === id);
+    return e ? excerpt(summarize(e)) : id;
+  };
 
   // Preselect when every selected entry already carries the same type.
   const selectedTypes = new Set(pendingEntries.filter((e) => selectedIds.has(e.id)).map((e) => e.entry_type));
   const commonType = selectedTypes.size === 1 ? [...selectedTypes][0] : null;
   const effectiveBulkType = bulkEntryType ?? commonType;
+
+  function refresh() {
+    setMore([]);
+    reload();
+    reloadCounts();
+  }
 
   function toggleSelected(entryId: string) {
     setSelectedIds((prev) => {
@@ -157,78 +244,266 @@ export function MemoryQueueScreen(): JSX.Element {
     });
   }
 
-  async function runAction(entryId: string, action: () => Promise<unknown>, successMessage: string) {
-    setActionInFlightId(entryId);
+  async function loadMore() {
+    setLoadingMore(true);
+    try {
+      const next = await api.listMemoryEntries({
+        status: statusFilter || undefined, repoId: repoFilter || undefined, limit: PAGE_SIZE, offset: loaded.length,
+      });
+      setMore((prev) => [...prev, ...next.entries]);
+    } catch (error) {
+      if (isSessionExpiredError(error)) { handleSessionExpired(); return; }
+      showError(describeError(error, "Could not load more learnings. Try again."));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  async function runAction(action: () => Promise<unknown>, successMessage: string) {
+    setBusy(true);
     try {
       await action();
       showSuccess(successMessage);
-      setChoosingId(null);
-      reload();
+      setDetailId(null);
+      refresh();
     } catch (error) {
       // A 401 mid-action routes back to login, like every GET fetch.
-      if (isSessionExpiredError(error)) {
-        handleSessionExpired();
-        return;
-      }
-      showError(error instanceof ApiError ? error.detail : "The action failed. Try again.");
+      if (isSessionExpiredError(error)) { handleSessionExpired(); return; }
+      showError(describeError(error, "The action failed. Try again."));
     } finally {
-      setActionInFlightId(null);
-      setConfirmingDeleteId(null);
+      setBusy(false);
+      setConfirm(null);
     }
   }
 
-  // US-A23: surface each selected id's own outcome; a partial failure is reported, never swallowed.
-  async function runBulkAction(action: () => Promise<BulkOperationResponse>, pastTenseLabel: string) {
-    setBulkInFlight(true);
+  // US-A23: requests go in chunks so progress is visible; each id's own outcome is reported.
+  async function runBulk(ids: string[], approveAs: EntryType | null) {
+    const verb = approveAs ? "approved" : "rejected";
+    const okIds = new Set<string>();
+    const failures: { id: string; error: string }[] = [];
+    let aborted: string | null = null;
+    setConfirm(null);
+    setBusy(true);
+    setBulkFailures([]);
+    setBulkProgress({ done: 0, total: ids.length });
     try {
-      const response = await action();
-      const failed = response.results.filter((result) => !result.success).length;
-      const succeeded = response.results.length - failed;
-      if (failed === 0) showSuccess(`${succeeded} ${pastTenseLabel}.`);
-      else if (succeeded === 0) showError(`${failed} failed — none ${pastTenseLabel}.`);
-      else showError(`${succeeded} ${pastTenseLabel}, ${failed} failed.`);
-      setSelectedIds(new Set());
-      reload();
-    } catch (error) {
-      if (isSessionExpiredError(error)) {
-        handleSessionExpired();
-        return;
+      for (let i = 0; i < ids.length; i += BULK_CHUNK) {
+        const chunk = ids.slice(i, i + BULK_CHUNK);
+        try {
+          const response = approveAs
+            ? await api.bulkApproveMemoryEntries(chunk, approveAs)
+            : await api.bulkRejectMemoryEntries(chunk);
+          for (const r of response.results) {
+            if (r.success) okIds.add(r.entry_id);
+            else failures.push({ id: r.entry_id, error: r.error ?? "Failed" });
+          }
+        } catch (error) {
+          if (isSessionExpiredError(error)) { handleSessionExpired(); return; }
+          aborted = describeError(error, "The bulk action failed. Try again.");
+          break;
+        }
+        setBulkProgress({ done: Math.min(i + BULK_CHUNK, ids.length), total: ids.length });
       }
-      showError(error instanceof ApiError ? error.detail : "The bulk action failed. Try again.");
+      const failed = ids.length - okIds.size;
+      if (failed === 0) showSuccess(`${okIds.size} ${verb}.`);
+      else if (okIds.size === 0) showError(`${failed} failed — none ${verb}.${aborted ? ` ${aborted}` : ""}`);
+      else showError(`${okIds.size} ${verb}, ${failed} failed.${aborted ? ` ${aborted}` : ""}`);
+      setBulkFailures(failures);
+      // Failed rows stay selected so they can be retried.
+      setSelectedIds((prev) => new Set([...prev].filter((id) => !okIds.has(id))));
+      refresh();
     } finally {
-      setBulkInFlight(false);
+      setBusy(false);
+      setBulkProgress(null);
     }
   }
 
-  const approve = (id: string, type: EntryType) =>
-    void runAction(id, () => api.approveMemoryEntry(id, type), "Learning approved.");
+  function confirmCopy(c: Confirm) {
+    if (c.kind === "delete") {
+      return { title: "Delete this learning?", body: <p>{nameOf(c.id)} will be deleted permanently.</p>, label: "Delete", danger: true };
+    }
+    const n = c.ids.length;
+    const noun = `${n} learning${n === 1 ? "" : "s"}`;
+    if (c.kind === "reject") {
+      return { title: `Reject ${noun}?`, body: <p>Rejected learnings are ignored by future reviews. This cannot be undone from this screen.</p>, label: `Reject ${noun}`, danger: true };
+    }
+    return {
+      title: `Approve ${noun}?`,
+      body: <p>They will be approved as “{entryTypeLabel(c.type)}” and shape future reviews. This cannot be undone from this screen.</p>,
+      label: `Approve ${noun}`,
+      danger: false,
+    };
+  }
+
+  function onConfirm(c: Confirm) {
+    if (c.kind === "delete") void runAction(() => api.deleteMemoryEntry(c.id), "Learning deleted.");
+    else if (c.kind === "reject" && c.ids.length === 1) void runAction(() => api.rejectMemoryEntry(c.ids[0]), "Learning rejected.");
+    else void runBulk(c.ids, c.kind === "bulkApprove" ? c.type : null);
+  }
+
+  const copy = confirm ? confirmCopy(confirm) : null;
+  const bulkIds = Array.from(selectedIds);
+  const countLabel = (label: string, key: string) => (counts ? `${label} (${counts[key]})` : label);
 
   return (
     <div>
-      <h1>Memory review queue</h1>
+      <h1>Memory queue</h1>
       <p className="text-muted">
         Learnings come from developer reactions, replies and thread resolutions on review comments the platform posted.
         Approved learnings shape future reviews; rejected ones are ignored.
       </p>
+      {!isAdmin && <ReadOnlyNotice />}
       <Notice notice={notice} onDismiss={dismiss} />
+      {bulkFailures.length > 0 && (
+        <ul className="mb-4 ml-5 list-disc text-sm" aria-label="Learnings that failed">
+          {bulkFailures.map((f) => <li key={f.id}>{nameOf(f.id)}: {f.error}</li>)}
+        </ul>
+      )}
 
-      <div className="mb-4">
+      <div className="mb-4 flex flex-wrap items-end gap-x-6 gap-y-3">
         <RadioGroup
           legend="Status"
           name="memory-status"
           inline
-          options={STATUS_FILTERS.map((o) => ({ value: o.value, label: o.label }))}
+          options={[
+            { value: "pending", label: countLabel("Pending", "pending") },
+            { value: "approved", label: countLabel("Approved", "approved") },
+            { value: "rejected", label: countLabel("Rejected", "rejected") },
+            { value: "", label: "All" },
+          ]}
           value={statusFilter}
-          onChange={(value) => { setStatusFilter(value as MemoryStatus | ""); setPageCount(1); }}
+          onChange={(value) => { setStatusFilter(value as MemoryStatus | ""); }}
         />
+        {repos.length > 0 && (
+          <label className="flex flex-col gap-1">
+            <span className="font-medium">Repository</span>
+            <select className="ds-select" value={repoFilter} onChange={(e) => { setRepoFilter(e.target.value); }}>
+              <option value="">All repositories</option>
+              {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+            </select>
+          </label>
+        )}
+        <label className="flex flex-col gap-1">
+          <span className="font-medium">Search loaded learnings</span>
+          <input className="ds-input" type="search" value={search} onChange={(e) => { setSearch(e.target.value); }} />
+        </label>
       </div>
 
       {repoState.status === "error" && (
         <p className="text-muted text-sm">Repository names could not be loaded, so ids are shown instead.</p>
       )}
 
+      {state.status === "loading" && <LoadingState label="Loading Memory queue…" />}
+      {state.status === "error" && <ErrorState message={state.message} onRetry={reload} />}
+      {state.status === "success" &&
+        (loaded.length === 0 ? (
+          <EmptyState
+            title={EMPTY_TITLES[statusFilter]}
+            description="Learnings appear here after developers react to, reply to or resolve a review comment the platform posted."
+          />
+        ) : (
+          <>
+            <p className="text-muted text-sm">
+              Showing {entries.length}{needle ? ` matching of ${loaded.length} loaded` : ""} of {total} learnings.
+            </p>
+            {isAdmin && allPendingSelected && unloaded > 0 && (
+              <p className="ds-callout mb-2 text-sm">
+                All {pendingEntryIds.length} loaded pending learnings are selected. {unloaded} more are not loaded and
+                will not be included.{" "}
+                <button className="ds-button" data-intent="ghost" type="button" disabled={loadingMore}
+                  onClick={() => void loadMore()}>
+                  Load more to include them
+                </button>
+              </p>
+            )}
+            <div className="ds-table-wrap">
+              <table>
+                <caption className="sr-only">Learnings pending or already reviewed</caption>
+                <thead>
+                  <tr>
+                    {isAdmin && (
+                      <th scope="col">
+                        <div className="inline-flex min-h-11 min-w-11 items-center justify-center">
+                          <input
+                            type="checkbox"
+                            aria-label="Select all loaded pending learnings"
+                            checked={allPendingSelected}
+                            onChange={() => { setSelectedIds(allPendingSelected ? new Set() : new Set(pendingEntryIds)); }}
+                            disabled={pendingEntryIds.length === 0 || busy}
+                          />
+                        </div>
+                      </th>
+                    )}
+                    <th scope="col">Learning</th>
+                    <th scope="col">Type</th>
+                    <th scope="col">Repository</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Created</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {entries.map((entry) => {
+                    const name = excerpt(summarize(entry));
+                    return (
+                      <tr key={entry.id}>
+                        {isAdmin && (
+                          <td data-label="Select">
+                            {entry.status === "pending" && (
+                              <div className="inline-flex min-h-11 min-w-11 items-center justify-center">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select learning: ${name}`}
+                                  checked={selectedIds.has(entry.id)}
+                                  onChange={() => { toggleSelected(entry.id); }}
+                                  disabled={busy}
+                                />
+                              </div>
+                            )}
+                          </td>
+                        )}
+                        <td data-label="Learning"><Learning entry={entry} /></td>
+                        <td data-label="Type">{entryTypeLabel(entry.entry_type)}</td>
+                        <td data-label="Repository">{repoName(entry.repo_id)}</td>
+                        <td data-label="Status">
+                          <StatusBadge intent={statusIntent(entry.status)}>{statusLabel(entry.status)}</StatusBadge>
+                        </td>
+                        <td data-label="Created"><time dateTime={entry.created_at}>{new Date(entry.created_at).toLocaleString()}</time></td>
+                        <td data-label="Actions">
+                          {isAdmin && entry.status !== "pending" ? (
+                            <button className="ds-button" data-intent="ghost" type="button"
+                              aria-label={`Delete learning: ${name}`}
+                              disabled={busy}
+                              onClick={() => { setConfirm({ kind: "delete", id: entry.id }); }}>
+                              Delete
+                            </button>
+                          ) : (
+                            <button className="ds-button" data-intent={isAdmin ? "primary" : "secondary"} type="button"
+                              aria-label={`${isAdmin ? "Review" : "View details"}: ${name}`}
+                              onClick={() => { setDetailId(entry.id); }}>
+                              {isAdmin ? "Review" : "Details"}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {unloaded > 0 && (
+              <p className="mt-3">
+                <button className="ds-button" data-intent="secondary" type="button" disabled={loadingMore}
+                  onClick={() => void loadMore()}>
+                  {loadingMore ? "Loading…" : `Load more (${unloaded} remaining)`}
+                </button>
+              </p>
+            )}
+          </>
+        ))}
+
       {isAdmin && selectedIds.size > 0 && (
-        <div className="ds-card mb-4 flex flex-col gap-3 p-4" role="region" aria-label="Bulk actions">
+        <div className="ds-bulkbar" role="region" aria-label="Bulk actions">
           <RadioGroup
             legend="Classify the selected learnings as"
             name="bulk-entry-type"
@@ -236,193 +511,60 @@ export function MemoryQueueScreen(): JSX.Element {
             options={ENTRY_TYPES.map(({ label, value }) => ({ label, value }))}
             value={effectiveBulkType}
             onChange={(value) => { setBulkEntryType(value); setBulkTypeError(null); }}
-            disabled={bulkInFlight}
+            disabled={busy}
             required
             hint="Required to approve. Applies to every selected learning."
           />
-          {bulkTypeError && <p role="alert" className="font-semibold text-danger">{bulkTypeError}</p>}
+          {bulkTypeError && <p role="alert" className="text-danger font-semibold">{bulkTypeError}</p>}
           <div className="flex flex-wrap items-center gap-2">
-            <button className="ds-button" data-intent="primary" type="button"
-              disabled={bulkInFlight}
+            <button className="ds-button" data-intent="primary" type="button" aria-disabled={busy}
               onClick={(event) => {
+                if (busy) return;
                 if (!effectiveBulkType) {
                   setBulkTypeError("Choose how to classify the selected learnings, then approve.");
                   event.currentTarget.closest("[role=region]")?.querySelector<HTMLInputElement>("input[type=radio]")?.focus();
                   return;
                 }
-                void runBulkAction(
-                () => api.bulkApproveMemoryEntries(Array.from(selectedIds), effectiveBulkType as EntryType),
-                "approved"
-                );
+                setConfirm({ kind: "bulkApprove", ids: bulkIds, type: effectiveBulkType as EntryType });
               }}>
               Approve {selectedIds.size} selected
             </button>
-            <button className="ds-button" data-intent="secondary" type="button" disabled={bulkInFlight}
-              onClick={() => void runBulkAction(() => api.bulkRejectMemoryEntries(Array.from(selectedIds)), "rejected")}>
+            <button className="ds-button" data-intent="secondary" type="button" aria-disabled={busy}
+              onClick={() => { if (!busy) setConfirm({ kind: "reject", ids: bulkIds }); }}>
               Reject {selectedIds.size} selected
             </button>
-            <button className="ds-button" data-intent="ghost" type="button" disabled={bulkInFlight}
-              onClick={() => { setSelectedIds(new Set()); }}>
+            <button className="ds-button" data-intent="ghost" type="button" aria-disabled={busy}
+              onClick={() => { if (!busy) setSelectedIds(new Set()); }}>
               Clear selection
             </button>
+            {bulkProgress && <span className="text-muted text-sm">Processed {bulkProgress.done} of {bulkProgress.total}…</span>}
           </div>
-          <p className="text-muted text-sm">
-            Approving or rejecting cannot be undone from this screen. Only an approved or rejected learning can be deleted afterwards.
-          </p>
         </div>
       )}
 
-      {state.status === "loading" && <LoadingState label="Loading Memory queue…" />}
-      {state.status === "error" && <ErrorState message={state.message} onRetry={reload} />}
-      {state.status === "success" &&
-        (entries.length === 0 ? (
-          <EmptyState
-            title={EMPTY_TITLES[statusFilter]}
-            description="Learnings appear here after developers react to, reply to or resolve a review comment the platform posted."
-          />
-        ) : (
-          <>
-            <p role="status">
-              Showing {entries.length} of {total} learnings.{" "}
-              {total > entries.length && (
-                <button className="ds-button" data-intent="secondary" type="button"
-                  onClick={() => { setPageCount((n) => n + 1); }}>
-                  Load more
-                </button>
-              )}
-            </p>
-            <table>
-              <caption className="sr-only">Learnings pending or already reviewed</caption>
-              <thead>
-                <tr>
-                  {isAdmin && (
-                    <th scope="col">
-                      <div className="inline-flex min-h-11 min-w-11 items-center justify-center">
-                        <input
-                          type="checkbox"
-                          aria-label="Select all loaded pending learnings"
-                          checked={allPendingSelected}
-                          onChange={() => { setSelectedIds(allPendingSelected ? new Set() : new Set(pendingEntryIds)); }}
-                          disabled={pendingEntryIds.length === 0 || bulkInFlight}
-                        />
-                      </div>
-                    </th>
-                  )}
-                  <th scope="col">Learning</th>
-                  <th scope="col">Repository</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Created</th>
-                  {isAdmin && <th scope="col">Actions</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {entries.map((entry) => {
-                  const busy = actionInFlightId === entry.id || bulkInFlight;
-                  const name = excerpt(summarize(entry));
-                  const type = (chosenType[entry.id] ?? entry.entry_type) as EntryType | null;
-                  return (
-                    <tr key={entry.id}>
-                      {isAdmin && (
-                        <td>
-                          {entry.status === "pending" && (
-                            <div className="inline-flex min-h-11 min-w-11 items-center justify-center">
-                              <input
-                                type="checkbox"
-                                aria-label={`Select learning: ${name}`}
-                                checked={selectedIds.has(entry.id)}
-                                onChange={() => { toggleSelected(entry.id); }}
-                                disabled={busy}
-                              />
-                            </div>
-                          )}
-                        </td>
-                      )}
-                      <td data-label="Learning"><Learning entry={entry} /></td>
-                      <td data-label="Repository">{repoName(entry.repo_id)}</td>
-                      <td data-label="Status">
-                        <span className="ds-badge" data-intent={statusIntent(entry.status)}>{entry.status}</span>
-                        {entry.status === "approved" && (
-                          <span className="text-muted block text-sm">{entryTypeLabel(entry.entry_type)}</span>
-                        )}
-                      </td>
-                      <td data-label="Created">{new Date(entry.created_at).toLocaleString()}</td>
-                      {isAdmin && (
-                        <td data-label="Actions">
-                          {entry.status === "pending" && (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <button className="ds-button" data-intent="primary" type="button"
-                                aria-label={`Approve learning: ${name}`}
-                                disabled={busy}
-                                onClick={() => {
-                                  // Never classify silently: an unclassified entry asks first.
-                                  if (entry.entry_type) approve(entry.id, entry.entry_type);
-                                  else setChoosingId(entry.id);
-                                }}>
-                                Approve
-                              </button>
-                              <button className="ds-button" data-intent="secondary" type="button"
-                                aria-label={`Reject learning: ${name}`}
-                                disabled={busy}
-                                onClick={() => void runAction(entry.id, () => api.rejectMemoryEntry(entry.id), "Learning rejected.")}>
-                                Reject
-                              </button>
-                            </div>
-                          )}
-                          {choosingId === entry.id && entry.status === "pending" && (
-                            <div className="mt-2 flex flex-col gap-2">
-                              <RadioGroup
-                                legend={`Classify this learning: ${name}`}
-                                name={`entry-type-${entry.id}`}
-                                options={ENTRY_TYPES}
-                                value={type}
-                                onChange={(value) => { setChosenType((prev) => ({ ...prev, [entry.id]: value })); }}
-                                disabled={busy}
-                              />
-                              <div className="flex flex-wrap gap-1.5">
-                                <button className="ds-button" data-intent="primary" type="button"
-                                  disabled={busy || !type}
-                                  onClick={() => { if (type) approve(entry.id, type); }}>
-                                  Confirm approval
-                                </button>
-                                <button className="ds-button" data-intent="ghost" type="button"
-                                  onClick={() => { setChoosingId(null); }}>
-                                  Cancel
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                          {entry.status !== "pending" &&
-                            (confirmingDeleteId === entry.id ? (
-                              <div role="alert" className="flex flex-wrap items-center gap-1.5">
-                                <span>Delete this learning permanently?</span>
-                                <button className="ds-button" data-intent="danger" type="button" disabled={busy}
-                                  onClick={() => void runAction(entry.id, () => api.deleteMemoryEntry(entry.id), "Learning deleted.")}>
-                                  Confirm delete
-                                </button>
-                                <button className="ds-button" data-intent="secondary" type="button"
-                                  id={`delete-cancel-${entry.id}`} disabled={busy}
-                                  onClick={() => { focusBackId.current = entry.id; setConfirmingDeleteId(null); }}>
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
-                              <button className="ds-button" data-intent="ghost" type="button"
-                                id={`delete-${entry.id}`}
-                                aria-label={`Delete learning: ${name}`}
-                                disabled={busy}
-                                onClick={() => { setConfirmingDeleteId(entry.id); }}>
-                                Delete
-                              </button>
-                            ))}
-                        </td>
-                      )}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </>
-        ))}
+      {detail && (
+        <DetailDialog
+          key={detail.id}
+          entry={detail}
+          repo={repoName(detail.repo_id)}
+          isAdmin={isAdmin}
+          busy={busy}
+          onClose={() => { setDetailId(null); }}
+          onApprove={(type) => { void runAction(() => api.approveMemoryEntry(detail.id, type), "Learning approved."); }}
+          onReject={() => { setDetailId(null); setConfirm({ kind: "reject", ids: [detail.id] }); }}
+        />
+      )}
+      {confirm && copy && (
+        <ConfirmDialog
+          title={copy.title}
+          body={copy.body}
+          confirmLabel={copy.label}
+          danger={copy.danger}
+          busy={busy}
+          onConfirm={() => { onConfirm(confirm); }}
+          onCancel={() => { setConfirm(null); }}
+        />
+      )}
     </div>
   );
 }

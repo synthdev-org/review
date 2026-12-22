@@ -617,6 +617,8 @@ def _flush_and_shutdown(provider: object, timeout_millis: float) -> None:
     # a `shutdown` failure on top of it must not silently replace
     # that first exception by raising past the check below.
     if force_flush_exc is not None:
+        if shutdown_exc is None:
+            raise force_flush_exc
         raise force_flush_exc from shutdown_exc
     if shutdown_exc is not None:
         raise shutdown_exc

@@ -19,6 +19,8 @@ from memory.architecture_rule import (
         ("  ./adapter//storage/ ", "adapter/storage"),
         ("@aws-sdk", "@aws-sdk"),
         ("httpx", "httpx"),
+        ("a /", "a"),  # found by laws/: the slash hid trailing whitespace from the first trim
+        (" ./ ./a", "a"),
     ],
 )
 def test_normalize_pattern(raw: str, expected: str) -> None:

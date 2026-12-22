@@ -14,8 +14,9 @@ vi.mock("../api/endpoints", () => ({
   setConfig: (...args: unknown[]) => setConfig(...args),
   testClassifierConnection: (...args: unknown[]) => testClassifierConnection(...args),
 }));
+let isAdmin = true;
 vi.mock("../auth/AuthContext", () => ({
-  useAuth: () => ({ isAdmin: true, handleSessionExpired: vi.fn() }),
+  useAuth: () => ({ isAdmin, handleSessionExpired: vi.fn() }),
 }));
 
 const support = {
@@ -55,6 +56,7 @@ describe("ClassifierPanel", () => {
   beforeEach(() => {
     setConfig.mockReset().mockResolvedValue({});
     testClassifierConnection.mockReset();
+    isAdmin = true;
   });
   afterEach(cleanup);
 
@@ -70,10 +72,10 @@ describe("ClassifierPanel", () => {
   it("shows what it is, that it is optional, and the current state", () => {
     const { unmount } = render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
     expect(screen.getByText("Optional")).toBeInTheDocument();
-    expect(screen.getByText(/Using: Not set up yet/)).toBeInTheDocument();
+    expect(screen.getByText("Not set up")).toBeInTheDocument();
     unmount();
     render(<ClassifierPanel node={node({ classifier_provider: { ...saved, enabled: true } })} support={support} onSaved={vi.fn()} />);
-    expect(screen.getByText(/Using: On, in shadow mode/)).toBeInTheDocument();
+    expect(screen.getByText("On, shadow mode")).toBeInTheDocument();
   });
 
   it("offers Mode as visible radios with a description, shadow by default", () => {
@@ -131,6 +133,7 @@ describe("ClassifierPanel", () => {
     fillForm();
     fireEvent.click(screen.getByRole("checkbox", { name: /accept this disclosure/i }));
     fireEvent.click(screen.getByRole("button", { name: "Save classifier" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save anyway" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("disclosure_not_acknowledged");
     expect(setConfig).toHaveBeenCalledWith(
@@ -160,7 +163,7 @@ describe("ClassifierPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("unauthorized");
+    expect(alert).toHaveTextContent("Credential rejected");
     expect(alert).toHaveTextContent("Tested the values on screen. Not saved yet.");
     expect(testClassifierConnection).toHaveBeenCalledWith({
       org_id: "o1",
@@ -177,7 +180,7 @@ describe("ClassifierPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
 
     const status = await screen.findByRole("status");
-    expect(status).toHaveTextContent("ok");
+    expect(status).toHaveTextContent("Endpoint reachable");
     expect(status).toHaveTextContent("42 ms");
     expect(status).not.toHaveTextContent("Not saved yet");
   });
@@ -187,6 +190,70 @@ describe("ClassifierPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     expect(testClassifierConnection).not.toHaveBeenCalled();
     expect(screen.getByLabelText(/Endpoint URL/)).toHaveFocus();
+  });
+
+  it("warns when the values change after a test, and when never tested", async () => {
+    testClassifierConnection.mockResolvedValue({ status: "ok", message: "Reachable." });
+    render(<ClassifierPanel node={node({ classifier_provider: saved })} support={support} onSaved={vi.fn()} />);
+    expect(screen.getByText(/Not tested yet/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await screen.findByRole("status");
+    expect(screen.queryByText(/changed since this test/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^Model/), { target: { value: "other" } });
+    expect(screen.getByText(/changed since this test/)).toBeInTheDocument();
+  });
+
+  it("shows saved feedback and keeps unsaved edits when the parent reloads", async () => {
+    const { rerender } = render(<ClassifierPanel node={node({ classifier_provider: saved })} support={support} onSaved={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(/^Model/), { target: { value: "edited" } });
+    rerender(<ClassifierPanel node={node({ classifier_provider: { ...saved, endpoint_url: "https://other.example" } })} support={support} onSaved={vi.fn()} />);
+    expect(screen.getByLabelText(/^Model/)).toHaveValue("edited");
+
+    fireEvent.change(screen.getByLabelText(/Endpoint URL/), { target: { value: "https://api.typesafe.ai" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: /accept this disclosure/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Turn the classifier on" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save classifier" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save anyway" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Classifier settings saved.");
+  });
+
+  it("asks before turning on an untested connection, and Cancel saves nothing", async () => {
+    render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    fillForm();
+    fireEvent.click(screen.getByRole("checkbox", { name: /accept this disclosure/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save classifier" }));
+    expect(await screen.findByText(/has not been tested/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(setConfig).not.toHaveBeenCalled();
+  });
+
+  it("saves without asking after a passing test of the values on screen", async () => {
+    testClassifierConnection.mockResolvedValue({ status: "ok", message: "Reachable.", latency_ms: 5 });
+    render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    fillForm();
+    fireEvent.click(screen.getByRole("checkbox", { name: /accept this disclosure/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await screen.findByText("Endpoint reachable");
+    fireEvent.click(screen.getByRole("button", { name: "Save classifier" }));
+    await waitFor(() => { expect(setConfig).toHaveBeenCalled(); });
+    expect(screen.queryByRole("button", { name: "Save anyway" })).not.toBeInTheDocument();
+  });
+
+  it("keeps the turn-on checkbox with the mode and the disclosure", () => {
+    render(<ClassifierPanel node={node()} support={support} onSaved={vi.fn()} />);
+    const group = screen.getByRole("heading", { name: "Turn it on" }).parentElement as HTMLElement;
+    expect(group).toContainElement(screen.getByRole("checkbox", { name: "Turn the classifier on" }));
+    expect(group).toContainElement(screen.getByRole("checkbox", { name: /accept this disclosure/i }));
+    expect(group).toContainElement(screen.getByRole("group", { name: "Mode" }));
+  });
+
+  it("shows a Viewer the values read-only, with no Save, Test or turn-on controls", () => {
+    isAdmin = false;
+    render(<ClassifierPanel node={node({ classifier_provider: saved })} support={support} onSaved={vi.fn()} />);
+    expect(screen.getByLabelText(/Endpoint URL/)).toHaveAttribute("readonly");
+    expect(screen.queryByRole("button", { name: "Save classifier" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Test connection" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Turn the classifier on" })).not.toBeInTheDocument();
   });
 
   it("has no accessibility violations", async () => {

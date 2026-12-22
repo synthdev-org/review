@@ -5,7 +5,13 @@ import { useEffect, useRef, useState } from "react";
 import * as api from "../api/endpoints";
 import { ApiError, isSessionExpiredError } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
+import { CheckboxField } from "../components/CheckboxField";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { FormField, RequiredLegend } from "../components/FormField";
+import { InlineAlert } from "../components/InlineAlert";
 import { ErrorState } from "../components/StateViews";
+import { StatusBadge } from "../components/StatusBadge";
+import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 import type { AsyncState } from "../hooks/useAsyncData";
 import {
   PRODUCT_KNOWLEDGE_PROVIDER_KEY,
@@ -27,6 +33,12 @@ import {
   NO_CONTRACT_NEXT_COPY,
   NO_CONTRACT_NEXT_NO_LIST_COPY,
   NO_CREDENTIALS_COPY,
+  NOT_TESTED_COPY,
+  PRODUCT_KNOWLEDGE_MAPPING_HELP,
+  REMOVE_OVERRIDE_COPY,
+  REMOVE_PIN_COPY,
+  STALE_TEST_COPY,
+  WRITE_RISK_BLOCK_COPY,
   PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE,
   PURPOSE_COPY,
   TESTED_UNSAVED_COPY,
@@ -35,6 +47,7 @@ import {
   WRITE_RISK_COPY,
   WRITE_RISK_REFUSED_COPY,
 } from "./productKnowledgeCopy";
+import { ProductKnowledgeOverview } from "./ProductKnowledgeOverview";
 import { type ToolChoice, ToolDiscoverySection } from "./ToolDiscoverySection";
 
 // US-PK8/PK10/PK15: the optional external product-knowledge provider
@@ -128,9 +141,19 @@ function toolMappingOf(form: FormState): Record<string, unknown> | undefined {
   };
 }
 
+const URL_HELP = "Enter a full web address, such as https://knowledge.example.com/mcp.";
+
+function isWebUrl(value: string): boolean {
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
+
 function validityMessage(label: string, el: HTMLInputElement): string {
   if (el.validity.valueMissing) return `${label} is required.`;
-  if (el.validity.typeMismatch) return "Enter a full web address, such as https://knowledge.example.com/mcp.";
+  if (el.validity.typeMismatch) return URL_HELP;
   return el.validationMessage || `Check ${label.toLowerCase()}.`;
 }
 
@@ -149,9 +172,6 @@ function toValue(form: FormState): Record<string, unknown> {
     ...(toolMapping ? { tool_mapping: toolMapping } : {}),
   };
 }
-
-const PRODUCT_KNOWLEDGE_MAPPING_HELP =
-  "Only needed if your server is a general tool server, not one built for review. Review calls the one search tool you name, sending the search text and, if you want, how many results to return. It reads the answer and does not fetch anything else. Leave the search tool empty if your server is built for review.";
 
 const UNAUTHENTICATED_HOST_COPY =
   "This host isn't allowed without a credential. Choose a credential bound to this host, or ask your operator to add the host to the endpoint allow-list.";
@@ -239,11 +259,31 @@ type TestState =
 
 const OK_STATUSES = new Set(["ok", "deprecated_version"]);
 
+
+type StepId = "connect" | "tool" | "scope" | "review";
+const STEPS: readonly { id: StepId; label: string }[] = [
+  { id: "connect", label: "Connect and test" },
+  { id: "tool", label: "Search tool" },
+  { id: "scope", label: "Scope and rules" },
+  { id: "review", label: "Review and save" },
+];
+const STEP_OF: Record<FieldName, StepId> = {
+  display_name: "connect",
+  endpoint_url: "connect",
+  credential_ref: "connect",
+  tool_mapping: "tool",
+  enabled: "scope",
+  allow_public_repos: "scope",
+  issue_key_prefixes: "scope",
+};
+
 export interface ProductKnowledgeSupport {
   credentials: AsyncState<ProductKnowledgeCredential[]>;
   onRetryCredentials: () => void;
   scopeNames: Record<string, string>;
 }
+
+type Confirm = "remove" | "pin" | "discard" | null;
 
 export function ProductKnowledgePanel({
   node,
@@ -258,16 +298,23 @@ export function ProductKnowledgePanel({
   headingLevel?: 2 | 3 | 4;
 }): JSX.Element {
   const Heading = `h${headingLevel}` as const;
+  const StepHeading = `h${headingLevel + 1}` as "h3" | "h4" | "h5";
+  const toolsLevel = Math.min(headingLevel + 2, 5) as 4 | 5;
   const { isAdmin, handleSessionExpired } = useAuth();
   const saved = lookup(node.settings, PRODUCT_KNOWLEDGE_PROVIDER_KEY);
   const savedKey = JSON.stringify(saved ?? null);
   const [form, setForm] = useState<FormState>(() => fromSaved(saved));
+  const [editing, setEditing] = useState(false);
+  const [step, setStep] = useState<StepId>("connect");
+  const [confirm, setConfirm] = useState<Confirm>(null);
   const [saving, setSaving] = useState(false);
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>(new Map());
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [testState, setTestState] = useState<TestState>({ kind: "idle" });
-  const [advancedOpen, setAdvancedOpen] = useState(() => toolMappingOf(fromSaved(saved)) !== undefined);
-  // Kept apart from testState: choosing a tool dirties the form, which clears the test result.
+  // The connection settings the last test used; a result for other settings is shown as stale.
+  const [testedSig, setTestedSig] = useState("");
+  // Kept apart from testState: choosing a tool dirties the form.
   const [discovery, setDiscovery] = useState<ToolDiscovery | null>(null);
   const [chosenNote, setChosenNote] = useState("");
   const [testedUnsaved, setTestedUnsaved] = useState(false);
@@ -278,8 +325,10 @@ export function ProductKnowledgePanel({
   const abortRef = useRef<AbortController | null>(null);
   const fieldRefs = useRef(new Map<FieldName, HTMLElement | null>());
   const id = `pk-${node.scope}`;
+  const canEdit = isAdmin && editing;
 
   const dirty = JSON.stringify(toValue(form)) !== JSON.stringify(toValue(fromSaved(saved)));
+  useUnsavedChangesGuard(canEdit && dirty);
 
   // Re-sync the form when the saved value changes underneath it (after save + reload).
   useEffect(() => {
@@ -289,24 +338,26 @@ export function ProductKnowledgePanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedKey]);
 
-  // The test result is only ever about the values currently saved: dirtying
-  // the form or changing scope aborts any in-flight probe and clears it.
-  // The pin is pre-filled by a test itself, so it must not count as an edit that clears the result.
-  const editSig = JSON.stringify(toValue({ ...form, pinned_definition_sha256: "" }));
+  // A test belongs to one scope; a different scope drops it. Edits do not: the result is marked stale instead.
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
     setTestState({ kind: "idle" });
-  }, [editSig, node.scope, savedKey]);
-  useEffect(() => {
     setDiscovery(null);
     setChosenNote("");
+    setEditing(false);
+    setStep("connect");
+    setSavedNote(null);
   }, [node.scope]);
   useEffect(() => () => abortRef.current?.abort(), []);
 
   useEffect(() => {
     if (focusRequest) fieldRefs.current.get(focusRequest.field)?.focus();
   }, [focusRequest]);
+
+  const connectionSig = (f: FormState): string =>
+    JSON.stringify([f.endpoint_url.trim(), f.credential_ref, toolMappingOf({ ...f, pinned_definition_sha256: "" }) ?? null]);
+  const testFresh = testedSig === connectionSig(form);
 
   function update<K extends keyof FormState>(field: K, value: FormState[K]): void {
     setForm((current) => ({ ...current, [field]: value }));
@@ -320,15 +371,13 @@ export function ProductKnowledgePanel({
 
   // Fills unsaved form fields only; Save stays the sole writer.
   function applyChoice(choice: ToolChoice): void {
-    setForm((current) => ({ ...current, ...choice }));
-    setAdvancedOpen(true);
+    setForm((current) => ({
+      ...current,
+      ...choice,
+      // A different tool is a new decision: its acknowledgement and pin do not carry over.
+      ...(current.search_tool === choice.search_tool ? {} : { acknowledge_write_risk: false, pinned_definition_sha256: "" }),
+    }));
     setWriteFlagged(false);
-    // A different tool is a new decision: its acknowledgement and pin do not carry over.
-    setForm((current) =>
-      current.search_tool === choice.search_tool
-        ? current
-        : { ...current, acknowledge_write_risk: false, pinned_definition_sha256: "" }
-    );
     setChosenNote(`Search tool set to ${choice.search_tool}. Not saved.`);
     setFocusRequest({ field: "tool_mapping" });
   }
@@ -347,10 +396,12 @@ export function ProductKnowledgePanel({
   function showFieldErrors(mapped: FieldErrors | null): void {
     if (!mapped) return;
     setFieldErrors(mapped);
-    if (mapped.has("tool_mapping")) setAdvancedOpen(true);
     if (mapped.get("tool_mapping") === WRITE_RISK_REFUSED_COPY) setWriteFlagged(true);
     const first = FIELD_ORDER.find((f) => mapped.has(f));
-    if (first) setFocusRequest({ field: first });
+    if (first) {
+      setStep(STEP_OF[first]);
+      setFocusRequest({ field: first });
+    }
   }
 
   // Native constraint failures become field errors tied to their input, with focus on the first.
@@ -373,10 +424,24 @@ export function ProductKnowledgePanel({
     };
   }
 
+  const mappingAcceptRequired = (writeFlagged || discovery?.tools.find((t) => t.name === form.search_tool.trim())?.write_risk === true) && !form.acknowledge_write_risk;
+
   async function handleSave(): Promise<void> {
     firstInvalid.current = false;
     if (form.display_name.trim() === "") {
       showFieldErrors(new Map([["display_name", "Display name is required."]]));
+      return;
+    }
+    if (form.endpoint_url.trim() === "") {
+      showFieldErrors(new Map([["endpoint_url", "Endpoint URL is required."]]));
+      return;
+    }
+    if (!isWebUrl(form.endpoint_url.trim())) {
+      showFieldErrors(new Map([["endpoint_url", URL_HELP]]));
+      return;
+    }
+    if (form.search_tool.trim() !== "" && mappingAcceptRequired) {
+      showFieldErrors(new Map([["tool_mapping", WRITE_RISK_BLOCK_COPY]]));
       return;
     }
     setSaving(true);
@@ -384,6 +449,9 @@ export function ProductKnowledgePanel({
     setFieldErrors(new Map());
     try {
       await api.setConfig(node.scope, PRODUCT_KNOWLEDGE_PROVIDER_KEY, toValue(form));
+      setSavedNote("Product knowledge provider saved.");
+      setEditing(false);
+      setStep("connect");
       onSaved(node.scope, PRODUCT_KNOWLEDGE_PROVIDER_KEY);
     } catch (error) {
       if (isSessionExpiredError(error)) {
@@ -396,11 +464,28 @@ export function ProductKnowledgePanel({
     }
   }
 
+  async function handleRemove(): Promise<void> {
+    setConfirm(null);
+    setGeneralError(null);
+    try {
+      await api.deleteConfig(node.scope, PRODUCT_KNOWLEDGE_PROVIDER_KEY);
+      setSavedNote("Override removed.");
+      onSaved(node.scope, PRODUCT_KNOWLEDGE_PROVIDER_KEY);
+    } catch (error) {
+      if (isSessionExpiredError(error)) {
+        handleSessionExpired();
+        return;
+      }
+      setGeneralError(error instanceof ApiError ? error.detail : "remove failed");
+    }
+  }
+
   async function handleTest(): Promise<void> {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     setTestState({ kind: "pending" });
+    setTestedSig(connectionSig(form));
     setTestedUnsaved(dirty);
     setGeneralError(null);
     try {
@@ -442,6 +527,22 @@ export function ProductKnowledgePanel({
     }
   }
 
+  function startEditing(): void {
+    setSavedNote(null);
+    setGeneralError(null);
+    setStep("connect");
+    setEditing(true);
+  }
+
+  function leaveEditing(): void {
+    setForm(fromSaved(saved));
+    setFieldErrors(new Map());
+    setGeneralError(null);
+    setWriteFlagged(false);
+    setConfirm(null);
+    setEditing(false);
+  }
+
   // --- effective preview (server-computed; never re-derived here) ---
   const effective = node.effective && lookup(node.effective, PRODUCT_KNOWLEDGE_PROVIDER_KEY);
   let preview: string;
@@ -478,160 +579,174 @@ export function ProductKnowledgePanel({
         form.top_k_arg
       )
     : [];
-
-  const readOnly = !isAdmin;
-  const disabled = readOnly || saving;
-  const errorId = (f: FieldName): string => `${id}-${f}-error`;
-  const invalid = (f: FieldName): { "aria-invalid": boolean; "aria-describedby"?: string } => ({
-    "aria-invalid": fieldErrors.has(f),
-    ...(fieldErrors.has(f) ? { "aria-describedby": errorId(f) } : {}),
-  });
-  // Help text always; the error (and, for the tool field, the write-risk copy) only while shown.
+  const hasTool = form.search_tool.trim() !== "";
   const showAck = writeFlagged || chosenTool?.write_risk || form.acknowledge_write_risk;
-  const mappingDescribedBy = (extra: (string | false | undefined)[] = []): string =>
-    [`${id}-mapping-hint`, ...extra, fieldErrors.has("tool_mapping") && errorId("tool_mapping")]
-      .filter(Boolean)
-      .join(" ");
-  const fieldError = (f: FieldName): JSX.Element | null =>
-    fieldErrors.has(f) ? (
-      <p id={errorId(f)} className="font-semibold text-danger">
-        {fieldErrors.get(f)}
-      </p>
-    ) : null;
 
-  const testDisabled = readOnly || form.endpoint_url.trim() === "" || testState.kind === "pending";
-  const testReason = readOnly
-    ? "Viewers can't test the connection."
-    : form.endpoint_url.trim() === ""
-      ? "Enter an endpoint URL to test it."
-      : null;
-  const testFailed =
-    testState.kind === "result" && !OK_STATUSES.has(testState.result.status);
+  const disabled = saving;
+  const err = (f: FieldName): string | null => fieldErrors.get(f) ?? null;
+  const ref = (f: FieldName) => (el: HTMLElement | null): void => {
+    fieldRefs.current.set(f, el);
+  };
 
-  const lock = disabled; // selects and checkboxes cannot be read-only, so they stay disabled
+  const testDisabled = form.endpoint_url.trim() === "" || testState.kind === "pending";
+  const testFailed = testState.kind === "result" && !OK_STATUSES.has(testState.result.status);
+  const testOk = testState.kind === "result" && !testFailed && testFresh;
   const idAttrs = { autoCapitalize: "none", autoCorrect: "off", spellCheck: false, autoComplete: "off" } as const;
-  const roProps = { readOnly, disabled: saving };
-  const groupGap = "flex flex-col gap-4 min-w-0 border-0 p-0 m-0";
-  const fieldGap = "flex flex-col gap-1";
-  const legendClass = "mb-2 p-0 text-lg font-semibold";
-  const req = "after:ml-1 after:content-['*']";
 
-  const testResult = (
-    // Mounted before any result arrives so a screen reader announces it.
-    <div role="status" aria-live="polite" className="pk-test-result flex flex-col gap-1 empty:hidden">
-      {testState.kind === "pending" && <span>Testing connection&hellip;</span>}
-      {testState.kind === "disabled" && (
-        <span>
-          <span className="ds-badge" data-intent="warning">&#9888; disabled</span> {testState.message}
-        </span>
+  const testBlock = (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          className="ds-button"
+          data-intent="secondary"
+          type="button"
+          onClick={() => {
+            void handleTest();
+          }}
+          disabled={testDisabled}
+          aria-describedby={form.endpoint_url.trim() === "" ? `${id}-test-reason` : undefined}
+        >
+          {testState.kind === "pending" ? "Testing…" : "Test connection"}
+        </button>
+        <span className="text-muted">A test can take up to 10 s.</span>
+      </div>
+      {form.endpoint_url.trim() === "" && (
+        <p id={`${id}-test-reason`} className="text-muted my-0">Enter an endpoint URL to test it.</p>
       )}
-      {testState.kind === "result" && !testFailed && (
-        <span>
-          <span className="ds-badge" data-intent="success">&#10003; {testState.result.status.replace(/_/g, " ")}</span> {testState.result.message}
-          {/* Mapped mode negotiates no review contract, so never name a version there. */}
-          {testState.result.negotiated_version && form.search_tool.trim() === "" ? ` (contract v${testState.result.negotiated_version}` : ""}
-          {testState.result.negotiated_version && form.search_tool.trim() === ""
-            ? testState.result.latency_ms != null ? `, ${testState.result.latency_ms} ms)` : ")"
-            : testState.result.latency_ms != null ? ` (${testState.result.latency_ms} ms)` : ""}
-        </span>
+      {/* Mounted before any result arrives so a screen reader announces it. */}
+      <div role="status" aria-live="polite" className="pk-test-result flex flex-col gap-1 empty:hidden">
+        {testState.kind === "pending" && <span>Testing connection&hellip;</span>}
+        {testState.kind === "disabled" && (
+          <span>
+            <StatusBadge intent="warning">disabled</StatusBadge> {testState.message}
+          </span>
+        )}
+        {testState.kind === "result" && !testFailed && (
+          <span>
+            <StatusBadge intent="success">{testState.result.status.replace(/_/g, " ")}</StatusBadge> {testState.result.message}
+            {/* Mapped mode negotiates no review contract, so never name a version there. */}
+            {testState.result.negotiated_version && !hasTool ? ` (contract v${testState.result.negotiated_version}` : ""}
+            {testState.result.negotiated_version && !hasTool
+              ? testState.result.latency_ms != null ? `, ${testState.result.latency_ms} ms)` : ")"
+              : testState.result.latency_ms != null ? ` (${testState.result.latency_ms} ms)` : ""}
+          </span>
+        )}
+        {(testState.kind === "result" || testState.kind === "disabled") && !testFresh && (
+          <span className="text-muted">{STALE_TEST_COPY}</span>
+        )}
+        {(testState.kind === "result" || testState.kind === "disabled") && testFresh && testedUnsaved && dirty && (
+          <span className="text-muted">{TESTED_UNSAVED_COPY}</span>
+        )}
+      </div>
+      {testFailed && (
+        <InlineAlert kind={testState.result.status === "no_contract" ? "info" : "error"}>
+          <StatusBadge intent="warning">{testState.result.status.replace(/_/g, " ")}</StatusBadge> {testState.result.message}
+          {testState.result.status === "no_contract" && (
+            <>
+              {" "}
+              {discovery ? NO_CONTRACT_NEXT_COPY : NO_CONTRACT_NEXT_NO_LIST_COPY}{" "}
+              {step === "connect" && (
+                <button
+                  type="button"
+                  className="ds-button"
+                  data-intent="secondary"
+                  onClick={() => {
+                    setStep("tool");
+                  }}
+                >
+                  Go to Search tool
+                </button>
+              )}
+            </>
+          )}
+        </InlineAlert>
       )}
-      {(testState.kind === "result" || testState.kind === "disabled") && testedUnsaved && (
-        <span className="text-muted">{TESTED_UNSAVED_COPY}</span>
+      {testState.kind === "rate_limited" && (
+        <InlineAlert kind="error">Too many connection tests. Wait a minute and try again.</InlineAlert>
       )}
+      {testState.kind === "error" && <InlineAlert kind="error">{testState.message}</InlineAlert>}
+      {chosenNote !== "" && <InlineAlert kind="info">{chosenNote}</InlineAlert>}
     </div>
   );
 
-  return (
-    <div className="mb-4 flex flex-col gap-4 ds-card p-4" aria-labelledby={`${id}-heading`} role="group">
-      <div className="flex flex-col gap-1">
-        <Heading id={`${id}-heading`}>Product knowledge</Heading>
-        <p className="text-muted">{PURPOSE_COPY}</p>
-        <p data-testid="pk-effective-preview" className="text-muted">
-          {preview}
-        </p>
-        {readOnly && <p className="text-muted">Viewers can see configuration but not change it.</p>}
-      </div>
+  // --- overview (read view) ---
+  const savedForm = fromSaved(saved);
+  const credName = (ref: string): string => (ref === "" ? "None (no sign-in)" : ref);
+  const details = saved
+    ? [
+        { label: "Display name", value: savedForm.display_name },
+        { label: "Endpoint URL", value: savedForm.endpoint_url },
+        { label: "Credential", value: credName(savedForm.credential_ref) },
+        { label: "Search tool", value: savedForm.search_tool || "Review contract (no mapping)" },
+        { label: "Public repositories", value: savedForm.allow_public_repos ? "Also consulted" : "Not consulted" },
+        { label: "Issue key prefixes", value: savedForm.issue_key_prefixes || "None" },
+        { label: "Used in reviews", value: savedForm.enabled ? "Yes" : "No" },
+      ]
+    : null;
 
-      <form
-        className="flex flex-col gap-6"
-        aria-labelledby={`${id}-heading`}
-        onSubmit={(event) => {
-          event.preventDefault();
-          void handleSave();
-        }}
+  const stepIndex = STEPS.findIndex((s) => s.id === step);
+  const last = stepIndex === STEPS.length - 1;
+
+  const connectStep = (
+    <>
+      <FormField label="Display name" required error={err("display_name")}>
+        {(p) => (
+          <input
+            className="ds-input"
+            ref={ref("display_name")}
+            type="text"
+            autoComplete="off"
+            placeholder="Acme Confluence"
+            value={form.display_name}
+            maxLength={40}
+            onChange={(event) => {
+              update("display_name", event.target.value);
+            }}
+            onBlur={blurHandler("display_name", "Display name")}
+            onInvalid={invalidHandler("display_name", "Display name")}
+            disabled={disabled}
+            {...p}
+          />
+        )}
+      </FormField>
+      <FormField label="Endpoint URL" required hint={PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE} error={err("endpoint_url")}>
+        {(p) => (
+          <input
+            className="ds-input"
+            ref={ref("endpoint_url")}
+            type="url"
+            inputMode="url"
+            {...idAttrs}
+            placeholder="https://knowledge.example.com/mcp"
+            value={form.endpoint_url}
+            maxLength={512}
+            onChange={(event) => {
+              update("endpoint_url", event.target.value);
+            }}
+            onBlur={blurHandler("endpoint_url", "Endpoint URL")}
+            onInvalid={invalidHandler("endpoint_url", "Endpoint URL")}
+            disabled={disabled}
+            {...p}
+          />
+        )}
+      </FormField>
+      <FormField
+        label="Credential"
+        error={err("credential_ref")}
+        hint={creds.status === "success" && loadedCreds.length === 0 ? NO_CREDENTIALS_COPY : undefined}
       >
-        <fieldset className={groupGap}>
-          <legend className={legendClass}>Connection</legend>
-          <div className={fieldGap}>
-            <label htmlFor={`${id}-display_name`} className={req}>Display name</label>
-            <input className="ds-input"
-              id={`${id}-display_name`}
-              ref={(el) => {
-                fieldRefs.current.set("display_name", el);
-              }}
-              type="text"
-              autoComplete="off"
-              placeholder="Acme Confluence"
-              value={form.display_name}
-              maxLength={40}
-              required
-              onChange={(event) => {
-                update("display_name", event.target.value);
-              }}
-              onBlur={blurHandler("display_name", "Display name")}
-              onInvalid={invalidHandler("display_name", "Display name")}
-              {...roProps}
-              {...invalid("display_name")}
-            />
-            {fieldError("display_name")}
-          </div>
-
-          <div className={fieldGap}>
-            <label htmlFor={`${id}-endpoint_url`} className={req}>Endpoint URL</label>
-            <p id={`${id}-disclosure`} className="text-muted">
-              {PRODUCT_KNOWLEDGE_EGRESS_DISCLOSURE}
-            </p>
-            <input className="ds-input"
-              id={`${id}-endpoint_url`}
-              ref={(el) => {
-                fieldRefs.current.set("endpoint_url", el);
-              }}
-              type="url"
-              inputMode="url"
-              {...idAttrs}
-              placeholder="https://knowledge.example.com/mcp"
-              value={form.endpoint_url}
-              maxLength={512}
-              required
-              onChange={(event) => {
-                update("endpoint_url", event.target.value);
-              }}
-              onBlur={blurHandler("endpoint_url", "Endpoint URL")}
-              onInvalid={invalidHandler("endpoint_url", "Endpoint URL")}
-              {...roProps}
-              aria-invalid={fieldErrors.has("endpoint_url")}
-              aria-describedby={
-                fieldErrors.has("endpoint_url")
-                  ? `${id}-disclosure ${errorId("endpoint_url")}`
-                  : `${id}-disclosure`
-              }
-            />
-            {fieldError("endpoint_url")}
-          </div>
-
-          <div className={fieldGap}>
-            <label htmlFor={`${id}-credential_ref`}>Credential</label>
-            <select className="ds-select"
-              id={`${id}-credential_ref`}
-              ref={(el) => {
-                fieldRefs.current.set("credential_ref", el);
-              }}
+        {(p) => (
+          <>
+            <select
+              className="ds-select"
+              ref={ref("credential_ref")}
               value={form.credential_ref}
               onChange={(event) => {
                 update("credential_ref", event.target.value);
               }}
-              disabled={lock}
-              {...invalid("credential_ref")}
+              // Until the list is known the select would offer only "None", which could be saved by mistake.
+              disabled={disabled || creds.status !== "success"}
+              {...p}
             >
               <option value="">None (unauthenticated)</option>
               {loadedCreds.map((credential) => (
@@ -651,12 +766,9 @@ export function ProductKnowledgePanel({
               )}
             </select>
             {creds.status === "loading" && (
-              <p className="text-muted" role="status">
+              <p className="text-muted my-0" role="status">
                 Loading credentials&hellip;
               </p>
-            )}
-            {creds.status === "success" && loadedCreds.length === 0 && (
-              <p className="text-muted">{NO_CREDENTIALS_COPY}</p>
             )}
             {creds.status === "error" && (
               <ErrorState
@@ -665,200 +777,87 @@ export function ProductKnowledgePanel({
                 onRetry={support.onRetryCredentials}
               />
             )}
-            {fieldError("credential_ref")}
-          </div>
+          </>
+        )}
+      </FormField>
+      {testBlock}
+    </>
+  );
 
-          <div className="flex flex-col gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <button className="ds-button" data-intent="secondary"
-                type="button"
-                onClick={() => {
-                  void handleTest();
-                }}
-                disabled={testDisabled}
-                aria-disabled={testDisabled}
-                aria-describedby={testReason ? `${id}-test-reason` : undefined}
-              >
-                {testState.kind === "pending" ? "Testing…" : "Test connection"}
-              </button>
-              <span className="text-muted">A test can take up to 10 s.</span>
-            </div>
-            {testReason && (
-              <p id={`${id}-test-reason`} className="text-muted">
-                {testReason}
-              </p>
-            )}
-            {testResult}
-            {testFailed && (
-              // "No contract" is the normal result for a plain tool server: not an alarm.
-              <div className="flex flex-col gap-1">
-                <p
-                  role={testState.result.status === "no_contract" ? "status" : "alert"}
-                  className={testState.result.status === "no_contract" ? "" : "font-semibold text-danger"}
-                >
-                  <span className="ds-badge" data-intent="warning">&#10007; {testState.result.status.replace(/_/g, " ")}</span>{" "}
-                  {testState.result.message}
-                </p>
-                {testState.result.status === "no_contract" && (
-                  <p>{discovery ? NO_CONTRACT_NEXT_COPY : NO_CONTRACT_NEXT_NO_LIST_COPY}</p>
-                )}
-                {testedUnsaved && <p className="text-muted">{TESTED_UNSAVED_COPY}</p>}
-              </div>
-            )}
-            {discovery && testState.kind !== "pending" && (
-              <ToolDiscoverySection
-                discovery={discovery}
-                selected={form.search_tool}
-                disabled={disabled}
-                onChoose={applyChoice}
-                idPrefix={id}
-                headingLevel={Math.min(headingLevel + 1, 5) as 3 | 4 | 5}
-              />
-            )}
-            {testState.kind === "rate_limited" && (
-              <p role="alert" className="font-semibold text-danger">
-                <span className="ds-badge" data-intent="warning">&#10007; rate limited</span> Too many connection tests.
-                Wait a minute and try again.
-              </p>
-            )}
-            {testState.kind === "error" && (
-              <p role="alert" className="font-semibold text-danger">
-                {testState.message}
-              </p>
-            )}
-          </div>
-        </fieldset>
-
-        <fieldset className={groupGap}>
-          <legend className={legendClass}>When to use it</legend>
-          <div className={fieldGap}>
-            <label className="flex min-h-11 items-center gap-2">
-              <input
-                type="checkbox"
-                ref={(el) => {
-                  fieldRefs.current.set("allow_public_repos", el);
-                }}
-                checked={form.allow_public_repos}
-                onChange={(event) => {
-                  update("allow_public_repos", event.target.checked);
-                }}
-                disabled={lock}
-                aria-describedby={`${id}-public-hint`}
-                {...invalid("allow_public_repos")}
-              />
-              Also consult for public repositories and fork pull requests
-            </label>
-            <p id={`${id}-public-hint`} className="text-muted">
-              Off by default: provider content could be paraphrased into a comment anyone can read.
-            </p>
-            {fieldError("allow_public_repos")}
-          </div>
-
-          <div className={fieldGap}>
-            <label htmlFor={`${id}-issue_key_prefixes`}>Issue key prefixes (optional, comma-separated)</label>
-            <input className="ds-input"
-              id={`${id}-issue_key_prefixes`}
-              ref={(el) => {
-                fieldRefs.current.set("issue_key_prefixes", el);
-              }}
+  const toolStep = (
+    <>
+      {testBlock}
+      {discovery && testState.kind !== "pending" ? (
+        <ToolDiscoverySection
+          discovery={discovery}
+          selected={form.search_tool}
+          disabled={disabled}
+          onChoose={applyChoice}
+          idPrefix={id}
+          headingLevel={toolsLevel}
+        />
+      ) : (
+        <p className="text-muted my-0">
+          Run Test connection on the Connect and test step to list this server&rsquo;s tools, or type the tool name below.
+        </p>
+      )}
+      <FormField label="Search tool name" hint={PRODUCT_KNOWLEDGE_MAPPING_HELP} error={err("tool_mapping")}>
+        {(p) => (
+          <>
+            <input
+              className="ds-input"
+              ref={ref("tool_mapping")}
               type="text"
               {...idAttrs}
-              value={form.issue_key_prefixes}
-              placeholder="HR, ENG"
+              value={form.search_tool}
+              placeholder="Leave empty for the review contract"
+              maxLength={64}
               onChange={(event) => {
-                update("issue_key_prefixes", event.target.value);
+                update("search_tool", event.target.value);
+                update("acknowledge_write_risk", false); // a different tool is a new decision
+                update("pinned_definition_sha256", "");
+                setWriteFlagged(false);
+                setFieldErrors((current) => {
+                  const next = new Map(current);
+                  next.delete("tool_mapping");
+                  return next;
+                });
               }}
-              {...roProps}
-              {...invalid("issue_key_prefixes")}
+              disabled={disabled}
+              {...p}
             />
-            {fieldError("issue_key_prefixes")}
-          </div>
-        </fieldset>
-
-        <details
-          open={advancedOpen}
-          onToggle={(event) => {
-            setAdvancedOpen(event.currentTarget.open);
-          }}
-        >
-          <summary className="min-h-11 cursor-pointer text-lg font-semibold">Advanced: tool mapping</summary>
-          <div className="flex flex-col gap-4">
-            <p id={`${id}-mapping-hint`} className="text-muted">
-              {PRODUCT_KNOWLEDGE_MAPPING_HELP}
-            </p>
-            <div className={fieldGap}>
-              <label htmlFor={`${id}-search_tool`}>Search tool name</label>
-              <input
-                className="ds-input"
-                id={`${id}-search_tool`}
-                ref={(el) => {
-                  fieldRefs.current.set("tool_mapping", el);
-                }}
-                type="text"
-                {...idAttrs}
-                value={form.search_tool}
-                placeholder="Leave empty for the review contract"
-                maxLength={64}
-                onChange={(event) => {
-                  update("search_tool", event.target.value);
-                  update("acknowledge_write_risk", false); // a different tool is a new decision
-                  update("pinned_definition_sha256", "");
-                  setWriteFlagged(false);
-                  setFieldErrors((current) => {
-                    const next = new Map(current);
-                    next.delete("tool_mapping");
-                    return next;
-                  });
-                }}
-                {...roProps}
-                aria-invalid={fieldErrors.has("tool_mapping")}
-                aria-describedby={mappingDescribedBy([
-                  `${id}-save-check`,
-                  chosenTool?.write_risk && `${id}-write-risk`,
-                  showAck && `${id}-ack-hint`,
-                ])}
-              />
-              <p id={`${id}-save-check`} className="text-muted">
-                {SAVE_CHECK_COPY}
-              </p>
-            </div>
-            {chosenTool?.write_risk && (
-              <p id={`${id}-write-risk`} role="alert" className="font-semibold text-danger">
-                {WRITE_RISK_COPY}
-              </p>
-            )}
-            {showAck && (
-              <div className={fieldGap}>
-                <label className="flex min-h-11 items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.acknowledge_write_risk}
-                    onChange={(event) => {
-                      update("acknowledge_write_risk", event.target.checked);
-                    }}
-                    disabled={lock}
-                    aria-describedby={`${id}-ack-hint`}
-                  />
-                  I accept that this tool may change data
-                </label>
-                <p id={`${id}-ack-hint`} className="text-muted">
-                  {WRITE_RISK_ACK_COPY}
-                </p>
-              </div>
-            )}
-            <div className={fieldGap}>
-              <label htmlFor={`${id}-query_arg`}>Query argument name</label>
-              {chosenTool ? (
+            <p className="text-muted my-0 text-sm">{SAVE_CHECK_COPY}</p>
+          </>
+        )}
+      </FormField>
+      {hasTool && showAck && (
+        <div className="ds-callout flex flex-col gap-1" role="group" aria-label="Write risk">
+          <p className="my-0 font-semibold">This tool might change data</p>
+          <p className="my-0">{WRITE_RISK_COPY}</p>
+          <CheckboxField
+            label="I accept that this tool may change data"
+            hint={WRITE_RISK_ACK_COPY}
+            checked={form.acknowledge_write_risk}
+            onChange={(checked) => {
+              update("acknowledge_write_risk", checked);
+            }}
+            disabled={disabled}
+          />
+        </div>
+      )}
+      {hasTool && (
+        <>
+          <FormField label="Search text argument" hint="The tool argument that receives the search text.">
+            {(p) =>
+              chosenTool ? (
                 <select
                   className="ds-select"
-                  id={`${id}-query_arg`}
                   value={form.query_arg}
                   onChange={(event) => {
                     update("query_arg", event.target.value);
                   }}
-                  disabled={lock}
-                  aria-describedby={mappingDescribedBy()}
-                  aria-invalid={fieldErrors.has("tool_mapping")}
+                  disabled={disabled}
+                  {...p}
                 >
                   {queryOptions.map((n) => (
                     <option key={n} value={n}>
@@ -869,7 +868,6 @@ export function ProductKnowledgePanel({
               ) : (
                 <input
                   className="ds-input"
-                  id={`${id}-query_arg`}
                   type="text"
                   {...idAttrs}
                   value={form.query_arg}
@@ -877,26 +875,23 @@ export function ProductKnowledgePanel({
                   onChange={(event) => {
                     update("query_arg", event.target.value);
                   }}
-                  readOnly={readOnly}
-                  disabled={saving || form.search_tool.trim() === ""}
-                  aria-describedby={mappingDescribedBy()}
-                  aria-invalid={fieldErrors.has("tool_mapping")}
+                  disabled={disabled}
+                  {...p}
                 />
-              )}
-            </div>
-            <div className={fieldGap}>
-              <label htmlFor={`${id}-top_k_arg`}>Result-count argument name (empty = not sent)</label>
-              {chosenTool ? (
+              )
+            }
+          </FormField>
+          <FormField label="Result count argument (optional)" hint="The tool argument that sets how many results to return. Leave empty to send none.">
+            {(p) =>
+              chosenTool ? (
                 <select
                   className="ds-select"
-                  id={`${id}-top_k_arg`}
                   value={form.top_k_arg}
                   onChange={(event) => {
                     update("top_k_arg", event.target.value);
                   }}
-                  disabled={lock}
-                  aria-describedby={mappingDescribedBy()}
-                  aria-invalid={fieldErrors.has("tool_mapping")}
+                  disabled={disabled}
+                  {...p}
                 >
                   <option value="">None (send no count)</option>
                   {countOptions.map((n) => (
@@ -908,7 +903,6 @@ export function ProductKnowledgePanel({
               ) : (
                 <input
                   className="ds-input"
-                  id={`${id}-top_k_arg`}
                   type="text"
                   {...idAttrs}
                   value={form.top_k_arg}
@@ -917,79 +911,269 @@ export function ProductKnowledgePanel({
                   onChange={(event) => {
                     update("top_k_arg", event.target.value);
                   }}
-                  readOnly={readOnly}
-                  disabled={saving || form.search_tool.trim() === ""}
-                  aria-describedby={mappingDescribedBy()}
-                  aria-invalid={fieldErrors.has("tool_mapping")}
+                  disabled={disabled}
+                  {...p}
                 />
-              )}
-            </div>
-            {form.pinned_definition_sha256 !== "" && (
-              <div className="flex flex-col gap-2">
-                <p id={`${id}-pin-hint`} className="text-muted">
-                  Pinned definition: <code>{form.pinned_definition_sha256.slice(0, 12)}</code>. {PIN_HELP_COPY}
-                </p>
-                <div>
-                  <button
-                    className="ds-button"
-                    data-intent="secondary"
-                    type="button"
-                    onClick={() => {
-                      update("pinned_definition_sha256", "");
-                    }}
-                    disabled={lock}
-                    aria-describedby={`${id}-pin-hint`}
-                  >
-                    Remove pin
-                  </button>
-                </div>
-              </div>
-            )}
-            {fieldError("tool_mapping")}
-          </div>
-        </details>
-
-        {chosenNote !== "" && (
-          <p role="status" aria-live="polite" className="text-muted">
-            {chosenNote}
-          </p>
-        )}
+              )
+            }
+          </FormField>
+        </>
+      )}
+      {form.pinned_definition_sha256 !== "" && (
         <div className="flex flex-col gap-2">
-          <label className="flex min-h-11 items-center gap-2">
-            <input
-              type="checkbox"
-              ref={(el) => {
-                fieldRefs.current.set("enabled", el);
-              }}
-              checked={form.enabled}
-              onChange={(event) => {
-                update("enabled", event.target.checked);
-              }}
-              disabled={lock}
-              {...invalid("enabled")}
-            />
-            Use this provider in reviews
-          </label>
-          {fieldError("enabled")}
-          <div className="flex flex-wrap items-center gap-2">
-            <button className="ds-button" data-intent="primary" type="submit" disabled={lock}
+          <p id={`${id}-pin-hint`} className="text-muted my-0">
+            Pinned definition: <code>{form.pinned_definition_sha256.slice(0, 12)}</code>. {PIN_HELP_COPY}
+          </p>
+          <div>
+            <button
+              className="ds-button"
+              data-intent="secondary"
+              type="button"
               onClick={() => {
-                firstInvalid.current = false;
-              }}>
-              {saving ? "Saving…" : "Save provider"}
+                setConfirm("pin");
+              }}
+              disabled={disabled}
+              aria-describedby={`${id}-pin-hint`}
+            >
+              Remove pin
             </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
+  const scopeStep = (
+    <>
+      <CheckboxField
+        label="Use this provider in reviews"
+        hint="Turn off to keep the settings but have reviews use the codebase only."
+        checked={form.enabled}
+        onChange={(checked) => {
+          update("enabled", checked);
+        }}
+        disabled={disabled}
+      />
+      <CheckboxField
+        label="Also consult for public repositories and fork pull requests"
+        hint="Off by default: provider content could be paraphrased into a comment anyone can read."
+        checked={form.allow_public_repos}
+        onChange={(checked) => {
+          update("allow_public_repos", checked);
+        }}
+        disabled={disabled}
+      />
+      <FormField
+        label="Issue key prefixes (optional)"
+        hint="Comma-separated. Only issue keys that start with these prefixes are sent, for example HR, ENG."
+        error={err("issue_key_prefixes")}
+      >
+        {(p) => (
+          <input
+            className="ds-input"
+            ref={ref("issue_key_prefixes")}
+            type="text"
+            {...idAttrs}
+            value={form.issue_key_prefixes}
+            placeholder="HR, ENG"
+            onChange={(event) => {
+              update("issue_key_prefixes", event.target.value);
+            }}
+            disabled={disabled}
+            {...p}
+          />
+        )}
+      </FormField>
+    </>
+  );
+
+  const reviewStep = (
+    <>
+      <dl className="my-0 grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1">
+        {[
+          ["Display name", form.display_name.trim() || "Not set"],
+          ["Endpoint URL", form.endpoint_url.trim() || "Not set"],
+          ["Credential", credName(form.credential_ref)],
+          ["Search tool", form.search_tool.trim() || "Review contract (no mapping)"],
+          ["Public repositories", form.allow_public_repos ? "Also consulted" : "Not consulted"],
+          ["Issue key prefixes", form.issue_key_prefixes.trim() || "None"],
+          ["Used in reviews", form.enabled ? "Yes" : "No"],
+        ].map(([label, value]) => (
+          <div key={label} className="contents">
+            <dt className="text-muted">{label}</dt>
+            <dd className="m-0 [overflow-wrap:anywhere]">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {testOk ? (
+        <p className="my-0">
+          <StatusBadge intent="success">Tested</StatusBadge> The connection settings were tested.
+        </p>
+      ) : (
+        <p className="ds-callout my-0" data-testid="pk-not-tested">
+          {testState.kind === "result" || testState.kind === "disabled" ? STALE_TEST_COPY : NOT_TESTED_COPY}
+        </p>
+      )}
+      {form.pinned_definition_sha256 !== "" && (
+        <p className="text-muted my-0">
+          Saving pins the tool definition <code>{form.pinned_definition_sha256.slice(0, 12)}</code>.
+        </p>
+      )}
+    </>
+  );
+
+  const stepBody = { connect: connectStep, tool: toolStep, scope: scopeStep, review: reviewStep }[step];
+
+  return (
+    <div className="mb-4 flex flex-col gap-4 ds-card p-4" aria-labelledby={`${id}-heading`} role="group">
+      <div className="flex flex-col gap-1">
+        <Heading id={`${id}-heading`}>Product knowledge</Heading>
+        <p className="text-muted my-0">{PURPOSE_COPY}</p>
+      </div>
+      {savedNote && <InlineAlert kind="success" onDismiss={() => { setSavedNote(null); }}>{savedNote}</InlineAlert>}
+      {generalError && !canEdit && <InlineAlert kind="error">{generalError}</InlineAlert>}
+
+      {!canEdit ? (
+        <ProductKnowledgeOverview
+          status={!effective ? "none" : effective.value.enabled === false ? "disabled" : "active"}
+          preview={preview}
+          details={details}
+          tested={testState.kind === "result" && !testFailed && testFresh && !dirty}
+          isAdmin={isAdmin}
+          inherited={effective !== undefined && effective.source !== node.scope}
+          onEdit={startEditing}
+          onRemove={() => {
+            setConfirm("remove");
+          }}
+        />
+      ) : (
+        <form
+          className="flex flex-col gap-4"
+          aria-labelledby={`${id}-heading`}
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (last) void handleSave();
+            else setStep(STEPS[stepIndex + 1].id);
+          }}
+        >
+          <nav aria-label="Setup steps">
+            <ol className="m-0 flex list-none flex-wrap gap-2 p-0">
+              {STEPS.map((s, i) => (
+                <li key={s.id}>
+                  <button
+                    type="button"
+                    className="ds-button"
+                    data-intent={s.id === step ? "primary" : "secondary"}
+                    aria-current={s.id === step ? "step" : undefined}
+                    onClick={() => {
+                      setStep(s.id);
+                    }}
+                  >
+                    {i + 1}. {s.label}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          </nav>
+          <RequiredLegend />
+          <section className="flex flex-col gap-4" aria-labelledby={`${id}-step-heading`}>
+            <StepHeading id={`${id}-step-heading`} className="my-0">
+              {STEPS[stepIndex].label}
+            </StepHeading>
+            {stepBody}
+          </section>
+          {generalError && <InlineAlert kind="error">{generalError}</InlineAlert>}
+          {fieldErrors.size > 0 && (
+            <InlineAlert kind="error">Not saved. Fix the marked field{fieldErrors.size > 1 ? "s" : ""}.</InlineAlert>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="ds-button"
+              data-intent="secondary"
+              onClick={() => {
+                if (dirty) setConfirm("discard");
+                else leaveEditing();
+              }}
+            >
+              Cancel
+            </button>
+            {stepIndex > 0 && (
+              <button
+                type="button"
+                className="ds-button"
+                data-intent="secondary"
+                onClick={() => {
+                  setStep(STEPS[stepIndex - 1].id);
+                }}
+              >
+                Back
+              </button>
+            )}
+            {last ? (
+              <button
+                className="ds-button"
+                data-intent="primary"
+                type="submit"
+                disabled={disabled}
+                onClick={() => {
+                  firstInvalid.current = false;
+                }}
+              >
+                {saving ? "Saving…" : "Save provider"}
+              </button>
+            ) : (
+              <button className="ds-button" data-intent="primary" type="submit">
+                Next
+              </button>
+            )}
             {dirty && <span className="text-muted">Unsaved changes</span>}
           </div>
-          {fieldErrors.has("tool_mapping") && (
-            <p className="font-semibold text-danger">Not saved. Fix the marked field under Advanced: tool mapping.</p>
-          )}
-          {generalError && (
-            <p role="alert" className="font-semibold text-danger">
-              {generalError}
-            </p>
-          )}
-        </div>
-      </form>
+        </form>
+      )}
+
+      {confirm === "remove" && (
+        <ConfirmDialog
+          title="Remove this override?"
+          body={<p>{REMOVE_OVERRIDE_COPY}</p>}
+          confirmLabel="Remove override"
+          danger
+          onCancel={() => {
+            setConfirm(null);
+          }}
+          onConfirm={() => {
+            void handleRemove();
+          }}
+        />
+      )}
+      {confirm === "pin" && (
+        <ConfirmDialog
+          title="Remove the pin?"
+          body={<p>{REMOVE_PIN_COPY}</p>}
+          confirmLabel="Remove pin"
+          danger
+          onCancel={() => {
+            setConfirm(null);
+          }}
+          onConfirm={() => {
+            update("pinned_definition_sha256", "");
+            setConfirm(null);
+          }}
+        />
+      )}
+      {confirm === "discard" && (
+        <ConfirmDialog
+          title="Discard your changes?"
+          body={<p>The edits you made to this provider are not saved.</p>}
+          confirmLabel="Discard changes"
+          danger
+          onCancel={() => {
+            setConfirm(null);
+          }}
+          onConfirm={leaveEditing}
+        />
+      )}
     </div>
   );
 }

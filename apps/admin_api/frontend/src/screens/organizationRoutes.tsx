@@ -9,7 +9,7 @@ import {
   OrganizationSettings,
   OrganizationTeams,
 } from "./OrganizationPages";
-import { RepositoryPage, TeamPage } from "./ScopePage";
+import { RepositoryPage, RepositoryProductKnowledge, RepositorySettings, repositoryIndex, TeamPage } from "./ScopePage";
 
 // The organization route tree, shared by App (wrapped in ProtectedRoute) and the screen tests.
 // Not a component: <Routes> only accepts <Route> elements as children.
@@ -21,7 +21,11 @@ export function organizationRoutes(wrap: (page: JSX.Element) => JSX.Element = (p
       <Route path="product-knowledge" element={<OrganizationProductKnowledge />} />
       <Route path="classifier" element={<OrganizationClassifier />} />
       <Route path="repositories" element={<OrganizationRepositories />} />
-      <Route path="repositories/:repoId" element={<RepositoryPage />} />
+      <Route path="repositories/:repoId" element={<RepositoryPage />}>
+        <Route index element={repositoryIndex} />
+        <Route path="settings" element={<RepositorySettings />} />
+        <Route path="product-knowledge" element={<RepositoryProductKnowledge />} />
+      </Route>
       <Route path="teams" element={<OrganizationTeams />} />
       <Route path="teams/:teamId" element={<TeamPage />} />
     </Route>

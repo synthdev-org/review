@@ -1,9 +1,11 @@
 import hashlib
 import hmac
 import json
+import urllib.request
 from pathlib import Path
 
 import pytest
+import trigger_review
 from trigger_review import build_request, safe_event_path
 
 
@@ -37,3 +39,37 @@ def test_an_event_file_outside_the_runner_temp_dir_is_refused(tmp_path: Path) ->
     assert safe_event_path(str(inside), str(tmp_path)) == inside.resolve()
     with pytest.raises(ValueError):
         safe_event_path(str(tmp_path / ".." / "etc" / "passwd"), str(tmp_path))
+
+
+def test_main_reads_its_settings_from_the_environment_not_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"number": 7}), encoding="utf-8")
+    for name, value in {
+        "GITHUB_EVENT_PATH": str(event),
+        "RUNNER_TEMP": str(tmp_path),
+        "SERVER_URL": "https://review.example",
+        "WEBHOOK_SECRET": "s3cret",
+        "INSTALLATION_ID": "42",
+    }.items():
+        monkeypatch.setenv(name, value)
+    sent: list[object] = []
+
+    class _Response:
+        status = 202
+
+        def __enter__(self) -> "_Response":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        sent.append(request)
+        return _Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert trigger_review.main() == 0
+    assert len(sent) == 1
+    assert "review server answered 202" in capsys.readouterr().out

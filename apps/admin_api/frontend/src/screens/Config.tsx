@@ -1,6 +1,6 @@
 import type { JSX } from "react";
 import { Link } from "react-router-dom";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 
 import * as api from "../api/endpoints";
 import { Notice } from "../components/Notice";
@@ -9,7 +9,8 @@ import { useAsyncData } from "../hooks/useAsyncData";
 import { useNotice } from "../hooks/useNotice";
 import type { ConfigTree, ScopeSettings } from "../api/types";
 import { ProductKnowledgePanel, type ProductKnowledgeSupport } from "./ProductKnowledgePanel";
-import { SettingsList } from "./SettingsList";
+import { ListFilter } from "../components/ListFilter";
+import { SettingsList, settingLabel } from "./SettingsList";
 
 // The platform page: every setting as its own row, then the product-knowledge panel.
 function ScopeCard({
@@ -25,7 +26,7 @@ function ScopeCard({
     <>
       <section aria-labelledby={`settings-${node.scope}`} className="mb-4 ds-card p-4">
         <h2 id={`settings-${node.scope}`}>Settings</h2>
-        <SettingsList node={node} onSaved={onSaved} />
+        <SettingsList node={node} onSaved={onSaved} scopeNames={support.scopeNames} />
       </section>
       <div className="max-w-3xl">
         <ProductKnowledgePanel node={node} support={support} onSaved={onSaved} headingLevel={2} />
@@ -61,8 +62,9 @@ export function useConfigData() {
     [credentials, reloadCredentials, tree]
   );
 
-  function handleSaved(_scope: string, key: string): void {
-    showSuccess(`Saved ${key}.`);
+  function handleSaved(scope: string, key: string): void {
+    const where = scopeNamesOf(tree)[scope];
+    showSuccess(`${settingLabel(key)} updated${where && where !== "platform" ? ` for ${where}` : ""}.`);
     reload();
   }
 
@@ -98,6 +100,37 @@ export function PlatformConfigScreen(): JSX.Element {
   );
 }
 
+const FILTER_FROM = 5;
+
+function OrgList({ orgs }: { orgs: ConfigTree["orgs"] }): JSX.Element {
+  const [query, setQuery] = useState("");
+  const shown = orgs.filter((o) => o.name.toLowerCase().includes(query.trim().toLowerCase()));
+  return (
+    <>
+      {orgs.length >= FILTER_FROM && <ListFilter label="Filter organizations" value={query} onChange={setQuery} />}
+      <p className="mb-2 text-muted" role="status">
+        {query ? `${String(shown.length)} of ${String(orgs.length)} organizations` : `${String(orgs.length)} ${orgs.length === 1 ? "organization" : "organizations"}`}
+      </p>
+      {shown.length === 0 ? (
+        <EmptyState level={2} title="No organizations match." description="Try a different name." />
+      ) : (
+        <ul className="flex max-w-3xl flex-col gap-3">
+          {shown.map((o) => (
+            <li key={o.id} className="ds-card p-4">
+              <Link to={`/config/organizations/${o.id}`} className="font-semibold">{o.name}</Link>
+              <p className="text-muted">
+                {o.repos.length} {o.repos.length === 1 ? "repository" : "repositories"}, {o.teams.length}{" "}
+                {o.teams.length === 1 ? "team" : "teams"}
+                {o.using_platform_defaults && " · using platform defaults"}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
 // US-A12: the list of connected orgs; each links to its own sub-pages (see OrganizationLayout).
 export function OrganizationsScreen(): JSX.Element {
   const { state, reload, notice, dismiss } = useConfigData();
@@ -112,22 +145,12 @@ export function OrganizationsScreen(): JSX.Element {
       {state.status === "success" && (
         state.data.orgs.length === 0 ? (
           <EmptyState
+            level={2}
             title="No organizations connected yet."
             description="An org appears here once the GitHub App is installed on it. See Connect a GitHub App in the README."
           />
         ) : (
-          <ul className="flex max-w-3xl flex-col gap-3">
-            {state.data.orgs.map((o) => (
-              <li key={o.id} className="ds-card p-4">
-                <Link to={`/config/organizations/${o.id}`} className="font-semibold">{o.name}</Link>
-                <p className="text-muted">
-                  {o.repos.length} {o.repos.length === 1 ? "repository" : "repositories"}, {o.teams.length}{" "}
-                  {o.teams.length === 1 ? "team" : "teams"}
-                  {o.using_platform_defaults && " · using platform defaults"}
-                </p>
-              </li>
-            ))}
-          </ul>
+          <OrgList orgs={state.data.orgs} />
         )
       )}
     </div>

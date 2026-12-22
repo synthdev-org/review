@@ -90,6 +90,24 @@ describe("ChangePasswordScreen", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/couldn.t reach the server/i);
   });
 
+  it("explains why, flags a short password on blur, and offers Sign out as a quiet action", () => {
+    render(<ChangePasswordScreen />);
+    expect(screen.getByText(/plain text in configuration/i)).toBeInTheDocument();
+    type("New password", "short");
+    fireEvent.blur(screen.getByLabelText("New password"));
+    expect(screen.getByRole("alert")).toHaveTextContent(/at least 12 characters/i);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Sign out" })).toHaveAttribute("data-intent", "ghost");
+  });
+
+  it("does not pull focus back to the field when the blur check fails", () => {
+    render(<ChangePasswordScreen />);
+    type("New password", "short");
+    fireEvent.blur(screen.getByLabelText("New password"));
+    screen.getByLabelText("Confirm new password").focus();
+    expect(screen.getByLabelText("Confirm new password")).toHaveFocus();
+  });
+
   it("has no accessibility violations", async () => {
     const { container } = render(<ChangePasswordScreen />);
     expect((await axe(container)).violations).toEqual([]);

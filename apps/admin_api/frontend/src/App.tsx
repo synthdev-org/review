@@ -15,6 +15,10 @@ import { SsoSettingsScreen } from "./screens/SsoSettings";
 import { UserInviteScreen } from "./screens/UserInvite";
 import { UserCreateScreen } from "./screens/UserCreate";
 import { UsersScreen } from "./screens/Users";
+import { UserDetailScreen } from "./screens/UserDetail";
+import { InvitationsScreen } from "./screens/Invitations";
+import { RuleDetailScreen } from "./screens/RuleDetail";
+import { RuleFormScreen } from "./screens/RuleForm";
 
 // Primary flow per the PRD's UX & Design section: "login → dashboard
 // (stats + usage) → org/repo/team config → Memory review queue → model
@@ -24,13 +28,15 @@ const TITLES: Readonly<Record<string, string>> = {
   "/login": "Sign in",
   "/dashboard": "Dashboard",
   "/memory": "Memory queue",
-  "/architecture-rules": "Architecture rules",
+  "/rules": "Architecture rules",
+  "/rules/new": "Add rule",
   "/config/platform": "Platform settings",
   "/config/organizations": "Organizations",
   "/model-routing": "Model routing",
   "/users": "Users",
   "/users/new": "Add user",
-  "/users/invite": "Invite user",
+  "/users/invite": "Invite with SSO",
+  "/users/invitations": "Invitations",
   "/sso": "Single sign-on",
 };
 
@@ -46,6 +52,10 @@ function titleFor(pathname: string): string | undefined {
   const m = /^\/config\/organizations\/[^/]+\/([^/]+)/.exec(pathname);
   if (m) return ORG_TABS[m[1]];
   if (pathname in TITLES) return TITLES[pathname];
+  if (/^\/rules\/[^/]+\/edit$/.test(pathname)) return "Edit rule";
+  if (/^\/rules\/[^/]+$/.test(pathname)) return "Rule";
+  if (/^\/users\/[^/]+$/.test(pathname)) return "User";
+  if (pathname === "/architecture-rules") return undefined;
   // Redirect-only paths keep the default title; anything else is the not-found screen.
   return /^\/(config(\/organizations\/[^/]+)?)?\/?$/.test(pathname) ? undefined : "Page not found";
 }
@@ -74,7 +84,10 @@ export function App(): JSX.Element {
         <Route element={<ProtectedRoute />}>
           <Route path="/dashboard" element={<DashboardScreen />} />
           <Route path="/memory" element={<MemoryQueueScreen />} />
-          <Route path="/architecture-rules" element={<ArchitectureRulesScreen />} />
+          <Route path="/rules" element={<ArchitectureRulesScreen />} />
+          <Route path="/rules/new" element={<RuleFormScreen />} />
+          <Route path="/rules/:id" element={<RuleDetailScreen />} />
+          <Route path="/rules/:id/edit" element={<RuleFormScreen />} />
           <Route path="/config/platform" element={<PlatformConfigScreen />} />
           <Route path="/config/organizations" element={<OrganizationsScreen />} />
           {organizationRoutes()}
@@ -82,9 +95,12 @@ export function App(): JSX.Element {
           <Route path="/users" element={<UsersScreen />} />
           <Route path="/users/new" element={<UserCreateScreen />} />
           <Route path="/users/invite" element={<UserInviteScreen />} />
+          <Route path="/users/invitations" element={<InvitationsScreen />} />
+          <Route path="/users/:id" element={<UserDetailScreen />} />
           <Route path="/sso" element={<SsoSettingsScreen />} />
           <Route path="*" element={<NotFound />} />
         </Route>
+        <Route path="/architecture-rules" element={<Navigate to="/rules" replace />} />
         <Route path="/config" element={<Navigate to="/config/platform" replace />} />
         <Route path="/" element={<Navigate to="/dashboard" replace />} />
       </Routes>

@@ -1,5 +1,5 @@
 // Component tests for the per-setting rows (US-A13): every setting visible without opening
-// anything, one form per setting, per-row Save, inherited vs set-here, Viewer read-only.
+// anything, one form with one Save, dirty markers, inherited vs set-here, confirmed reset, Viewer read-only.
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
@@ -33,8 +33,9 @@ function renderList(n: ScopeSettings) {
   return render(<SettingsList node={n} onSaved={vi.fn()} />);
 }
 
-const form = (name: string): HTMLElement => screen.getByRole("form", { name });
-const save = (name: string): HTMLElement => within(form(name)).getByRole("button", { name: "Save" });
+const row = (name: string): HTMLElement => screen.getByRole("region", { name });
+const save = (): HTMLElement => screen.getByRole("button", { name: "Save changes" });
+const sw = (name: string): HTMLElement => within(row(name)).getByRole("switch");
 
 describe("SettingsList", () => {
   beforeEach(() => {
@@ -45,118 +46,119 @@ describe("SettingsList", () => {
     mockIsAdmin = true;
   });
 
-  it("shows every setting without opening anything: checkboxes for toggles, radios for severity, no dropdowns", () => {
+  it("shows every setting without opening anything: switches for toggles, radios for severity, no dropdowns", () => {
     renderList(node("platform"));
-    for (const name of [MEMORY, NITS, PK]) expect(within(form(name)).getByRole("checkbox")).toBeInTheDocument();
-    expect(within(form(SEVERITY)).getAllByRole("radio").map((r) => (r as HTMLInputElement).value)).toEqual([
+    for (const name of [MEMORY, NITS, PK]) expect(sw(name)).toBeInTheDocument();
+    expect(within(row(SEVERITY)).getAllByRole("radio").map((r) => (r as HTMLInputElement).value)).toEqual([
       "low",
       "medium",
       "high",
       "critical",
     ]);
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
-    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 
-  it("each setting is its own named form with a heading", () => {
+  it("is one form with one Save and a headed section per setting, plus the inheritance note", () => {
     renderList(node("platform"));
     for (const name of [MEMORY, SEVERITY, NITS, PK]) {
-      expect(form(name)).toBeInTheDocument();
-      expect(within(form(name)).getByRole("heading", { level: 3, name })).toBeInTheDocument();
+      expect(within(row(name)).getByRole("heading", { level: 3, name })).toBeInTheDocument();
     }
-    expect(screen.getAllByRole("form")).toHaveLength(4);
+    expect(screen.getAllByRole("form")).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Save changes" })).toHaveLength(1);
+    expect(screen.getByText(/inherits these values/)).toBeInTheDocument();
   });
 
-  it("keeps Save enabled and explains a no-op save for a value set here", async () => {
+  it("marks an edited row as unsaved, counts changes, and does not save with no changes", () => {
     renderList(node("org:o1", { settings: { memory_suppression_enabled: { enabled: true } } }));
-    expect(save(MEMORY)).toBeEnabled();
-    fireEvent.click(save(MEMORY));
-    expect(await within(form(MEMORY)).findByRole("alert")).toHaveTextContent("No changes to save.");
+    expect(screen.getByText("No unsaved changes.")).toBeInTheDocument();
+    fireEvent.click(save());
     expect(setConfig).not.toHaveBeenCalled();
-    fireEvent.click(within(form(MEMORY)).getByRole("checkbox"));
-    expect(within(form(MEMORY)).getByText("Off")).toBeInTheDocument();
+    fireEvent.click(sw(MEMORY));
+    expect(within(row(MEMORY)).getByText("Unsaved change")).toBeInTheDocument();
+    expect(screen.getByText("1 unsaved change.")).toBeInTheDocument();
+    fireEvent.click(sw(MEMORY));
+    expect(screen.queryByText("Unsaved change")).not.toBeInTheDocument();
   });
 
-  it("keeps the Saved. status and keyboard focus in the row after the reloaded value remounts it", async () => {
+  it("saves every changed row with one Save and reports the labels", async () => {
     const onSaved = vi.fn();
-    const base = node("org:o1", { settings: { findings_show_nits: { enabled: false } } });
-    const { rerender } = render(<SettingsList node={base} onSaved={onSaved} />);
-    fireEvent.click(within(form(NITS)).getByRole("checkbox"));
-    fireEvent.click(save(NITS));
-    await waitFor(() => expect(onSaved).toHaveBeenCalled());
-    rerender(<SettingsList node={{ ...base, settings: { findings_show_nits: { enabled: true } } }} onSaved={onSaved} />);
-    expect(within(form(NITS)).getByRole("status")).toHaveTextContent("Saved.");
-    expect(form(NITS).contains(document.activeElement)).toBe(true);
-  });
-
-  it("saves a toggle as {enabled} and confirms with Saved.", async () => {
-    renderList(node("org:o1", { settings: { findings_show_nits: { enabled: false } } }));
-    fireEvent.click(within(form(NITS)).getByRole("checkbox"));
-    fireEvent.click(save(NITS));
+    render(<SettingsList node={node("org:o1", { settings: { findings_show_nits: { enabled: false } } })} onSaved={onSaved} />);
+    fireEvent.click(sw(NITS));
+    fireEvent.click(within(row(SEVERITY)).getByRole("radio", { name: "High" }));
+    fireEvent.click(save());
     await waitFor(() => expect(setConfig).toHaveBeenCalledWith("org:o1", "findings_show_nits", { enabled: true }));
-    expect(await within(form(NITS)).findByRole("status")).toHaveTextContent("Saved.");
+    expect(setConfig).toHaveBeenCalledWith("org:o1", "findings_severity_threshold", { threshold: "high" });
+    expect(setConfig).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("status")).toHaveTextContent("Saved Severity threshold, Show nit findings.");
+    expect(onSaved).toHaveBeenCalledWith("org:o1", "findings_show_nits");
+    expect(onSaved).toHaveBeenCalledWith("org:o1", "findings_severity_threshold");
   });
 
-  it("saves severity as {threshold}", async () => {
-    renderList(node("repo:o1:r1", { settings: { findings_severity_threshold: { threshold: "low" } } }));
-    fireEvent.click(within(form(SEVERITY)).getByRole("radio", { name: "High" }));
-    fireEvent.click(save(SEVERITY));
-    await waitFor(() =>
-      expect(setConfig).toHaveBeenCalledWith("repo:o1:r1", "findings_severity_threshold", { threshold: "high" })
-    );
+  it("keeps other rows' unsaved edits when a reload changes one row", async () => {
+    const base = node("org:o1", { settings: { findings_show_nits: { enabled: false } } });
+    const { rerender } = render(<SettingsList node={base} onSaved={vi.fn()} />);
+    fireEvent.click(sw(NITS));
+    fireEvent.click(within(row(SEVERITY)).getByRole("radio", { name: "Low" }));
+    rerender(<SettingsList node={{ ...base, settings: { findings_show_nits: { enabled: true } } }} onSaved={vi.fn()} />);
+    expect(within(row(SEVERITY)).getByRole("radio", { name: "Low" })).toBeChecked();
+    expect(within(row(NITS)).queryByText("Unsaved change")).not.toBeInTheDocument();
   });
 
-  it("unset severity has no selected radio, and saving without a choice says to choose one", async () => {
+  it("unset severity has no selected radio and shows the default badge", () => {
     renderList(node("platform"));
-    const radios = within(form(SEVERITY)).getAllByRole("radio");
+    const radios = within(row(SEVERITY)).getAllByRole("radio");
     expect(radios.filter((r) => (r as HTMLInputElement).checked)).toHaveLength(0);
-    expect(within(form(SEVERITY)).getByText("Not set, default applies")).toBeInTheDocument();
-    fireEvent.click(save(SEVERITY));
-    expect(await within(form(SEVERITY)).findByRole("alert")).toHaveTextContent("Choose a value first");
-    expect(setConfig).not.toHaveBeenCalled();
-    fireEvent.click(within(form(SEVERITY)).getByRole("radio", { name: "Critical" }));
-    expect(save(SEVERITY)).toBeEnabled();
+    expect(within(row(SEVERITY)).getByText("Not set, default applies")).toBeInTheDocument();
   });
 
-  it("shows an inherited value with its source and lets it be pinned here", async () => {
+  it("shows an inherited value with its source and lets a changed value be pinned here", async () => {
     renderList(
       node("repo:o1:r1", {
         effective: { findings_severity_threshold: { value: { threshold: "medium" }, source: "org:o1" } },
       })
     );
-    const row = form(SEVERITY);
-    expect(within(row).getByText("Inherited from org:o1")).toBeInTheDocument();
-    expect(within(row).getByRole("radio", { name: "Medium" })).toBeChecked();
-    expect(save(SEVERITY)).toBeEnabled();
-    fireEvent.click(save(SEVERITY));
+    expect(within(row(SEVERITY)).getByText("Inherited from org:o1")).toBeInTheDocument();
+    expect(within(row(SEVERITY)).getByRole("radio", { name: "Medium" })).toBeChecked();
+    fireEvent.click(within(row(SEVERITY)).getByRole("radio", { name: "High" }));
+    fireEvent.click(save());
     await waitFor(() =>
-      expect(setConfig).toHaveBeenCalledWith("repo:o1:r1", "findings_severity_threshold", { threshold: "medium" })
+      expect(setConfig).toHaveBeenCalledWith("repo:o1:r1", "findings_severity_threshold", { threshold: "high" })
     );
+  });
+
+  it("names the inherited source with the scope names when given", () => {
+    render(
+      <SettingsList
+        node={node("repo:o1:r1", { effective: { findings_severity_threshold: { value: { threshold: "low" }, source: "org:o1" } } })}
+        onSaved={vi.fn()}
+        scopeNames={{ "org:o1": "org payments" }}
+      />
+    );
+    expect(within(row(SEVERITY)).getByText("Inherited from org payments")).toBeInTheDocument();
   });
 
   it("badges a value stored at this scope as Set here", () => {
     renderList(node("org:o1", { settings: { memory_suppression_enabled: { enabled: false } } }));
-    expect(within(form(MEMORY)).getByText("Set here")).toBeInTheDocument();
-    expect(within(form(MEMORY)).queryByText(/^inherited from/i)).not.toBeInTheDocument();
+    expect(within(row(MEMORY)).getByText("Set here")).toBeInTheDocument();
+    expect(within(row(MEMORY)).queryByText(/^inherited from/i)).not.toBeInTheDocument();
   });
 
-  it("a failed save shows an alert and keeps the user's draft", async () => {
-    const { ApiError } = await import("../api/client");
+  it("a failed save shows the error on that row and keeps the user's draft", async () => {
     setConfig.mockRejectedValue(new ApiError(422, "threshold is invalid"));
     renderList(node("platform"));
-    fireEvent.click(within(form(SEVERITY)).getByRole("radio", { name: "High" }));
-    fireEvent.click(save(SEVERITY));
-    expect(await within(form(SEVERITY)).findByRole("alert")).toHaveTextContent("threshold is invalid");
-    expect(within(form(SEVERITY)).getByRole("radio", { name: "High" })).toBeChecked();
-    expect(within(form(SEVERITY)).queryByText("Saved.")).not.toBeInTheDocument();
+    fireEvent.click(within(row(SEVERITY)).getByRole("radio", { name: "High" }));
+    fireEvent.click(save());
+    expect(await within(row(SEVERITY)).findByRole("alert")).toHaveTextContent("threshold is invalid");
+    expect(within(row(SEVERITY)).getByRole("radio", { name: "High" })).toBeChecked();
+    expect(within(row(SEVERITY)).getByText("Unsaved change")).toBeInTheDocument();
   });
 
-  it("Viewer sees the note, no Save buttons, and disabled controls", () => {
+  it("Viewer sees the read-only banner, no Save, and disabled controls", () => {
     mockIsAdmin = false;
     renderList(node("platform"));
-    expect(screen.getByText("Viewers can see configuration but not change it.")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
-    for (const box of screen.getAllByRole("checkbox")) expect(box).toBeDisabled();
+    expect(screen.getByTestId("read-only-notice")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
+    for (const box of screen.getAllByRole("switch")) expect(box).toBeDisabled();
     for (const radio of screen.getAllByRole("radio")) expect(radio).toBeDisabled();
   });
 
@@ -168,7 +170,7 @@ describe("SettingsList", () => {
       ["team:o1:t1", false],
     ] as const) {
       const { unmount } = renderList(node(scope));
-      expect(screen.queryByRole("form", { name: NITS }) !== null, scope).toBe(expected);
+      expect(screen.queryByRole("region", { name: NITS }) !== null, scope).toBe(expected);
       unmount();
     }
   });
@@ -178,36 +180,49 @@ describe("SettingsList", () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
-  const reset = (name: string): HTMLElement => within(form(name)).getByRole("button", { name: "Reset to inherited" });
+  const reset = (name: string): HTMLElement => within(row(name)).getByRole("button", { name: "Reset to inherited" });
   const setHereNode = node("org:o1", { settings: { findings_show_nits: { enabled: true } } });
 
-  it("Reset to inherited calls DELETE, notifies the parent and announces the inherited source after reload", async () => {
+  it("Reset asks first, showing the value being removed and what applies afterwards, then calls DELETE", async () => {
     const onSaved = vi.fn();
-    const { rerender } = render(<SettingsList node={setHereNode} onSaved={onSaved} />);
-    fireEvent.click(reset(NITS));
-    await waitFor(() => expect(deleteConfig).toHaveBeenCalledWith("org:o1", "findings_show_nits"));
-    expect(onSaved).toHaveBeenCalledWith("org:o1", "findings_show_nits");
-    rerender(
+    render(
       <SettingsList
-        node={node("org:o1", { effective: { findings_show_nits: { value: { enabled: false }, source: "platform" } } })}
+        node={{ ...setHereNode, effective: { findings_show_nits: { value: { enabled: false }, source: "platform" } } }}
         onSaved={onSaved}
       />
     );
-    expect(await within(form(NITS)).findByRole("status")).toHaveTextContent("Reset. Now inherited from platform");
+    fireEvent.click(reset(NITS));
+    const dialog = await screen.findByRole("dialog", { name: "Reset Show nit findings?" });
+    expect(dialog).toHaveTextContent("(On)");
+    expect(dialog).toHaveTextContent("platform gives Off");
+    expect(deleteConfig).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reset to inherited" }));
+    await waitFor(() => expect(deleteConfig).toHaveBeenCalledWith("org:o1", "findings_show_nits"));
+    expect(onSaved).toHaveBeenCalledWith("org:o1", "findings_show_nits");
+    expect(await screen.findByRole("status")).toHaveTextContent("Reset Show nit findings. It is now inherited.");
+  });
+
+  it("cancelling the reset dialog changes nothing", async () => {
+    renderList(setHereNode);
+    fireEvent.click(reset(NITS));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteConfig).not.toHaveBeenCalled();
   });
 
   it("offers Reset only for values set at this scope", () => {
     renderList(setHereNode);
-    expect(within(form(NITS)).getByRole("button", { name: "Reset to inherited" })).toBeInTheDocument();
-    expect(within(form(MEMORY)).queryByRole("button", { name: "Reset to inherited" })).not.toBeInTheDocument();
+    expect(within(row(NITS)).getByRole("button", { name: "Reset to inherited" })).toBeInTheDocument();
+    expect(within(row(MEMORY)).queryByRole("button", { name: "Reset to inherited" })).not.toBeInTheDocument();
   });
 
   it("a failed reset shows the reason and keeps the value", async () => {
     deleteConfig.mockRejectedValue(new ApiError(404, "setting_not_set_at_scope"));
     renderList(setHereNode);
     fireEvent.click(reset(NITS));
-    expect(await within(form(NITS)).findByRole("alert")).toHaveTextContent("setting_not_set_at_scope");
-    expect(within(form(NITS)).getByText("Set here")).toBeInTheDocument();
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Reset to inherited" }));
+    expect(await within(row(NITS)).findByRole("alert")).toHaveTextContent("setting_not_set_at_scope");
+    expect(within(row(NITS)).getByText("Set here")).toBeInTheDocument();
   });
 
   it("Viewer: no Reset button", () => {

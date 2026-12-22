@@ -1,10 +1,16 @@
 import type { FormEvent, JSX } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import * as api from "../api/endpoints";
 import { isSessionExpiredError } from "../api/client";
 import { describeError } from "../api/errorText";
+import { CheckboxField } from "../components/CheckboxField";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { RequiredLegend } from "../components/FormField";
+import { InlineAlert } from "../components/InlineAlert";
 import { RadioGroup } from "../components/RadioGroup";
+import { ReadOnlyNotice } from "../components/ReadOnlyNotice";
+import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../auth/AuthContext";
 import { CLASSIFIER_PROVIDER_KEY, type ClassifierProbeResult, type ScopeSettings } from "../api/types";
 import { CLASSIFIER_EGRESS_DISCLOSURE } from "./classifierCopy";
@@ -76,6 +82,12 @@ function fieldError(field: Field, form: FormState): string | undefined {
   }
 }
 
+const PROBE_LABEL: Record<string, string> = {
+  ok: "Endpoint reachable",
+  unauthorized: "Credential rejected",
+};
+const probeLabel = (status: string): string => PROBE_LABEL[status] ?? status.replace(/_/g, " ");
+
 function ProbeBadge({ probe }: { probe: ClassifierProbeResult }): JSX.Element {
   const ok = probe.status === "ok";
   return (
@@ -83,7 +95,7 @@ function ProbeBadge({ probe }: { probe: ClassifierProbeResult }): JSX.Element {
       <svg aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2">
         <path d={ok ? "M3 8.5l3.5 3.5L13 5" : "M4 4l8 8M12 4l-8 8"} />
       </svg>
-      {probe.status}
+      {probeLabel(probe.status)}
     </span>
   );
 }
@@ -92,7 +104,7 @@ export function ClassifierPanel({
   node,
   support,
   onSaved,
-  headingLevel = 4,
+  headingLevel = 2,
 }: {
   node: ScopeSettings;
   support: ProductKnowledgeSupport;
@@ -110,11 +122,23 @@ export function ClassifierPanel({
   const [errors, setErrors] = useState<Errors>({});
   const [probe, setProbe] = useState<ClassifierProbeResult | "pending" | null>(null);
   const [probeDirty, setProbeDirty] = useState(false);
+  const [probedValues, setProbedValues] = useState<string | null>(null);
+  const [savedMsg, setSavedMsg] = useState(false);
+  const [confirmUntested, setConfirmUntested] = useState(false);
+  const prevSavedForm = useRef(fromSaved(saved));
   const id = `classifier-${node.scope}`;
   const dirty = JSON.stringify(toValue(form)) !== JSON.stringify(toValue(fromSaved(saved)));
 
+  // A parent reload must not wipe unsaved edits: only reset when the form still matches what was saved before.
+  const formKey = JSON.stringify(toValue(form));
+  const formKeyRef = useRef(formKey);
+  formKeyRef.current = formKey;
   useEffect(() => {
-    setForm(fromSaved(saved));
+    const next = fromSaved(saved);
+    const pristine = formKeyRef.current === JSON.stringify(toValue(prevSavedForm.current));
+    prevSavedForm.current = next;
+    if (!pristine) return;
+    setForm(next);
     setError(null);
     setErrors({});
     setProbe(null);
@@ -124,7 +148,7 @@ export function ClassifierPanel({
   function update<K extends keyof FormState>(field: K, value: FormState[K]): void {
     setForm((current) => ({ ...current, [field]: value }));
     setErrors((current) => ({ ...current, [field]: undefined }));
-    setProbe(null);
+    setSavedMsg(false);
   }
 
   function checkOnBlur(field: Field): void {
@@ -141,15 +165,27 @@ export function ClassifierPanel({
     return first === undefined;
   }
 
-  async function handleSave(e: FormEvent): Promise<void> {
+  function handleSubmit(e: FormEvent): void {
     e.preventDefault();
     setError(null);
+    setSavedMsg(false);
     // Switching off an already-saved classifier needs nothing else filled in.
     const turningOff = !form.enabled && saved !== undefined;
     if (!turningOff && !validate(FIELD_ORDER)) return;
+    // Turning it on with an untested, failed or stale connection is allowed, but only knowingly.
+    if (form.enabled && !passed) {
+      setConfirmUntested(true);
+      return;
+    }
+    void handleSave();
+  }
+
+  async function handleSave(): Promise<void> {
+    setConfirmUntested(false);
     setSaving(true);
     try {
       await api.setConfig(node.scope, CLASSIFIER_PROVIDER_KEY, toValue(form));
+      setSavedMsg(true);
       onSaved(node.scope, CLASSIFIER_PROVIDER_KEY);
     } catch (err) {
       if (isSessionExpiredError(err)) {
@@ -167,6 +203,8 @@ export function ClassifierPanel({
     if (!validate(["endpoint_url", "credential_ref", "model"])) return;
     setProbe("pending");
     setProbeDirty(dirty);
+    const tested = toValue({ ...form, enabled: true, mode: "shadow", disclosure_acknowledged: false });
+    setProbedValues(JSON.stringify(tested));
     try {
       setProbe(
         await api.testClassifierConnection({
@@ -190,15 +228,22 @@ export function ClassifierPanel({
   const readOnly = !isAdmin;
   const disabled = readOnly || saving;
   const savedForm = fromSaved(saved);
-  const current =
+  const status: { intent: "neutral" | "info" | "success"; text: string } =
     saved === undefined
-      ? "Not set up yet. Reviews use the LLM judge only."
+      ? { intent: "neutral", text: "Not set up" }
       : savedForm.enabled
-        ? `On, in ${savedForm.mode} mode (${savedForm.model || "no model"}).`
-        : "Off. Reviews use the LLM judge only.";
+        ? { intent: savedForm.mode === "active" ? "success" : "info", text: `On, ${savedForm.mode} mode` }
+        : { intent: "neutral", text: "Off" };
+  const stale =
+    probe !== null &&
+    probe !== "pending" &&
+    probedValues !== JSON.stringify(toValue({ ...form, enabled: true, mode: "shadow", disclosure_acknowledged: false }));
+
+  const passed = probe !== null && probe !== "pending" && probe.status === "ok" && !stale;
+  const probeNote = probe === null ? "has not been tested" : probe === "pending" ? "is still being tested" : stale ? "changed after the last test" : "failed its last test";
 
   function fieldProps(field: Field): { "aria-invalid"?: true; "aria-describedby": string } {
-    return { "aria-invalid": errors[field] ? true : undefined, "aria-describedby": `${id}-${field}-error` };
+    return { "aria-invalid": errors[field] ? true : undefined, "aria-describedby": `${id}-${field}-hint ${id}-${field}-error` };
   }
   const fieldErr = (field: Field): JSX.Element => (
     <p id={`${id}-${field}-error`} className="text-danger text-sm" hidden={!errors[field]}>
@@ -211,26 +256,26 @@ export function ClassifierPanel({
       className="mb-4 flex flex-col gap-4 ds-card p-4"
       aria-labelledby={`${id}-heading`}
       noValidate
-      onSubmit={(e) => {
-        void handleSave(e);
-      }}
+      onSubmit={handleSubmit}
     >
-      <div className="flex flex-col gap-1">
+      <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Heading id={`${id}-heading`}>Classifier</Heading>
-          <span className="ds-badge" data-intent="neutral">Optional</span>
+          <StatusBadge intent="neutral">Optional</StatusBadge>
+          <StatusBadge intent={status.intent}>{status.text}</StatusBadge>
         </div>
         <p>
           A second-opinion service that checks each finding, so clear cases are verified faster and for less
-          LLM cost.
+          LLM cost. When off, reviews use the LLM judge only.
         </p>
-        <p className="text-muted">Using: {current}</p>
-        {readOnly && <p className="text-muted">Viewers can see configuration but not change it.</p>}
+        {readOnly && <ReadOnlyNotice />}
       </div>
+
+      <RequiredLegend />
 
       <div className="flex flex-col gap-1">
         <label htmlFor={`${id}-endpoint_url`}>
-          Endpoint URL <span aria-hidden="true">*</span>
+          Endpoint URL <span aria-hidden="true" className="ds-field-required">*</span>
         </label>
         <input className="ds-input"
           id={`${id}-endpoint_url`}
@@ -249,15 +294,16 @@ export function ClassifierPanel({
           onBlur={() => {
             checkOnBlur("endpoint_url");
           }}
-          disabled={disabled}
+          readOnly={disabled}
           {...fieldProps("endpoint_url")}
         />
+<p id={`${id}-endpoint_url-hint`} className="text-muted text-sm">An HTTPS URL that serves the classifier model, for example https://llm.example.com/v1.</p>
         {fieldErr("endpoint_url")}
       </div>
 
       {creds.length === 0 && form.credential_ref === "" ? (
         <div className="flex flex-col gap-1">
-          <p className="font-medium">Credential <span aria-hidden="true">*</span></p>
+          <p className="font-medium">Credential <span aria-hidden="true" className="ds-field-required">*</span></p>
           <p id={`${id}-credential_ref-none`} className="text-muted text-sm">
             No credentials are set up yet. An operator adds them to the review deployment&rsquo;s secret
             settings, each tied to the hosts it may be sent to. Ask your operator to add one for this
@@ -268,7 +314,7 @@ export function ClassifierPanel({
       ) : (
       <div className="flex flex-col gap-1">
         <label htmlFor={`${id}-credential_ref`}>
-          Credential <span aria-hidden="true">*</span>
+          Credential <span aria-hidden="true" className="ds-field-required">*</span>
         </label>
         <select className="ds-select"
           id={`${id}-credential_ref`}
@@ -295,13 +341,14 @@ export function ClassifierPanel({
             <option value={form.credential_ref}>{form.credential_ref}</option>
           )}
         </select>
+        <p id={`${id}-credential_ref-hint`} className="text-muted text-sm">Authenticates to the endpoint. Credentials are set up by an operator and tied to the hosts they may be sent to.</p>
         {fieldErr("credential_ref")}
       </div>
       )}
 
       <div className="flex flex-col gap-1">
         <label htmlFor={`${id}-model`}>
-          Model <span aria-hidden="true">*</span>
+          Model <span aria-hidden="true" className="ds-field-required">*</span>
         </label>
         <input className="ds-input"
           id={`${id}-model`}
@@ -320,12 +367,57 @@ export function ClassifierPanel({
           onBlur={() => {
             checkOnBlur("model");
           }}
-          disabled={disabled}
+          readOnly={disabled}
           {...fieldProps("model")}
         />
+<p id={`${id}-model-hint`} className="text-muted text-sm">The exact model name the endpoint serves.</p>
         {fieldErr("model")}
       </div>
 
+      <div className="flex flex-col gap-2">
+        {!readOnly && (
+          <div>
+            <button className="ds-button" data-intent="secondary"
+              type="button"
+              onClick={() => {
+                void handleTest();
+              }}
+              aria-disabled={probe === "pending"}
+            >
+              {probe === "pending" ? "Testing…" : "Test connection"}
+            </button>
+          </div>
+        )}
+        {probe === null && !readOnly && <p className="text-muted text-sm">Not tested yet. Test the connection before saving.</p>}
+        {probe !== null && probe !== "pending" && (
+          <div role={probe.status === "ok" ? "status" : "alert"} className="flex flex-col gap-1">
+            <p className="flex flex-wrap items-center gap-2">
+              <ProbeBadge probe={probe} />
+              <span>
+                {probe.message}
+                {probe.status === "ok" && probe.latency_ms != null ? ` (${probe.latency_ms} ms)` : ""}
+              </span>
+            </p>
+            {stale && (
+              <p className="text-warning text-sm">The connection values changed since this test. Test again before saving.</p>
+            )}
+            {probeDirty && !stale && (
+              <p className="text-muted text-sm">Tested the values on screen. Not saved yet.</p>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-3 border-t border-border pt-4">
+      <h3>Turn it on</h3>
+      {!readOnly && (
+        <CheckboxField
+          label="Turn the classifier on"
+          checked={form.enabled}
+          onChange={(v) => { update("enabled", v); }}
+          disabled={disabled}
+        />
+      )}
       <RadioGroup
         legend="Mode"
         name={`${id}-mode`}
@@ -350,20 +442,9 @@ export function ClassifierPanel({
         ]}
       />
 
-      <label className="flex min-h-11 items-center">
-        <input
-          type="checkbox"
-          checked={form.enabled}
-          onChange={(e) => {
-            update("enabled", e.target.checked);
-          }}
-          disabled={disabled}
-        />
-        Turn the classifier on
-      </label>
-
-      <div className="flex flex-col gap-1">
-        <p id={`${id}-disclosure`} className="text-muted">
+      <div className="ds-callout flex flex-col gap-1">
+        <p className="font-medium">Data disclosure</p>
+        <p id={`${id}-disclosure`}>
           {CLASSIFIER_EGRESS_DISCLOSURE}
         </p>
         <label className="flex min-h-11 items-center">
@@ -377,43 +458,29 @@ export function ClassifierPanel({
             disabled={disabled}
             {...{ ...fieldProps("disclosure_acknowledged"), "aria-describedby": `${id}-disclosure ${id}-disclosure_acknowledged-error` }}
           />
-          I have read and accept this disclosure {form.enabled && <span aria-hidden="true">*</span>}
+          I have read and accept this disclosure {form.enabled && <span aria-hidden="true" className="ds-field-required">*</span>}
         </label>
         {fieldErr("disclosure_acknowledged")}
       </div>
-
-      <div className="flex flex-wrap gap-2">
-        <button className="ds-button" data-intent="primary" type="submit" disabled={disabled}>
-          {saving ? "Saving…" : "Save classifier"}
-        </button>
-        <button className="ds-button" data-intent="secondary"
-          type="button"
-          onClick={() => {
-            void handleTest();
-          }}
-          disabled={readOnly || probe === "pending"}
-        >
-          {probe === "pending" ? "Testing…" : "Test connection"}
-        </button>
       </div>
-      {error && (
-        <p role="alert" className="font-semibold text-danger">
-          {error}
-        </p>
-      )}
-      {probe !== null && probe !== "pending" && (
-        <div role={probe.status === "ok" ? "status" : "alert"} className="flex flex-col gap-1">
-          <p className="flex flex-wrap items-center gap-2">
-            <ProbeBadge probe={probe} />
-            <span>
-              {probe.message}
-              {probe.status === "ok" && probe.latency_ms != null ? ` (${probe.latency_ms} ms)` : ""}
-            </span>
-          </p>
-          {probeDirty && (
-            <p className="text-muted text-sm">Tested the values on screen. Not saved yet.</p>
-          )}
+
+      {error && <InlineAlert kind="error">{error}</InlineAlert>}
+      {savedMsg && <InlineAlert kind="success" onDismiss={() => { setSavedMsg(false); }}>Classifier settings saved.</InlineAlert>}
+      {!readOnly && (
+        <div>
+          <button className="ds-button" data-intent="primary" type="submit" aria-disabled={saving}>
+            {saving ? "Saving…" : "Save classifier"}
+          </button>
         </div>
+      )}
+      {confirmUntested && (
+        <ConfirmDialog
+          title="Turn on without a passing test?"
+          body={<p>This connection {probeNote}. If the endpoint is wrong, findings are checked by the LLM judge only until you fix it.</p>}
+          confirmLabel="Save anyway"
+          onConfirm={() => { void handleSave(); }}
+          onCancel={() => { setConfirmUntested(false); }}
+        />
       )}
     </form>
   );

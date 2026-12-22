@@ -22,14 +22,18 @@ export function EmptyState({
   title,
   description,
   action,
+  level = 3,
 }: {
   title: string;
   description?: string;
+  /** The call to action, e.g. a Link or button that creates the first item. */
   action?: ReactNode;
+  level?: 2 | 3 | 4;
 }): JSX.Element {
+  const Heading = `h${String(level)}` as "h2" | "h3" | "h4";
   return (
     <div className="mb-4 ds-card p-4">
-      <p className="font-semibold">{title}</p>
+      <Heading className="mt-0">{title}</Heading>
       {description && <p className="text-muted">{description}</p>}
       {action && <p className="mt-2">{action}</p>}
     </div>
@@ -58,7 +62,7 @@ export function ErrorState({
   }
   return (
     <div className="mb-4 rounded-md bg-danger/10 p-4 text-danger" role="alert">
-      <p className="font-semibold">{title}</p>
+      <p className="font-semibold"><span className="mr-1">Error:</span>{title}</p>
       <p>{message}</p>
       {hint && <p className="mt-1">{hint}</p>}
       {onRetry && (

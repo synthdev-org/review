@@ -13,20 +13,26 @@ interface Props {
   required?: boolean;
   readOnly?: boolean;
   minLength?: number;
+  /** For a form-level error that is shown elsewhere: marks the field invalid and links to it. */
+  announce?: boolean;
+  invalid?: boolean;
+  describedBy?: string;
 }
 
-export function PasswordField({ id, name, label, value, onChange, autoComplete, hint, error, required, readOnly, minLength }: Props): JSX.Element {
+export function PasswordField({ id, name, label, value, onChange, autoComplete, hint, error, required, readOnly, minLength, announce, invalid, describedBy: extraDescribedBy }: Props): JSX.Element {
   const [shown, setShown] = useState(false);
   const hintId = `${id}-hint`;
   const errorId = `${id}-error`;
-  const describedBy = [hint ? hintId : null, error ? errorId : null].filter(Boolean).join(" ") || undefined;
+  // Errors are linked, not role=alert: the screen shows one form-level alert instead.
+  // The toggle's name is constant and aria-pressed carries the state.
+  const describedBy = [hint ? hintId : null, error ? errorId : null, extraDescribedBy].filter(Boolean).join(" ") || undefined;
   return (
-    <div className="mb-4">
-      <label htmlFor={id} className="mb-1 block font-medium">
+    <div className="flex flex-col gap-1">
+      <label htmlFor={id} className="font-medium">
         {label}
       </label>
       {hint ? (
-        <p id={hintId} className="text-muted mb-1 text-sm">
+        <p id={hintId} className="text-muted my-0 text-sm">
           {hint}
         </p>
       ) : null}
@@ -45,7 +51,7 @@ export function PasswordField({ id, name, label, value, onChange, autoComplete, 
           required={required}
           readOnly={readOnly}
           minLength={minLength}
-          aria-invalid={error ? true : undefined}
+          aria-invalid={error || invalid ? true : undefined}
           aria-describedby={describedBy}
         />
         <button
@@ -53,14 +59,14 @@ export function PasswordField({ id, name, label, value, onChange, autoComplete, 
           className="ds-button"
           data-intent="secondary"
           aria-pressed={shown}
-          aria-label={shown ? "Hide password" : "Show password"}
+          aria-label={`Show ${label.toLowerCase()}`}
           onClick={() => setShown((s) => !s)}
         >
-          {shown ? "Hide" : "Show"}
+          Show
         </button>
       </div>
       {error ? (
-        <p id={errorId} role="alert" className="text-danger mt-1 text-sm">
+        <p id={errorId} className="text-danger my-0 text-sm" role={announce ? "alert" : undefined}>
           {error}
         </p>
       ) : null}

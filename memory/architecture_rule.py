@@ -104,12 +104,18 @@ def normalize_pattern(raw: str) -> str:
     trailing ``/`` (segment-aware matching compares normalised segments).
     Raises ``ValueError`` for an empty, over-long or control-character value.
     """
-    value = raw.strip()
-    while value.startswith("./"):
-        value = value[2:]
-    while "//" in value:
-        value = value.replace("//", "/")
-    value = value.rstrip("/")
+    value = raw
+    previous = None
+    while (
+        value != previous
+    ):  # a step can expose work for another ("a /" -> "a "): run to a fixed point
+        previous = value
+        value = value.strip()
+        while value.startswith("./"):
+            value = value[2:]
+        while "//" in value:
+            value = value.replace("//", "/")
+        value = value.rstrip("/")
     if not any(seg not in ("", ".") for seg in value.replace("\\", "/").split("/")):
         raise ValueError("pattern must not be empty")  # "." names no segment: never matches
     if len(value) > MAX_PATTERN_LENGTH:

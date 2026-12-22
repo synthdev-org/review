@@ -45,7 +45,7 @@ runs:
         WEBHOOK_SECRET: ${{ inputs.webhook-secret }}
         INSTALLATION_ID: ${{ inputs.installation-id }}
         ACTION_PATH: ${{ github.action_path }}
-      run: python3 "$ACTION_PATH/scripts/trigger_review.py" "$GITHUB_EVENT_PATH" "$SERVER_URL" "$WEBHOOK_SECRET" "$INSTALLATION_ID"
+      run: python3 "$ACTION_PATH/scripts/trigger_review.py"
     - if: inputs.server-url == ''
       uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
     - name: Install review

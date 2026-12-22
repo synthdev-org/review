@@ -8,6 +8,7 @@ describe("StateViews", () => {
     render(<EmptyState title="Nothing" description="Later" action={<a href="/x">Do it</a>} />);
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Do it" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Nothing" })).toBeInTheDocument();
   });
 
   it("ErrorState announces a titled message with a hint and retries", () => {
