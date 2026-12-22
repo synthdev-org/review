@@ -42,7 +42,7 @@ dependencies = [
     # into the Dockerfile's runtime/dev stages.
     # Product-knowledge MCP client (adapter/product_knowledge/ only), per
     # ADR-0013. mcp 2.x brings httpx2 (not httpx) as its HTTP stack.
-    "mcp>=2.3,<3",
+    "mcp>=2.4.0,<3",
     # The AST-aware chunker (indexing/chunk.py)
     # parses TypeScript/PHP/Go source into real syntax trees and splits at
     # structural boundaries (per rag-techniques.md's cAST rationale) —
