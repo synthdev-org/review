@@ -21,5 +21,6 @@ Each record explains one major decision and the reasons for it. Read the record 
 | 0016 | [The egress guard gains a multi-origin mode so OIDC can reach its issuer, token and JWKS hosts](0016-multi-origin-egress-for-oidc.md) | Accepted |
 | 0017 | [Architecture rules are user-authored, live in their own Memory table, and are the primary source for the architecture review stage](0017-architecture-rules-as-a-memory-sibling-table.md) | Proposed |
 | 0018 | [An external RAG may augment the architecture review as advisory context, behind an Admin switch](0018-external-rag-augments-architecture-review.md) | Proposed |
+| 0019 | [lexlegis laws add property and sequence testing inside the unit layer](0019-lexlegis-laws-for-sequence-and-property-testing.md) | Proposed |
 
 ADR numbers are permanent identifiers. Number 0008 is intentionally unused because that proposal was withdrawn before it was used.
