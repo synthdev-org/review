@@ -47,7 +47,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: python3 "$ACTION_PATH/scripts/trigger_review.py"
     - if: inputs.server-url == ''
-      uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
     - name: Install review
       if: inputs.server-url == ''
       shell: bash
