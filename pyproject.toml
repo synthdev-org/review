@@ -115,7 +115,7 @@ dev = [
     "testcontainers[postgres]>=4.15.0,<5",
     "respx>=0.21,<1",
     "pyyaml>=6.0.4,<7",
-    "types-pyyaml>=6.0,<7",
+    "types-pyyaml>=6.0.12.20261220,<7",
     "mutmut>=3.10.0,<4",
     # Validates committed product-knowledge contract examples against the
     # committed JSON Schemas (adapter/product_knowledge/test_contract_schemas.py);
