@@ -191,7 +191,7 @@ async def test_shutdown_telemetry_runs_providers_concurrently_not_sequentially(
 
     class _SlowProvider:
         def force_flush(self) -> bool:
-            time_module.sleep(0.2)
+            time_module.sleep(0.5)
             return True
 
         def shutdown(self) -> None:
