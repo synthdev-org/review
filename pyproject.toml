@@ -122,7 +122,7 @@ dev = [
     # already in the lockfile transitively, listed explicitly so the test does
     # not depend on that.
     "jsonschema>=4.26.0,<5",
-    "types-jsonschema>=4.20,<5",
+    "types-jsonschema>=4.26.0.20261220,<5",
 ]
 
 [project.urls]
