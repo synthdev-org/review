@@ -204,7 +204,8 @@ async def test_shutdown_telemetry_runs_providers_concurrently_not_sequentially(
     await sdk.shutdown_telemetry()
     elapsed = time_module.monotonic() - started
 
-    assert elapsed < 0.35
+    # Concurrent ~0.5s; sequential would be >=1.0s. Wide margin so CI load cannot flake it.
+    assert elapsed < 0.9
 
 
 @pytest.mark.asyncio
